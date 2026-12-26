@@ -1,0 +1,406 @@
+//! Replays of one program on one line with numbers of any length.
+use super::coefficient::residue;
+use super::control::ModularReplay;
+use super::floats;
+use super::limbs::{LANES, LIMB_BITS, Lanes, Number, join, settled};
+use super::program::{Layout, Program};
+use super::record::PRIME;
+use super::replay::{PIVOT_ITEMS, Replay, Sink, Space};
+use rug::{Float, Rational};
+use std::sync::{Mutex, OnceLock};
+use symbolica::domains::{Ring, finite_field::Zp64};
+
+/// Numbers of limbs with an arithmetic of their own. Longer replays use ordinary
+/// numbers.
+const FEWEST: usize = 3;
+pub(super) const MOST: usize = 8;
+
+/// Exact values of coefficients at one point: number, and the value in every
+/// lane, or one for all lanes.
+pub(super) type Values = Vec<(u32, Vec<Rational>)>;
+
+/// Agreement of two lengths below which an entry may be zero.
+pub(super) const DOUBTFUL: u32 = 40;
+
+/// The entries of the targets go to `out(entry, lane, value)`, where `entry`
+/// counts the entries of all targets.
+type Output<'a> = &'a mut dyn FnMut(usize, usize, Float);
+
+/// Leading bits that cancellations cost in a replay: how far every pivot and
+/// every entry of a target lies below the largest number that its row has
+/// contained. The lanes of the first row come first, then those of the next.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Lost {
+    pivots: Vec<u16>,
+    entries: Vec<u16>,
+}
+
+impl Lost {
+    /// The larger loss of both, one by one.
+    pub(super) fn with(mut self, other: &Self) -> Self {
+        for (mine, other) in [
+            (&mut self.pivots, &other.pivots),
+            (&mut self.entries, &other.entries),
+        ] {
+            for (mine, other) in mine.iter_mut().zip(other) {
+                *mine = (*mine).max(*other);
+            }
+        }
+        self
+    }
+
+    /// Bits that some pivot lost beyond what it lost in `usual`.
+    pub(super) fn excess(&self, usual: &Self) -> u32 {
+        let pairs = self.pivots.iter().zip(&usual.pivots);
+        let excess = pairs.map(|(here, usual)| here.saturating_sub(*usual)).max();
+        excess.unwrap_or(0).into()
+    }
+
+    /// The entries that lost more than `room` bits beyond what they lost in
+    /// `usual`: entry, lane and how much more.
+    pub(super) fn entries_beyond(
+        &self,
+        usual: &Self,
+        room: u32,
+        lanes: usize,
+    ) -> impl Iterator<Item = (usize, usize, u32)> {
+        let pairs = self.entries.iter().zip(&usual.entries).enumerate();
+        pairs.filter_map(move |(index, (here, usual))| {
+            let more = u32::from(here.saturating_sub(*usual)).checked_sub(room + 1)?;
+            Some((index / lanes, index % lanes, more + 1))
+        })
+    }
+
+    /// The largest loss of a pivot, and its lane.
+    pub(super) fn worst(&self, lanes: usize) -> (u32, usize) {
+        let worst = self.pivots.iter().zip(0..).max();
+        worst.map_or((0, 0), |(&bits, index): (_, usize)| {
+            (bits.into(), index % lanes)
+        })
+    }
+}
+
+/// Bits below the largest number of a row, for a number with this exponent.
+fn below(largest: i32, exponent: Option<i32>) -> u16 {
+    exponent.map_or(u16::MAX, |exponent| {
+        largest.saturating_sub(exponent).clamp(0, u16::MAX.into()) as u16
+    })
+}
+
+/// Replays with one number of limbs.
+trait Length: Send + Sync {
+    /// Replay with the lanes `8 group ..`.
+    fn replay(&self, plan: &Plan, group: usize, values: &Values, out: Output, lost: &mut Lost);
+}
+
+/// What all replays of one program on one line share.
+pub(super) struct Plan<'a> {
+    program: &'a Program,
+    layout: Layout,
+    /// Layout of the replays with ordinary numbers.
+    second_layout: OnceLock<Layout>,
+    /// Values that do not depend on the point.
+    pub fixed: Values,
+    pub lanes: usize,
+    /// How many numbers there are.
+    numbers: usize,
+    /// Without special instructions, for tests.
+    pub portable: bool,
+    lengths: [OnceLock<Box<dyn Length>>; MOST - FEWEST + 1],
+}
+
+/// Two replays of different length.
+pub(super) struct Compared {
+    /// Bits to which the worst entry agrees, without those that vanish exactly.
+    pub agreement: u32,
+    /// What the shorter replay lost.
+    pub lost: Lost,
+    /// The longer one: all lanes of the first entry, then of the next.
+    pub values: Vec<Float>,
+}
+
+/// Bits of numbers with this number of limbs.
+pub(super) fn bits_of(limbs: usize) -> u32 {
+    LIMB_BITS * limbs as u32
+}
+
+/// The number of limbs for `bits` bits.
+pub(super) fn limbs_for(bits: u32) -> usize {
+    (bits.div_ceil(LIMB_BITS) as usize).max(FEWEST)
+}
+
+/// Bits to which `value` agrees with the better `reference`.
+pub(super) fn agreement(value: &Float, reference: &Float) -> u32 {
+    let difference = Float::with_val(LIMB_BITS, value - reference);
+    match (difference.get_exp(), reference.get_exp()) {
+        (Some(difference), Some(value)) => (value - difference).max(0) as u32,
+        (Some(_), None) => 0,
+        (None, _) => u32::MAX,
+    }
+}
+
+impl<'a> Plan<'a> {
+    pub(super) fn new(program: &'a Program, fixed: Values, lanes: usize, numbers: usize) -> Self {
+        Self {
+            program,
+            layout: program.layout(PIVOT_ITEMS),
+            second_layout: OnceLock::new(),
+            fixed,
+            lanes,
+            numbers,
+            portable: false,
+            lengths: Default::default(),
+        }
+    }
+
+    fn entries(&self) -> usize {
+        let targets = self.program.pivots..self.program.terms.len();
+        targets.map(|row| self.program.entries.get(row).len()).sum()
+    }
+
+    /// Replay all lanes. `None` if a pivot has less than one good limb: it
+    /// vanishes, or the numbers are too short.
+    pub(super) fn replay(&self, limbs: usize, values: &Values, out: Output) -> Option<Lost> {
+        let mut lost = Lost {
+            pivots: vec![0; self.program.pivots * self.lanes],
+            entries: vec![0; self.entries() * self.lanes],
+        };
+        if limbs > MOST {
+            for lane in 0..self.lanes {
+                let mut out = |entry: usize, value: Float| out(entry, lane, value);
+                self.replay_lane(limbs, lane, values, &mut out, &mut lost);
+            }
+        } else {
+            let length = self.lengths[limbs - FEWEST].get_or_init(|| match limbs {
+                3 => Box::new(WithLimbs::<3, 4>(Mutex::default())),
+                4 => Box::new(WithLimbs::<4, 5>(Mutex::default())),
+                5 => Box::new(WithLimbs::<5, 6>(Mutex::default())),
+                6 => Box::new(WithLimbs::<6, 7>(Mutex::default())),
+                7 => Box::new(WithLimbs::<7, 8>(Mutex::default())),
+                _ => Box::new(WithLimbs::<8, 9>(Mutex::default())),
+            });
+            for group in 0..self.lanes.div_ceil(LANES) {
+                length.replay(self, group, values, out, &mut lost);
+            }
+        }
+        (lost.worst(self.lanes).0 <= bits_of(limbs - 1)).then_some(lost)
+    }
+
+    /// Replay one lane with ordinary numbers.
+    fn replay_lane(
+        &self,
+        limbs: usize,
+        lane: usize,
+        values: &Values,
+        out: &mut dyn FnMut(usize, Float),
+        lost: &mut Lost,
+    ) {
+        let layout = self
+            .second_layout
+            .get_or_init(|| floats::layout(self.program));
+        let bits = bits_of(limbs);
+        let mut numbers = vec![Float::new(bits); self.numbers];
+        for (number, values) in self.fixed.iter().chain(values) {
+            let value = &values[lane.min(values.len() - 1)];
+            numbers[*number as usize] = Float::with_val(bits, value);
+        }
+        let first = first_entries(self.program);
+        let Lost { pivots, entries } = lost;
+        floats::replay(
+            self.program,
+            layout,
+            &numbers,
+            bits,
+            &mut |row, largest, pivot| pivots[row * self.lanes + lane] = below(largest, pivot),
+            &mut |target, item, largest, value| {
+                let entry = first[target] + item;
+                entries[entry * self.lanes + lane] = below(largest, value.get_exp());
+                out(entry, value);
+            },
+        );
+    }
+
+    /// Bits to which one lane of `values`, a replay with `limbs` limbs, agrees
+    /// with ordinary numbers of the same length.
+    pub(super) fn second_opinion(
+        &self,
+        limbs: usize,
+        lane: usize,
+        at: &Values,
+        values: &[Float],
+    ) -> u32 {
+        let mut lost = Lost {
+            pivots: vec![0; self.program.pivots * self.lanes],
+            entries: vec![0; self.entries() * self.lanes],
+        };
+        let mut same = u32::MAX;
+        let mut compare = |entry: usize, value: Float| {
+            let other = &values[entry * self.lanes + lane];
+            if !other.is_zero() {
+                same = same.min(agreement(other, &value));
+            }
+        };
+        self.replay_lane(limbs, lane, at, &mut compare, &mut lost);
+        same
+    }
+
+    /// Compare the length `limbs` with the next one.
+    pub(super) fn compare(&self, limbs: usize, values: &Values) -> Option<Compared> {
+        let mut tables = [(); 2].map(|_| vec![Float::new(LIMB_BITS); self.entries() * self.lanes]);
+        let mut lost = Lost::default();
+        for (more, table) in tables.iter_mut().enumerate().rev() {
+            let mut set = |entry: usize, lane: usize, value: Float| {
+                table[entry * self.lanes + lane] = value;
+            };
+            lost = self.replay(limbs + more, values, &mut set)?;
+        }
+        let [short, mut long] = tables;
+        let mut worst_agreement = u32::MAX;
+        for lane in 0..self.lanes {
+            let entries = || (0..self.entries()).map(|entry| entry * self.lanes + lane);
+            let agree = |i: usize| agreement(&short[i], &long[i]);
+            let mut lowest = entries().map(agree).min().unwrap_or(u32::MAX);
+            if lowest < DOUBTFUL {
+                for (i, zero) in entries().zip(self.vanishing(lane, values)) {
+                    if zero {
+                        long[i] = Float::new(LIMB_BITS);
+                    }
+                }
+                let others = entries().filter(|&i| !long[i].is_zero());
+                let agreements = others.map(|i| agreement(&short[i], &long[i]));
+                lowest = agreements.min().unwrap_or(u32::MAX);
+            }
+            worst_agreement = worst_agreement.min(lowest);
+        }
+        Some(Compared {
+            agreement: worst_agreement,
+            lost,
+            values: long,
+        })
+    }
+
+    /// Whether the entries of one lane are exactly zero: whether they are modulo
+    /// a prime. That is wrong with a probability of about `2^-62`.
+    pub(super) fn vanishing(&self, lane: usize, values: &Values) -> Vec<bool> {
+        let field = Zp64::new(PRIME);
+        let mut numbers = vec![field.zero(); self.numbers];
+        for (number, values) in self.fixed.iter().chain(values) {
+            match residue(&field, &values[lane.min(values.len() - 1)]) {
+                Some(value) => numbers[*number as usize] = value,
+                None => return vec![false; self.entries()],
+            }
+        }
+        let replay = ModularReplay::new(&field, self.program, &numbers, &numbers);
+        let targets = replay.targets.iter().flatten();
+        targets.map(|value| field.is_zero(value)).collect()
+    }
+}
+
+/// Number of the first entry of every target.
+fn first_entries(program: &Program) -> Vec<usize> {
+    let mut next = 0;
+    let first = |row: usize| {
+        let first = next;
+        next += program.entries.get(row).len();
+        first
+    };
+    (program.pivots..program.terms.len()).map(first).collect()
+}
+
+/// Numbers of a workspace and the lanes that it belongs to.
+struct Workspace<const K: usize, const N: usize> {
+    group: usize,
+    numbers: Vec<Number<K>>,
+    space: Space<K, N>,
+}
+
+/// Replays with `K` limbs and `N` in the working row. Every thread takes a
+/// workspace of its own, which keeps the fixed rows.
+struct WithLimbs<const K: usize, const N: usize>(Mutex<Vec<Workspace<K, N>>>);
+
+fn write<const K: usize>(numbers: &mut [Number<K>], values: &Values, group: usize) {
+    let float = |value: &Rational| Float::with_val(LIMB_BITS * K as u32 + 8, value);
+    for (number, values) in values {
+        // The last group repeats its last lane.
+        let lane = |l: usize| (LANES * group + l).min(values.len() - 1);
+        numbers[*number as usize] = if values.len() == 1 {
+            Number::same(&float(&values[0]))
+        } else {
+            Number::new(&std::array::from_fn(|l| float(&values[lane(l)])))
+        };
+    }
+}
+
+/// Finished targets as ordinary numbers.
+struct Out<'a> {
+    first: Vec<usize>,
+    lanes: std::ops::Range<usize>,
+    /// Lanes of all groups.
+    all: usize,
+    lost: &'a mut [u16],
+    out: Output<'a>,
+}
+
+impl<const N: usize> Sink<N> for Out<'_> {
+    fn target(&mut self, target: usize, work: &mut [[Lanes; N]], unit: &[i32; LANES]) {
+        let bits = LIMB_BITS * N as u32;
+        for (item, entry) in work.iter_mut().enumerate() {
+            settled(entry);
+            for (l, lane) in self.lanes.clone().enumerate() {
+                let mut value = Float::with_val(bits + 12, join(entry, l));
+                value <<= unit[l] - bits as i32;
+                let entry = self.first[target] + item;
+                self.lost[entry * self.all + lane] = below(unit[l], value.get_exp());
+                (self.out)(entry, lane, value);
+            }
+        }
+    }
+}
+
+impl<const K: usize, const N: usize> Length for WithLimbs<K, N> {
+    fn replay(&self, plan: &Plan, group: usize, values: &Values, out: Output, lost: &mut Lost) {
+        let mut pool = self.0.lock().expect("no replay panics");
+        let mine = pool.iter().position(|work| work.group == group);
+        let workspace = mine.map(|index| pool.swap_remove(index));
+        drop(pool);
+        let first = LANES * group;
+        let mut sink = Out {
+            first: first_entries(plan.program),
+            lanes: first..plan.lanes.min(first + LANES),
+            all: plan.lanes,
+            lost: &mut lost.entries,
+            out,
+        };
+        let replay = |fixed: bool, workspace: &mut Workspace<K, N>, sink: &mut Out| {
+            Replay {
+                program: plan.program,
+                layout: &plan.layout,
+                fixed,
+                numbers: &workspace.numbers,
+            }
+            .run(plan.portable, &mut workspace.space, sink)
+        };
+        let mut workspace = workspace.unwrap_or_else(|| {
+            let mut new = Workspace {
+                group,
+                numbers: vec![Number::zero(); plan.numbers],
+                space: Space::new(plan.program.pivots, plan.layout.size),
+            };
+            write(&mut new.numbers, &plan.fixed, group);
+            replay(true, &mut new, &mut sink);
+            new
+        });
+        write(&mut workspace.numbers, values, group);
+        replay(false, &mut workspace, &mut sink);
+        for (lost, all) in lost
+            .pivots
+            .chunks_mut(plan.lanes)
+            .zip(&workspace.space.lost)
+        {
+            for (lost, all) in lost[first..].iter_mut().zip(all) {
+                *lost = *all;
+            }
+        }
+        self.0.lock().expect("no replay panics").push(workspace);
+    }
+}
