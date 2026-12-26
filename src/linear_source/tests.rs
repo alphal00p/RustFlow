@@ -773,11 +773,10 @@ fn an_entry_that_vanishes_at_the_recorded_points_only_is_seen() {
     assert!(source.control(&point(&way[0]), &lanes.values[0]).is_err());
 }
 
-#[test]
-fn poles_are_reported_and_points_near_them_are_accurate() {
-    // I_3 = I_1 / (x - 5/2), and x = 5/2 at the middle of the line.
+/// `I_3 = I_1 / (x - 5/2)`, a pole for all lanes.
+fn with_a_pole() -> Example {
     let pole = Terms::from([([1, 0, 0], 2.into()), ([0; 3], (-5).into())]);
-    let example = Example {
+    Example {
         rows: vec![
             BTreeMap::from([(3, pole.clone()), (1, constant(-2))]),
             BTreeMap::from([
@@ -790,7 +789,13 @@ fn poles_are_reported_and_points_near_them_are_accurate() {
         free: vec![0, 1],
         denominators: vec![constant(1), linear(0, [0, 1, 0])],
         derivatives: vec![vec![(0, 2, constant(1))], vec![(1, 3, constant(1))]],
-    };
+    }
+}
+
+#[test]
+fn poles_are_reported_and_points_near_them_are_accurate() {
+    // x = 5/2 at the middle of the line.
+    let example = with_a_pole();
     let source = example.record();
     let (way, lanes) = (way([(2, 1), (1, 1), (3, 1), (2, 1)]), lanes(8, 601));
     let at = |x: &Rational| sample(&source, &way, &lanes, x, 160).unwrap();
@@ -1251,6 +1256,167 @@ fn small_entries_state_what_they_lost() {
         let (report, values) = sample(&source, &way, &lanes, &x, 160).unwrap();
         assert_eq!(report, SampleReport::default());
         assert!(good_bits(&example, &source, &way, &lanes, &x, &values) >= 160);
+    }
+}
+
+/// The functions `1 / x` and `1 + eps / x`: the second is `(x + eps)` times the
+/// first. The equation for its derivative holds for both, but only because of
+/// this relation: a violation `d` of it obeys `d' = -3 d / (x - 2)`.
+fn related(with_relation: bool) -> Example {
+    let x = linear(0, [1, 0, 0]);
+    let minus_eps = linear(0, [0, 0, -1]);
+    // x (x - 2) I_2 = -eps (x - 2) I_0 - 3 x (I_1 - (x + eps) I_0)
+    let mut of_first = times(&minus_eps, &linear(-2, [1, 0, 0]));
+    let relation = times(&x, &linear(0, [1, 0, 1]));
+    add(&mut of_first, &times(&relation, &constant(3)));
+    let negative = times(&of_first, &constant(-1));
+    let mut rows = vec![BTreeMap::from([
+        (2, times(&x, &linear(-2, [1, 0, 0]))),
+        (0, negative),
+        (1, times(&x, &constant(3))),
+    ])];
+    if with_relation {
+        rows.push(BTreeMap::from([
+            (1, constant(1)),
+            (0, linear(0, [-1, 0, -1])),
+        ]));
+    }
+    Example {
+        rows,
+        order: vec![0, 1, 2],
+        free: vec![0, 1],
+        denominators: vec![x.clone(), constant(1)],
+        derivatives: vec![vec![(0, 0, constant(-1))], vec![(0, 2, x)]],
+    }
+}
+
+/// Values of the functions of [`related`], with a relative error of one of them
+/// in the last lane.
+fn related_values(x: &Rational, lanes: &LaneSet, wrong: usize, error: f64) -> Vec<Vec<Complex>> {
+    let last = lanes.values.len() - 1;
+    let lane = |(lane, eps): (usize, &Rational)| {
+        let first = Rational::from(1 / x);
+        let second = Rational::from(eps / x) + 1;
+        let value = |(function, value): (usize, Rational)| {
+            let mut value = Complex::with_val(300, value);
+            if lane == last && function == wrong {
+                value *= Float::with_val(300, 1.0 + Float::with_val(300, error));
+            }
+            value
+        };
+        [first, second].into_iter().enumerate().map(value).collect()
+    };
+    lanes.values.iter().enumerate().map(lane).collect()
+}
+
+#[test]
+fn start_values_are_tested_by_their_relations() {
+    let source = related(true).record();
+    assert_eq!(source.report().dependent_free, vec![1]);
+    assert_eq!(source.report().relations, vec![1]);
+    assert_eq!((source.functions(), source.dimension()), (&[0][..], 1));
+    let (lanes, x) = (lanes(9, 601), Rational::from((7, 5)));
+    let at = point(&[x.clone(), 1.into()]);
+    let (start, report) = source
+        .start(&at, &lanes, &related_values(&x, &lanes, 0, 0.0), 32)
+        .unwrap();
+    assert!(!report.stated_too_much() && report.measured.unwrap() > 38.0);
+    assert_eq!((report.stated, report.digits), (32, 32.0));
+    assert_eq!(start.values.len(), 9);
+    // The error of the one function or of the other.
+    for wrong in 0..2 {
+        let values = related_values(&x, &lanes, wrong, 1e-20);
+        let (start, report) = source.start(&at, &lanes, &values, 32).unwrap();
+        assert!(report.stated_too_much(), "{report:?}");
+        assert!((20.0..20.4).contains(&report.digits), "{report:?}");
+        let relative = start.errors[0][0] * x.to_f64();
+        assert!((3e-21..1e-20).contains(&relative), "{relative}");
+        let (_, report) = source.start(&at, &lanes, &values, 15).unwrap();
+        assert!(!report.stated_too_much() && report.digits == 15.0);
+    }
+    // All functions from the independent one.
+    let all = source.all_values(&start).unwrap();
+    let exact = related_values(&x, &lanes, 0, 0.0);
+    for (lane, exact) in exact.iter().enumerate() {
+        for (f, exact) in exact.iter().enumerate() {
+            let difference = Complex::with_val(300, &all.values[lane][f] - exact);
+            assert!(Float::with_val(53, difference.abs_ref()) < 1e-85);
+            let relative = all.errors[lane][f] / exact.real().to_f64();
+            assert!((0.99e-32..1.01e-32).contains(&relative), "{relative}");
+        }
+    }
+    let short = source.start(&at, &lanes, &vec![vec![]; 9], 32).unwrap_err();
+    assert!(matches!(short, Error::InvalidInput(_)));
+    let mut other = start;
+    other.identity.push('x');
+    assert!(source.all_values(&other).is_err());
+    let read = SystemSource::from_bytes(&source.to_bytes().unwrap()).unwrap();
+    assert_eq!(read.stored, source.stored);
+}
+
+#[test]
+fn a_function_too_many_does_not_change_the_matrix() {
+    let example = triangle(5);
+    let mut more = example.clone();
+    // Their derivatives are not used, so they may be missing.
+    more.free.insert(2, 33);
+    more.derivatives.insert(2, vec![]);
+    more.free.push(22);
+    more.derivatives.push(vec![]);
+    let source = more.record();
+    let mut dependent = source.report().dependent_free.clone();
+    dependent.sort_unstable();
+    assert_eq!(dependent, vec![22, 33]);
+    assert_eq!(source.functions(), example.free);
+    // They have the lines of the functions 18 and 20.
+    let blocks = source.pattern.blocks().iter();
+    let with = |block: &[u32], u: u32| block.iter().any(|&f| source.functions()[f as usize] == u);
+    let expected = blocks.map(|block| u32::from(with(block, 18)) + u32::from(with(block, 20)));
+    assert_eq!(source.report().relations, expected.collect::<Vec<_>>());
+    let (way, lanes, x) = (some_way(), lanes(8, 601), Rational::from((2, 5)));
+    let (_, values) = sample(&source, &way, &lanes, &x, 160).unwrap();
+    assert!(good_bits(&example, &source, &way, &lanes, &x, &values) >= 160);
+}
+
+#[test]
+fn a_relation_removes_a_false_pole_from_the_way() {
+    // From x = 1 to 3; the false pole lies at 2. The second function misses the
+    // relation by 1e-20 while 32 digits are stated.
+    let lanes = lanes(8, 601);
+    let [from, to] = [Rational::from(1), Rational::from(3)];
+    let values = related_values(&from, &lanes, 1, 1e-20);
+    let options = CollocationOptions {
+        digits: 24,
+        ..Default::default()
+    };
+    let target = point(&[to.clone(), 1.into()]);
+    let go = |source: &SystemSource, start: &LaneBoundary| {
+        let plan = plan(source, start, &target, &options)?;
+        transport(source, start, &plan, &RunContext::default())
+    };
+    // Without the relation both are functions of the connection.
+    let source = related(false).record();
+    assert_eq!(source.dimension(), 2);
+    let at = point(&[from.clone(), 1.into()]);
+    let start = LaneBoundary::supplied(&source, at.clone(), lanes.clone(), values.clone(), 32);
+    let error = go(&source, &start).err().expect("a transport over a pole");
+    assert!(error.to_string().contains("no convergence"), "{error}");
+    let source = related(true).record();
+    let (start, report) = source.start(&at, &lanes, &values, 32).unwrap();
+    assert!(report.stated_too_much());
+    let result = go(&source, &start).unwrap();
+    // Only the errors of the start values are left.
+    assert!(result.report.defect.iter().all(|&error| error < 1e-24));
+    assert!(result.report.inherited.iter().all(|&error| error > 1e-21));
+    let all = source.all_values(&result.boundary).unwrap();
+    let exact = related_values(&to, &lanes, 0, 0.0);
+    for (lane, exact) in exact.iter().enumerate() {
+        for (f, exact) in exact.iter().enumerate() {
+            let difference = Complex::with_val(300, &all.values[lane][f] - exact);
+            let difference = Float::with_val(53, difference.abs_ref()).to_f64();
+            assert!(difference <= all.errors[lane][f], "{difference:e}");
+            assert!(all.errors[lane][f] < 1e-18);
+        }
     }
 }
 

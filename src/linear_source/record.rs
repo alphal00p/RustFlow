@@ -48,6 +48,9 @@ impl Class {
     }
 }
 
+/// No row, or no column.
+const NONE: u32 = u32::MAX;
+
 /// A system modulo the prime.
 pub(crate) struct ModularSystem {
     pub field: Zp64,
@@ -71,13 +74,22 @@ struct PivotRow {
     used: Vec<u32>,
 }
 
-/// Result of [`ModularSystem::first_pass`].
-#[derive(Debug, PartialEq, Eq)]
+/// Result of [`ModularSystem::first_pass`]: the rows by their highest unknown.
 pub(crate) struct FirstPass {
-    /// Rows that the targets need, increasing.
-    pub rows: Vec<u32>,
+    pivots: Vec<PivotRow>,
+    /// Pivot row by rank.
+    pivot_of: Vec<u32>,
     /// Free unknowns that the rows express by lower free ones.
     pub dependent: Vec<u32>,
+}
+
+/// Result of [`ModularSystem::needed`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Needed {
+    /// Rows that the targets and words need, increasing.
+    pub rows: Vec<u32>,
+    /// Unknowns that the rows leave in the targets though they are not free.
+    pub open: Vec<u32>,
 }
 
 /// Result of [`ModularSystem::second_pass`].
@@ -91,117 +103,143 @@ pub(crate) struct SecondPass {
     pub result: Vec<SparseRow>,
 }
 
-impl ModularSystem {
-    /// Eliminate in the order of the unknowns with the residues `q`, for the
-    /// targets and for the unknowns `words`. What the equations leave of a word
-    /// may contain unknowns that are not free, what they leave of a target not.
-    pub(crate) fn first_pass(&self, words: &[u32], q: usize) -> Result<FirstPass> {
-        const NONE: u32 = u32::MAX;
-        let field = &self.field;
-        let unknowns = self.rank.len();
-        let mut by_rank = vec![0_u32; unknowns];
-        for (unknown, &rank) in self.rank.iter().enumerate() {
+/// Work space of the first pass.
+struct Working<'a> {
+    system: &'a ModularSystem,
+    /// Unknown by rank.
+    by_rank: Vec<u32>,
+    values: Vec<Residue>,
+    /// The last row that used a value.
+    seen: Vec<u32>,
+    stamp: u32,
+}
+
+impl<'a> Working<'a> {
+    fn new(system: &'a ModularSystem) -> Self {
+        let unknowns = system.rank.len();
+        let mut by_rank = vec![0; unknowns];
+        for (unknown, &rank) in system.rank.iter().enumerate() {
             by_rank[rank as usize] = unknown as u32;
         }
-        let mut pivot_of = vec![NONE; unknowns];
-        let mut pivots: Vec<PivotRow> = vec![];
-        let mut work = vec![field.zero(); unknowns];
-        let mut seen = vec![0_u32; unknowns];
-        let mut relations: Vec<Vec<(u32, Residue)>> = vec![];
+        Self {
+            system,
+            by_rank,
+            values: vec![system.field.zero(); unknowns],
+            seen: vec![0; unknowns],
+            stamp: 0,
+        }
+    }
+
+    /// Subtract pivot rows from `row`: their numbers, and what is left by rank,
+    /// the highest first. A row that becomes a pivot itself, and is not `full`,
+    /// is reduced up to its highest unknown that is not free.
+    fn reduce(
+        &mut self,
+        pass: &FirstPass,
+        row: &[(u32, Residues)],
+        q: usize,
+        full: bool,
+    ) -> (Vec<u32>, Vec<(u32, Residue)>) {
+        let (field, values, seen) = (&self.system.field, &mut self.values, &mut self.seen);
+        self.stamp += 1;
+        let mut heap = BinaryHeap::new();
+        for (unknown, value) in row {
+            let rank = self.system.rank[*unknown as usize];
+            (values[rank as usize], seen[rank as usize]) = (value[q], self.stamp);
+            heap.push(rank);
+        }
+        let (mut used, mut rest) = (vec![], vec![]);
+        while let Some(rank) = heap.pop() {
+            let value = values[rank as usize];
+            if field.is_zero(&value) {
+                continue;
+            }
+            let pivot = pass.pivot_of[rank as usize];
+            if pivot == NONE {
+                rest.push((rank, value));
+                if !full && !self.system.free[self.by_rank[rank as usize] as usize] {
+                    let left = heap.drain().map(|rank| (rank, values[rank as usize]));
+                    rest.extend(left.filter(|(_, value)| !field.is_zero(value)));
+                }
+                continue;
+            }
+            used.push(pivot);
+            for (rank, factor) in &pass.pivots[pivot as usize].entries {
+                let at = *rank as usize;
+                if seen[at] != self.stamp {
+                    (values[at], seen[at]) = (field.zero(), self.stamp);
+                    heap.push(*rank);
+                }
+                field.sub_mul_assign(&mut values[at], value, *factor);
+            }
+        }
+        (used, rest)
+    }
+}
+
+impl ModularSystem {
+    /// Eliminate in the order of the unknowns with the residues `q`.
+    pub(crate) fn first_pass(&self, q: usize) -> FirstPass {
+        let field = &self.field;
+        let mut pass = FirstPass {
+            pivots: vec![],
+            pivot_of: vec![NONE; self.rank.len()],
+            dependent: vec![],
+        };
+        let mut space = Working::new(self);
+        let mut relations = vec![];
+        for (index, row) in self.rows.iter().enumerate() {
+            let (used, mut rest) = space.reduce(&pass, row, q, false);
+            let Some(&(rank, value)) = rest.first() else {
+                continue;
+            };
+            if self.free[space.by_rank[rank as usize] as usize] {
+                relations.push(rest);
+                continue;
+            }
+            let inverse = field.inv(&value);
+            rest.remove(0);
+            for entry in &mut rest {
+                entry.1 = field.mul(entry.1, inverse);
+            }
+            pass.pivot_of[rank as usize] = pass.pivots.len() as u32;
+            pass.pivots.push(PivotRow {
+                row: index as u32,
+                entries: rest,
+                used,
+            });
+        }
+        pass.dependent = self.dependent(relations, &space.by_rank);
+        pass
+    }
+
+    /// The rows that the targets and the unknowns `words` need. What they leave
+    /// of a word may contain unknowns that are not free.
+    pub(crate) fn needed(&self, pass: &FirstPass, words: &[u32], q: usize) -> Needed {
+        let mut space = Working::new(self);
         let (mut needed, mut open) = (vec![], vec![]);
-        let words: Vec<SparseRow> = words
-            .iter()
-            .map(|&word| vec![(word, [field.one(); 4])])
-            .collect();
-        let rows = self.rows.iter().chain(&self.targets).chain(&words);
-        for (index, row) in rows.enumerate() {
-            let target = index >= self.rows.len();
-            let stamp = index as u32 + 1;
-            let mut heap = BinaryHeap::new();
-            for (unknown, value) in row {
-                let rank = self.rank[*unknown as usize];
-                (work[rank as usize], seen[rank as usize]) = (value[q], stamp);
-                heap.push(rank);
-            }
-            let (mut used, mut rest) = (vec![], vec![]);
-            while let Some(rank) = heap.pop() {
-                let value = work[rank as usize];
-                if field.is_zero(&value) {
-                    continue;
-                }
-                let pivot = pivot_of[rank as usize];
-                if pivot == NONE {
-                    rest.push((rank, value));
-                    // A pivot row need not be reduced any further.
-                    if !target && !self.free[by_rank[rank as usize] as usize] {
-                        rest.extend(
-                            heap.drain()
-                                .map(|rank| (rank, work[rank as usize]))
-                                .filter(|(_, value)| !field.is_zero(value)),
-                        );
-                    }
-                    continue;
-                }
-                used.push(pivot);
-                for (rank, factor) in &pivots[pivot as usize].entries {
-                    let at = *rank as usize;
-                    if seen[at] != stamp {
-                        (work[at], seen[at]) = (field.zero(), stamp);
-                        heap.push(*rank);
-                    }
-                    field.sub_mul_assign(&mut work[at], value, *factor);
-                }
-            }
-            let unknown = |entry: &(u32, Residue)| by_rank[entry.0 as usize];
-            if target {
-                if index < self.rows.len() + self.targets.len() {
-                    let left = rest.iter().map(unknown);
-                    open.extend(left.filter(|&unknown| !self.free[unknown as usize]));
-                }
-                needed.extend(used);
-            } else if let Some(&(rank, value)) = rest.first() {
-                if self.free[by_rank[rank as usize] as usize] {
-                    relations.push(rest);
-                    continue;
-                }
-                let inverse = field.inv(&value);
-                rest.remove(0);
-                for entry in &mut rest {
-                    entry.1 = field.mul(entry.1, inverse);
-                }
-                pivot_of[rank as usize] = pivots.len() as u32;
-                pivots.push(PivotRow {
-                    row: index as u32,
-                    entries: rest,
-                    used,
-                });
-            }
+        for target in &self.targets {
+            let (used, rest) = space.reduce(pass, target, q, true);
+            let left = rest.iter().map(|entry| space.by_rank[entry.0 as usize]);
+            open.extend(left.filter(|&unknown| !self.free[unknown as usize]));
+            needed.extend(used);
         }
-        if !open.is_empty() {
-            open.sort_unstable();
-            open.dedup();
-            return Err(Error::Reduction(format!(
-                "the equations do not reduce {} unknowns to the free ones, among them unknown {}: \
-                 more equations are needed, or further free unknowns",
-                open.len(),
-                open[0]
-            )));
+        for &word in words {
+            let word = [(word, [self.field.one(); 4])];
+            needed.extend(space.reduce(pass, &word, q, true).0);
         }
-        let mut keep = vec![false; pivots.len()];
+        open.sort_unstable();
+        open.dedup();
+        let mut keep = vec![false; pass.pivots.len()];
         while let Some(pivot) = needed.pop() {
             if !std::mem::replace(&mut keep[pivot as usize], true) {
-                needed.extend(&pivots[pivot as usize].used);
+                needed.extend(&pass.pivots[pivot as usize].used);
             }
         }
-        let mut rows: Vec<u32> = (0..pivots.len())
-            .filter(|&pivot| keep[pivot])
-            .map(|pivot| pivots[pivot].row)
-            .collect();
+        let kept = pass.pivots.iter().zip(keep).filter(|pivot| pivot.1);
+        let mut rows: Vec<u32> = kept.map(|pivot| pivot.0.row).collect();
         rows.sort_unstable();
-        Ok(FirstPass {
-            rows,
-            dependent: self.dependent(relations, &by_rank),
-        })
+        Needed { rows, open }
     }
 
     /// Free unknowns that relations between free unknowns fix.
@@ -462,7 +500,6 @@ impl SecondPass {
         terms: impl Fn(usize) -> Vec<(u32, u32)>,
         fixed: impl Fn(u32) -> bool,
     ) -> Result<Recorded> {
-        const NONE: u32 = u32::MAX;
         let rows = system.rows.len();
         let mut pivot_of = vec![NONE; system.rank.len()];
         for (time, &(_, unknown)) in self.pivots.iter().enumerate() {

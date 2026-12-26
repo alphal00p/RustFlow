@@ -105,7 +105,8 @@
   fixed-point numbers of 3 to 8 limbs of 52 bits for eight values of the parameter at once (AVX-512 IFMA if the processor
   has it, the same bits without it); beyond that length in MPFR. Exact control of the record on every line, digits measured
   and not bounded, files with a digest, `reduce_words` for linear combinations at one point, also for those that reduce only
-  as a whole. Real points only. See `docs/linear-system-source.md`.
+  as a whole. Functions that the equations express by others are taken out of the matrix; their relations test the start
+  values (`start`) and give them at the end (`all_values`). Real points only. See `docs/linear-system-source.md`.
 - Stage timing (`stage_timing::collect`): opt-in exclusive wall-clock accounting of the stages of a transport on the calling
   thread, with one record per precision/order profile.
 - `examples/gg_hg_transport_benchmark.rs` and `scripts/gg_hg_transport_table.py`: times and accuracy of the checked call, one

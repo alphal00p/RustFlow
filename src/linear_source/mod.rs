@@ -42,8 +42,8 @@
 //!   does not vanish. No sample of this record may be used; record once more with
 //!   another seed. The same error with a second seed is an error of this module.
 //!
-//! Functions that depend on each other are no reason to refuse;
-//! [`RecordReport::dependent_free`] names them.
+//! Functions that depend on each other are no reason to refuse. The connection
+//! has the independent ones only, see [`RecordReport::dependent_free`].
 use crate::collocation::Wall;
 use crate::{Error, Result};
 use coefficient::Coefficient;
@@ -68,15 +68,17 @@ mod lengths;
 mod limbs;
 mod program;
 mod record;
+mod relations;
 mod replay;
 mod sample;
 #[cfg(test)]
 mod tests;
 
+pub use relations::{AllValues, StartReport};
 pub use sample::{LaneRow, Word};
 
 /// Version of the meaning of the numbers, part of every identity.
-const METHOD: &str = "rustflow.linear-source.v1";
+const METHOD: &str = "rustflow.linear-source.v2";
 
 /// A coefficient of the system.
 pub type SystemPolynomial = MultivariatePolynomial<RationalField, u16>;
@@ -101,7 +103,9 @@ pub struct LinearSystem {
     /// chosen, the equations express high unknowns by low ones, and the free
     /// unknowns count as lower than all others.
     pub order: Vec<u32>,
-    /// The functions of the connection, in the order of its rows.
+    /// The functions, in the order of the rows of their derivatives. If the
+    /// equations express some by lower ones, only the others are functions of the
+    /// connection, see [`SystemSource::functions`].
     pub free: Vec<u32>,
     /// Their derivatives.
     pub derivatives: DerivativeRows,
@@ -145,10 +149,14 @@ pub struct RecordOptions {
 pub struct RecordReport {
     /// Equations that were given, and those that are used.
     pub rows: [usize; 2],
-    /// Free unknowns that the equations express by lower free ones. A smaller
-    /// basis exists if there are any, or the equations contain an error. The
-    /// matrix is then one of several, right for functions with these relations.
+    /// Free unknowns that the equations express by lower free ones, or an
+    /// equation is wrong. They are no functions of the connection: they follow
+    /// from the others at any point, see [`SystemSource::all_values`].
     pub dependent_free: Vec<u32>,
+    /// How many of these relations there are for every block of the pattern: the
+    /// last block with a function that expresses the dependent one. One that
+    /// vanishes counts for the first block.
+    pub relations: Vec<u32>,
     /// Unknowns that are not free and that the equations leave in the unknowns
     /// of [`RecordOptions::words`]. A word is refused unless they cancel in it.
     pub open: Vec<u32>,
@@ -189,6 +197,8 @@ struct Stored {
     program: Program,
     /// Unknown by column.
     unknowns: Vec<u32>,
+    /// The free unknowns of the system, the dependent ones included.
+    functions: Vec<u32>,
     /// Highest unknown number and one.
     dimension: u32,
     seed: u64,
@@ -211,44 +221,22 @@ impl SystemSource {
             .iter()
             .map(|c| Coefficient::new(c, &system.variables, system.parameter))
             .collect::<Result<Vec<_>>>()?;
-        // The derivatives along a line, with equal ones once.
-        let mut derived: Vec<Vec<DerivedTerm>> = vec![];
-        let mut numbers = std::collections::HashMap::new();
-        let mut targets: Vec<Vec<(u32, u32)>> = vec![];
-        for row in &system.derivatives.rows {
-            let mut terms = std::collections::BTreeMap::<u32, Vec<DerivedTerm>>::new();
-            for term in row {
-                let denominator = system.derivatives.denominators[term.variable as usize];
-                terms.entry(term.unknown).or_default().push((
-                    term.variable,
-                    term.numerator,
-                    denominator,
-                ));
-            }
-            let mut target = vec![];
-            for (unknown, mut sum) in terms {
-                sum.sort_unstable();
-                let next = (coefficients.len() + derived.len()) as u32;
-                let number = *numbers.entry(sum).or_insert_with_key(|sum| {
-                    derived.push(sum.clone());
-                    next
-                });
-                target.push((unknown, number));
-            }
-            targets.push(target);
-        }
-
         let field = Zp64::new(PRIME);
         let random = Random::new(options.seed);
-        let values = [0, 1, 2, 3].map(|q| {
-            let at = ModularPoint::random(&field, &random, system.variables.len(), q >> 1, q & 1);
-            at.values(&field, &coefficients, &derived)
-        });
-        let [Some(a), Some(b), Some(c), Some(d)] = values else {
-            return Err(unlucky());
+        let points = [0, 1, 2, 3]
+            .map(|q| ModularPoint::random(&field, &random, system.variables.len(), q >> 1, q & 1));
+        let numbers = |derived: &[Vec<DerivedTerm>]| -> Result<[Vec<Residue>; 4]> {
+            let values = points
+                .each_ref()
+                .map(|at| at.values(&field, &coefficients, derived));
+            let [Some(a), Some(b), Some(c), Some(d)] = values else {
+                return Err(unlucky());
+            };
+            Ok([a, b, c, d])
         };
-        let value = |number: u32| -> Residues { [&a, &b, &c, &d].map(|v| v[number as usize]) };
-        let residues = |rows: &[Vec<(u32, u32)>]| -> Vec<Vec<(u32, Residues)>> {
+        let residues = |rows: &[Vec<(u32, u32)>], numbers: &[Vec<Residue>; 4]| {
+            let value =
+                |number: u32| -> Residues { numbers.each_ref().map(|v| v[number as usize]) };
             let row = |row: &Vec<(u32, u32)>| {
                 let entries = row
                     .iter()
@@ -256,37 +244,63 @@ impl SystemSource {
                 let zero = |entry: &(u32, Residues)| entry.1.iter().all(|v| field.is_zero(v));
                 entries.filter(|entry| !zero(entry)).collect()
             };
-            rows.iter().map(row).collect()
+            rows.iter().map(row).collect::<Vec<Vec<_>>>()
         };
-        let mut free = vec![false; system.order.len()];
+        // Functions first, all others after them.
+        let mut level = vec![2_u8; system.order.len()];
         for &unknown in &system.free {
-            free[unknown as usize] = true;
-        }
-        // The free unknowns are lower than all others: an equation relates them
-        // to each other only if nothing else is left of it.
-        let (lowest, others): (Vec<u32>, Vec<u32>) = system
-            .order
-            .iter()
-            .partition(|&&unknown| free[unknown as usize]);
-        let mut rank = vec![0; free.len()];
-        for (position, unknown) in lowest.into_iter().chain(others).enumerate() {
-            rank[unknown as usize] = position as u32;
+            level[unknown as usize] = 0;
         }
         let mut modular = ModularSystem {
             field: field.clone(),
-            rows: residues(&system.rows),
-            targets: residues(&targets),
-            rank,
+            rows: residues(&system.rows, &numbers(&[])?),
+            targets: vec![],
+            rank: rank(system, &level),
             free_list: system.free.clone(),
-            free,
+            free: level.iter().map(|&level| level == 0).collect(),
         };
-        let first = modular.first_pass(&options.words, 0)?;
-        let second = modular.first_pass(&options.words, 3)?;
-        if first != second {
-            return Err(Error::Reduction(
+        let other_rows = || {
+            Error::Reduction(
                 "the elimination needs other rows at two random points; take another seed".into(),
+            )
+        };
+        let mut passes = [0, 3].map(|q| modular.first_pass(q));
+        let dependent = passes[0].dependent.clone();
+        if dependent != passes[1].dependent {
+            return Err(other_rows());
+        }
+        let mut words = options.words.clone();
+        if !dependent.is_empty() {
+            // Functions that the equations express by others become unknowns, the
+            // lowest of all, and words. No row can relate the others any more.
+            for &unknown in &dependent {
+                level[unknown as usize] = 1;
+            }
+            words.extend(&dependent);
+            modular.free = level.iter().map(|&level| level == 0).collect();
+            modular.free_list.retain(|&u| level[u as usize] == 0);
+            modular.rank = rank(system, &level);
+            passes = [0, 3].map(|q| modular.first_pass(q));
+        }
+        if modular.free_list.is_empty() || passes.iter().any(|pass| !pass.dependent.is_empty()) {
+            return Err(Error::Reduction(
+                "by the equations no function is left that others do not express".into(),
             ));
         }
+        let (derived, targets) = derivatives(system, &modular.free, coefficients.len());
+        modular.targets = residues(&targets, &numbers(&derived)?);
+        let first = modular.needed(&passes[0], &words, 0);
+        if first != modular.needed(&passes[1], &words, 3) {
+            return Err(other_rows());
+        }
+        if let Some(unknown) = first.open.first() {
+            return Err(Error::Reduction(format!(
+                "the equations do not reduce {} unknowns to the free ones, among them unknown \
+                 {unknown}: more equations are needed, or further free unknowns",
+                first.open.len()
+            )));
+        }
+        drop(passes);
         modular.rows = first
             .rows
             .iter()
@@ -303,11 +317,12 @@ impl SystemSource {
         };
         let recorded = modular
             .second_pass()
-            .program(&modular, &options.words, terms, fixed)?;
+            .program(&modular, &words, terms, fixed)?;
         let program = recorded.program;
         let report = RecordReport {
             rows: [system.rows.len(), program.pivots],
-            dependent_free: first.dependent,
+            dependent_free: dependent,
+            relations: vec![],
             open: recorded.open,
             products: recorded.products,
             fixed_rows: program.fixed.iter().filter(|&&fixed| fixed).count(),
@@ -330,11 +345,12 @@ impl SystemSource {
             derived,
             program,
             unknowns: recorded.unknowns,
+            functions: system.free.clone(),
             dimension: system.order.len() as u32,
             seed: options.seed,
             report,
         };
-        let source = Self::from_stored(
+        let mut source = Self::from_stored(
             stored,
             system.variables.clone(),
             system.parameter,
@@ -342,6 +358,7 @@ impl SystemSource {
         )?;
         let at = ModularPoint::random(&field, &random, source.variables.len(), 2, 2);
         source.control_at(&field, &random, &at, &at)?;
+        source.stored.report.relations = source.relations_by_block(&field, &random, &at)?;
         Ok(source)
     }
 
@@ -513,7 +530,9 @@ impl Stored {
             && self
                 .unknowns
                 .iter()
+                .chain(&self.functions)
                 .all(|&unknown| unknown < self.dimension)
+            && self.functions.len() == program.free + self.report.dependent_free.len()
             && (0..rows).all(|row| {
                 // The rows of the matrix contain free unknowns only.
                 let columns = if row < program.pivots {
@@ -543,6 +562,58 @@ impl Stored {
                 .flat_map(Coefficient::variables)
                 .all(|variable| (variable as usize) < self.variables.len())
     }
+}
+
+/// Position of every unknown in the order of elimination: by `level`, and by the
+/// order of the system within a level.
+fn rank(system: &LinearSystem, level: &[u8]) -> Vec<u32> {
+    let mut order = system.order.clone();
+    order.sort_by_key(|&unknown| level[unknown as usize]);
+    let mut rank = vec![0; order.len()];
+    for (unknown, position) in order.into_iter().zip(0..) {
+        rank[unknown as usize] = position;
+    }
+    rank
+}
+
+/// The derivatives of the functions in `free` along a line, with equal
+/// coefficients once: the coefficients, numbered from `next`, and for every
+/// function its terms by unknown and coefficient.
+#[expect(clippy::type_complexity)]
+fn derivatives(
+    system: &LinearSystem,
+    free: &[bool],
+    next: usize,
+) -> (Vec<Vec<DerivedTerm>>, Vec<Vec<(u32, u32)>>) {
+    let mut derived: Vec<Vec<DerivedTerm>> = vec![];
+    let mut numbers = std::collections::HashMap::new();
+    let mut targets = vec![];
+    for (function, row) in system.free.iter().zip(&system.derivatives.rows) {
+        if !free[*function as usize] {
+            continue;
+        }
+        let mut terms = std::collections::BTreeMap::<u32, Vec<DerivedTerm>>::new();
+        for term in row {
+            let denominator = system.derivatives.denominators[term.variable as usize];
+            terms.entry(term.unknown).or_default().push((
+                term.variable,
+                term.numerator,
+                denominator,
+            ));
+        }
+        let mut target = vec![];
+        for (unknown, mut sum) in terms {
+            sum.sort_unstable();
+            let next = (next + derived.len()) as u32;
+            let number = *numbers.entry(sum).or_insert_with_key(|sum| {
+                derived.push(sum.clone());
+                next
+            });
+            target.push((unknown, number));
+        }
+        targets.push(target);
+    }
+    (derived, targets)
 }
 
 fn unlucky() -> Error {

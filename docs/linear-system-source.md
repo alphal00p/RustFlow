@@ -28,7 +28,7 @@ let system = LinearSystem {
     walls,          // the known singular surfaces of the functions
 };
 let source = SystemSource::record(&system, &RecordOptions::default())?;
-source.report();                        // rows, products, entries, dependent functions
+source.report();                        // rows, products, entries, relations
 std::fs::write(path, source.to_bytes()?)?;
 let source = SystemSource::from_bytes(&std::fs::read(path)?)?;
 
@@ -37,10 +37,17 @@ let on_line = source.on_line(&line, &lanes)?;
 let mut values = SampleValues::new(on_line.pattern().entries().len(), lanes.values.len(), 220)?;
 let report = on_line.sample(&x, 160, &mut values)?;
 
+// A transport: `y[lane][k]` is the value of the unknown `free[k]`, good to 32 digits.
+let (start, tested) = source.start(&from, &lanes, &y, 32)?;
+if tested.stated_too_much() { /* the relations leave tested.digits digits */ }
+let plan = plan(&source, &start, &to, &options)?;
+let end = transport(&source, &start, &plan, &context)?;
+let all = source.all_values(&end.boundary)?;    // all.values[lane][k], all.errors[lane][k]
+
 // Linear combinations of unknowns at one point, for example an amplitude.
 for row in source.reduce_words(&point, &lanes, &words, 160)? {
     match row {
-        Ok(row) => { /* row.values[free][lane] */ }
+        Ok(row) => { /* row.values[function][lane], as in source.functions() */ }
         Err(why) => { /* this word is refused, the others are given */ }
     }
 }
@@ -65,6 +72,46 @@ holds the reason, and the other words are given. Therefore the factors must be
 exact; a rounded one does not cancel. The same replay controls that the record
 left out nothing that a word needs.
 
+## Functions that depend on each other
+
+The equations may express some of the functions in `free` by others: the list is
+then longer than a basis, often unnoticed. The matrix for all of them is one of
+several, and the relations between them hold only as far as the start values
+satisfy them. What violates a relation is a solution of the matrix that the
+functions themselves do not have. It may be singular at false poles on the way
+where the functions are smooth, and then grows by many orders of magnitude, or
+the transport finds no convergence.
+
+Therefore the record finds the relations, with the reduction that chooses the
+rows, and takes the dependent functions out: `RecordReport::dependent_free` names
+them, and `RecordReport::relations` counts them by block. The connection has the
+independent functions only, in the order of `SystemSource::functions()`. Its
+matrix is unique.
+
+* `SystemSource::start` takes values of all functions in `free` and gives the
+  start of the transport. It puts the values into the relations at the start
+  point. For every relation `y_d = sum_k c_k y_k` the violation
+  `|y_d - sum_k c_k y_k| / (|y_d| + sum_k |c_k y_k|)` is a bound from below for
+  the largest relative error of these values: if all were better, the relation
+  would hold better. If the largest violation is above the stated accuracy,
+  `StartReport::stated_too_much()` is true, and the start values get the measured
+  error instead of the stated one. That is no refusal, since the result states
+  what follows from it. The test sees only errors that violate a relation, and
+  nothing where there is none; so the values may be worse than measured.
+
+  The bound is relative to the large terms of a relation, not to the dependent
+  function, which may be a small remainder. Take `y_3 = y_1 - y_2` with
+  `y_1 = 1`, `y_2 = 1 - 10^-12`, and a given `y_3` that misses the difference by
+  `10^-32`. That is `10^-20` of `y_3`, but it does not show that `y_3` has only
+  20 digits: errors of `5 * 10^-33` in `y_1` and `y_2` explain it as well. The
+  violation is `10^-32 / 2`, and the test says 32.3 digits.
+* `SystemSource::all_values` gives all functions in `free` at the point of a
+  boundary, for example the end of a transport, with their errors. The dependent
+  ones follow from the relations at that point.
+
+If you did not expect any relation, look at the equations: one of them may be
+wrong. A wrong one shows as a basis that is smaller than it should be.
+
 ## The record
 
 `record` replaces the variables and the parameter by random residues modulo
@@ -72,10 +119,8 @@ left out nothing that a word needs.
 
 1. It goes through the equations in the order of the unknowns, the free ones
    as the lowest, and keeps those that the derivatives need. Dependent equations
-   drop out. If the equations relate the free unknowns to each other,
-   `RecordReport::dependent_free` names those that lower ones express: there is a
-   smaller basis, or an equation is wrong. The matrix is then one of several, and
-   right for start values that satisfy the relations.
+   drop out. Free unknowns that lower ones express leave the functions, and it
+   starts again with these as the lowest of the others.
 2. It eliminates the kept equations once more, always with the pivot that
    creates the fewest new entries. The result is a program: for every row its
    entries in the equations, the rows that are subtracted, and the entries that
@@ -160,18 +205,15 @@ is above the target. The values are given all the same, with their errors in
 | `defect`, but not `last_coefficients` | Rounding, or errors of the samples. The transport has already repeated itself once with longer numbers. | More `guard_digits`. |
 | `last_coefficients`, or the error *no convergence* | The solution has a singular point on the way or next to it. | Another way; more `max_cells` or `max_points` if the point is only near. |
 
-The transport cannot see start values that are worse than stated. If the
-functions depend on each other, the relations between them are a test: name the
-functions in `RecordReport::dependent_free` as words, reduce them at the start
-and compare.
+The transport cannot see start values that are worse than stated. Take them from
+`SystemSource::start`, which tests them where the functions depend on each other
+(see above).
 
-Such functions are also a reason for slow or missing convergence. A small
-violation of the relations by the start values is a solution of the matrix at
-hand that the functions themselves do not have. It may be singular at false poles
-on the way, where the functions are smooth, and then grows by many orders of
-magnitude. The remedy is a smaller basis: record the system without the functions
-in `dependent_free`, transport the others, and take the rest at the end from
-`reduce_words`.
+A refusal with *no convergence* names the part of the way. If the source is a
+`SystemSource`, the matrix there is unique, so the reason is a singular point of
+the functions, or an apparent one: the functions are smooth there, but errors of
+the start values excite solutions that are not. Better start values help in the
+second case only.
 
 ## Files
 
@@ -187,6 +229,8 @@ the choices of the record: two records of one system describe the same functions
 * The denominators of the derivatives must be coefficients of the system. A zero
   of one, or of a pivot, is reported as a pole of the sample.
 * The free unknowns must suffice for the derivatives, see below.
+* A relation is found only if the equations contain it. Functions that depend on
+  each other by equations that are not given stay in the matrix.
 
 ## Refusals
 
