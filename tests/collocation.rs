@@ -270,6 +270,44 @@ fn exact_input_reaches_many_digits_over_several_cells() {
 }
 
 #[test]
+fn the_reserve_of_one_transport_plans_the_next() {
+    // Expected: with the reserve that a transport to 24 digits reports, and three
+    // digits for the unevenness of the errors, the first points are enough for
+    // 16, 24 and 32 digits; with 15 digits less they are not. (The
+    // report is up to 9 digits too large where rounding stopped the gain.)
+    for system in systems() {
+        let source = system.source(system.walls());
+        let mut start = system.start(&source, &lanes(1), 60);
+        start.errors = vec![vec![0.0; system.n]];
+        let transport = |digits, reserve_digits| {
+            let options = CollocationOptions {
+                reserve_digits,
+                ..options(digits)
+            };
+            let first = plan(&source, &start, &point(1), &options)
+                .unwrap()
+                .points(0);
+            let report = run(&source, &start, &point(1), &options).unwrap().report;
+            assert!(report.target_met);
+            (report, first.len())
+        };
+        let needed = transport(24, 9).0.reserve_digits;
+        let reserve = needed.ceil() as u32 + 3;
+        for digits in [16, 24, 32] {
+            let (report, first) = transport(digits, reserve);
+            println!(
+                "{} false poles, {digits} digits: reserve {needed:.1}, {first} points planned, {} taken",
+                system.poles(),
+                report.samples
+            );
+            assert_eq!(report.samples, first);
+            let (report, first) = transport(digits, reserve.saturating_sub(15));
+            assert!(reserve < 15 || report.samples > first);
+        }
+    }
+}
+
+#[test]
 fn too_few_guard_digits_are_replaced() {
     // Expected: without guard digits the growth of the rounding errors costs the
     // target; the repetition with longer numbers meets it.

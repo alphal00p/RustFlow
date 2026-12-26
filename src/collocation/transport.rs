@@ -37,6 +37,14 @@ pub struct CollocationReport {
     /// Relative decimal digits that all start values need so that their errors
     /// alone stay below the target at the end; `None` for exact start values.
     pub start_digits: Option<f64>,
+    /// The [`super::CollocationOptions::reserve_digits`] with which the first
+    /// points of every cell would have been enough: the digits that the points
+    /// promise by the rule of the plan less those that they reached. It belongs
+    /// to the equations and hardly depends on the requested digits, so it serves
+    /// the next transports of the same system; three digits more cover its
+    /// unevenness. Too large, by up to nine digits in tests, where noise or
+    /// rounding stopped the gain.
+    pub reserve_digits: f64,
     /// Largest number of corrections of a coupled block.
     pub corrections: usize,
     /// Coupled blocks that needed a factorisation in long arithmetic, over all
@@ -278,7 +286,8 @@ struct Sample {
 }
 
 enum Outcome {
-    Solved(SolvedCell, f64),
+    /// The solution, its digits per point and the reserve that it needed.
+    Solved(SolvedCell, f64, f64),
     Split,
 }
 
@@ -437,6 +446,7 @@ impl Run<'_> {
             let solutions = self.solve(number, cell, &nodes, &points[count..], &samples, start)?;
             let quality = self.quality(&solutions, scales);
             let rate = (-quality.tail.log10() / count as f64).clamp(0.0, 9.9);
+            let reserve = planned.rate * count as f64 + (2.0 * quality.own).log10();
             let solved = |solutions| {
                 Ok(Outcome::Solved(
                     SolvedCell {
@@ -446,6 +456,7 @@ impl Run<'_> {
                         lanes: solutions,
                     },
                     rate,
+                    reserve,
                 ))
             };
             if quality.own <= 0.5 * target || quality.hidden {
@@ -718,6 +729,7 @@ pub(super) fn transport_with(
     let mut waiting = plan.cells.iter().rev().cloned().collect::<Vec<_>>();
     let mut cells: Vec<SolvedCell> = Vec::new();
     let mut slowest = f64::INFINITY;
+    let mut reserve_digits = 0.0_f64;
     let mut work = Work::default();
     while let Some(planned) = waiting.pop() {
         let may_split = cells.len() + waiting.len() + 2 <= options.max_cells;
@@ -729,7 +741,8 @@ pub(super) fn transport_with(
                 });
                 waiting.extend([second, first]);
             }
-            Outcome::Solved(mut cell, rate) => {
+            Outcome::Solved(mut cell, rate, needed) => {
+                reserve_digits = reserve_digits.max(needed);
                 slowest = slowest.min(rate);
                 state = cell.end();
                 for (lane, scales) in cell.lanes.iter().zip(&mut scales) {
@@ -755,6 +768,7 @@ pub(super) fn transport_with(
         growth: Vec::new(),
         start_digits: None,
         lost_digits: f64::from(run.lost_bits) * std::f64::consts::LOG10_2,
+        reserve_digits,
         corrections: work.corrections,
         long_blocks: work.long_blocks,
         working_bits: bits,

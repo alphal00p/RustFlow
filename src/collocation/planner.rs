@@ -28,7 +28,10 @@ pub struct CollocationOptions {
     pub guard_digits: u32,
     /// Digits beyond the requested ones for the first number of points,
     /// `(digits + reserve_digits)` over the digits per point: for the growth of
-    /// errors on the way. More points follow only if these do not suffice.
+    /// errors on the way, and for polynomials that mix the solution where the
+    /// matrix has false poles. More points follow only if these do not suffice.
+    /// The need belongs to the system, from 2 to 27 digits in tests; the report
+    /// of one transport states it for the next.
     pub reserve_digits: u32,
     /// Largest number of points of one cell.
     pub max_points: usize,

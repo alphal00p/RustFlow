@@ -26,6 +26,11 @@ sum_j D_ij y(x_j) - A(x_i) y(x_i) = 0,   i = 1 ... N,   y(x_0) given.
   `log((x - a)/(b - x))` for the walls `a`, `b` next to the ends, divides the way where
   `r < 0.4`, and starts with `(digits + reserve_digits)/r` points. They are nested
   (Leja order, exact fractions): more points reuse all samples.
+  The reserve that a system needs hardly depends on the digits, but much on the system:
+  2 to 27 in the tests, more with more false poles. The default is 9. Too few points cost
+  another solution of the equations, too many cost samples. For many transports of one
+  system give the `reserve_digits` of the first report, and 3 more, to the next plans; the
+  report is up to 9 too large where the points went beyond the need.
 * **Walls** are the true singular surfaces, polynomials with exact coefficients. An
   exact test refuses a way that meets one and names it.
 * **Solution.** Coupled blocks are solved one after the other. The factors are in
