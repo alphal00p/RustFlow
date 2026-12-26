@@ -1222,15 +1222,18 @@ impl TabulatedSource {
     ) -> Result<Self> {
         let connection = source.on_line(line, lanes)?;
         let pattern = connection.pattern().clone();
-        let samples = points
+        let mut values = points
             .iter()
-            .map(|x| {
-                let mut values =
-                    SampleValues::new(pattern.entries().len(), lanes.values.len(), bits)?;
-                let report = connection.sample(x, bits, &mut values)?;
-                Ok((values, report))
-            })
-            .collect::<Result<_>>()?;
+            .map(|_| SampleValues::new(pattern.entries().len(), lanes.values.len(), bits))
+            .collect::<Result<Vec<_>>>()?;
+        let context = RunContext::default();
+        let reports = connection.sample_many(&points, bits, 1, &context, &mut values)?;
+        if reports.len() != points.len() {
+            return Err(Error::InvalidInput(
+                "the supplier reports another number of samples than asked for".into(),
+            ));
+        }
+        let samples = values.into_iter().zip(reports).collect();
         Ok(Self {
             identity: source.identity().to_owned(),
             walls: source.walls().to_vec(),

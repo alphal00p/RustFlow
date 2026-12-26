@@ -3,10 +3,9 @@ use super::arithmetic::{Words, dispatch, words_for};
 use super::grid::{Cell, Grid};
 use super::planner::{CollocationPlan, PlannedCell, cell_points, first_points, halves};
 use super::solver::{Check, Layout, Problem, Solution, Work, solve};
-use super::{ConnectionSource, LaneBoundary, LineConnection, SampleValues};
+use super::{ConnectionSource, LaneBoundary, LineConnection, SampleValues, parallel};
 use crate::{Error, Result, RunContext};
 use rug::{Complex, Rational};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// What one transport found out about itself. The lists have one number for
 /// every function: the worst lane at the end of the way, relative to the largest
@@ -191,42 +190,6 @@ impl LineSolution {
     }
 }
 
-/// Apply `f` to `0, ..., count - 1` on up to `threads` threads; the results keep
-/// the order.
-fn parallel<R: Send>(threads: usize, count: usize, f: impl Fn(usize) -> R + Sync) -> Vec<R> {
-    let threads = threads.min(count);
-    if threads <= 1 {
-        return (0..count).map(f).collect();
-    }
-    let next = AtomicUsize::new(0);
-    let mut results = std::thread::scope(|scope| {
-        let workers = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut done = Vec::new();
-                    loop {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        if index >= count {
-                            return done;
-                        }
-                        done.push((index, f(index)));
-                    }
-                })
-            })
-            .collect::<Vec<_>>();
-        workers
-            .into_iter()
-            .flat_map(|worker| {
-                worker
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
-            .collect::<Vec<_>>()
-    });
-    results.sort_by_key(|(index, _)| *index);
-    results.into_iter().map(|(_, result)| result).collect()
-}
-
 /// Start values of a cell with both kinds of errors, by lane.
 type Start = Vec<Point>;
 
@@ -291,38 +254,72 @@ impl Run<'_> {
         super::arithmetic::scaled(1.0, -(self.bits as i32))
     }
 
-    /// A sample at `x`, or next to it if the matrix has a pole there.
-    fn sample(&self, cell: &Cell, x: &Rational) -> Result<Sample> {
+    /// Samples at `points`, or next to those at which the matrix has a pole.
+    fn samples(&self, cell: &Cell, points: &[Rational]) -> Result<Vec<Sample>> {
         let entries = self.connection.pattern().entries().len();
         let lanes = self.plan.lanes.values.len();
-        let mut values = SampleValues::new(entries, lanes, self.bits)?;
         let middle = Rational::from(&cell.from + &cell.to) / 2u32;
         // Small next to the distances of the points of a cell.
         let mut step = Rational::from(&cell.to - &cell.from) / (1u32 << 14);
-        if *x > middle {
-            step = -step;
-        }
-        let mut point = x.clone();
+        let mut places = points.to_vec();
+        let mut samples = points.iter().map(|_| None).collect::<Vec<_>>();
+        let mut missing = (0..points.len()).collect::<Vec<_>>();
         for _ in 0..8 {
             self.context.cancellation.check()?;
-            let report = self.connection.sample(&point, self.bits, &mut values)?;
-            if !report.pole {
-                return Ok(Sample {
-                    x: point,
-                    values: values.resized(self.words),
-                    lost_bits: report.lost_bits,
-                });
+            let asked = missing
+                .iter()
+                .map(|&index| places[index].clone())
+                .collect::<Vec<_>>();
+            let mut values = asked
+                .iter()
+                .map(|_| SampleValues::new(entries, lanes, self.bits))
+                .collect::<Result<Vec<_>>>()?;
+            let reports = self.connection.sample_many(
+                &asked,
+                self.bits,
+                self.plan.options.threads,
+                self.context,
+                &mut values,
+            )?;
+            if reports.len() != asked.len() {
+                return Err(Error::InvalidInput(format!(
+                    "the supplier reports {} samples instead of {}",
+                    reports.len(),
+                    asked.len()
+                )));
             }
-            if self.connection.points().is_some() {
+            let mut poles = Vec::new();
+            for ((index, values), report) in missing.into_iter().zip(values).zip(reports) {
+                if report.pole {
+                    poles.push(index);
+                } else {
+                    samples[index] = Some(Sample {
+                        x: places[index].clone(),
+                        values: values.resized(self.words),
+                        lost_bits: report.lost_bits,
+                    });
+                }
+            }
+            missing = poles;
+            if missing.is_empty() || self.connection.points().is_some() {
                 break;
             }
-            point += &step;
+            for &index in &missing {
+                if points[index] > middle {
+                    places[index] -= &step;
+                } else {
+                    places[index] += &step;
+                }
+            }
             step *= Rational::from((9, 8));
         }
-        Err(Error::Numerical(format!(
-            "the connection has a pole at the point x = {} of the line",
-            x.to_f64()
-        )))
+        if let Some(&index) = missing.first() {
+            return Err(Error::Numerical(format!(
+                "the connection has a pole at the point x = {} of the line",
+                places[index].to_f64()
+            )));
+        }
+        Ok(samples.into_iter().flatten().collect())
     }
 
     fn quality(&self, solutions: &[Solution], scales: &[Vec<f64>]) -> Quality {
@@ -372,11 +369,8 @@ impl Run<'_> {
         loop {
             self.context.cancellation.check()?;
             let missing = samples.len()..count + checks;
-            let new = parallel(options.threads, missing.len(), |i| {
-                self.sample(cell, &points[missing.start + i])
-            });
+            let new = self.samples(cell, &points[missing.clone()])?;
             for (index, sample) in missing.zip(new) {
-                let sample = sample?;
                 points[index] = sample.x;
                 samples.push(sample.values);
                 self.lost_bits = self.lost_bits.max(sample.lost_bits);
@@ -464,7 +458,7 @@ impl Run<'_> {
             .collect::<Vec<_>>();
         let samples = samples[..count].iter().collect::<Vec<_>>();
         let lanes = self.plan.lanes.values.len();
-        parallel(self.plan.options.threads, lanes, |lane| {
+        parallel::map(self.plan.options.threads, lanes, |lane| {
             self.context.cancellation.check()?;
             let problem = Problem {
                 layout: &self.layout,

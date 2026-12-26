@@ -6,6 +6,7 @@ use common::*;
 use rug::{Complex, Float, Rational};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 use symbolica::prelude::*;
 use symbolica_amflow::algebraic::{AlgebraicKinematicSystem, SquareRoot};
 use symbolica_amflow::collocation::*;
@@ -540,6 +541,107 @@ fn every_number_of_threads_gives_the_same_bits() {
         let x = q(3, 7);
         let [a, b] = [other, &results[0]].map(|r| r.solution.at(&x).unwrap());
         assert_eq!((a.values, a.errors), (b.values, b.errors));
+    }
+}
+
+/// A supplier that takes the points it is asked for in groups, the last first.
+struct Grouped<'a> {
+    source: &'a SampleSource,
+    size: usize,
+    calls: Mutex<Vec<usize>>,
+}
+
+struct GroupedLine<'a> {
+    line: Box<dyn LineConnection + 'a>,
+    source: &'a Grouped<'a>,
+}
+
+impl ConnectionSource for Grouped<'_> {
+    fn identity(&self) -> &str {
+        self.source.identity()
+    }
+    fn dimension(&self) -> usize {
+        self.source.dimension()
+    }
+    fn walls(&self) -> &[Wall] {
+        self.source.walls()
+    }
+    fn on_line<'a>(
+        &'a self,
+        line: &Line,
+        lanes: &LaneSet,
+    ) -> symbolica_amflow::Result<Box<dyn LineConnection + 'a>> {
+        Ok(Box::new(GroupedLine {
+            line: self.source.on_line(line, lanes)?,
+            source: self,
+        }))
+    }
+}
+
+impl LineConnection for GroupedLine<'_> {
+    fn pattern(&self) -> &BlockPattern {
+        self.line.pattern()
+    }
+    fn sample(
+        &self,
+        _: &Rational,
+        _: u32,
+        _: &mut SampleValues,
+    ) -> symbolica_amflow::Result<SampleReport> {
+        panic!("the transport asks for all points of a level together")
+    }
+    fn sample_many(
+        &self,
+        points: &[Rational],
+        bits: u32,
+        _: usize,
+        _: &RunContext,
+        out: &mut [SampleValues],
+    ) -> symbolica_amflow::Result<Vec<SampleReport>> {
+        self.source.calls.lock().unwrap().push(points.len());
+        let mut reports = vec![SampleReport::default(); points.len()];
+        let size = self.source.size;
+        let groups = points.chunks(size).zip(out.chunks_mut(size));
+        for ((points, out), reports) in groups.zip(reports.chunks_mut(size)).rev() {
+            for ((x, out), report) in points.iter().zip(out).zip(reports) {
+                *report = self.line.sample(x, bits, out)?;
+            }
+        }
+        Ok(reports)
+    }
+}
+
+#[test]
+fn every_division_of_the_points_gives_the_same_bits() {
+    // Expected: the same bits for groups of 1, 3 and 8 as from single samples,
+    // one call for the first level, and one of one point for a pole at a node.
+    let system = &systems()[3];
+    let lanes = lanes(3);
+    let good = system.source(system.walls());
+    let start = system.start(&good, &lanes, 40);
+    let first = plan(&good, &start, &point(1), &options(24))
+        .unwrap()
+        .points(0);
+    for pole in [None, Some(first[5].clone())] {
+        let source = match pole.clone() {
+            None => system.source(system.walls()),
+            Some(pole) => system.source_with_pole(system.walls(), pole),
+        };
+        let single = run(&source, &start, &point(1), &options(24)).unwrap();
+        for size in [1, 3, 8] {
+            let grouped = Grouped {
+                source: &source,
+                size,
+                calls: Mutex::default(),
+            };
+            let result = run(&grouped, &start, &point(1), &options(24)).unwrap();
+            assert_eq!(result.boundary.values, single.boundary.values);
+            assert_eq!(result.boundary.errors, single.boundary.errors);
+            assert_eq!(result.report, single.report);
+            let calls = grouped.calls.into_inner().unwrap();
+            assert_eq!(calls[0], first.len());
+            assert_eq!(calls.get(1) == Some(&1), pole.is_some());
+        }
     }
 }
 

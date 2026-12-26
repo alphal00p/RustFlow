@@ -209,11 +209,25 @@ impl Mixed {
         self.faulty_source(walls, |_, _, _| 0)
     }
 
+    /// The source that reports a pole at `pole`.
+    pub fn source_with_pole(&self, walls: Vec<Wall>, pole: Rational) -> SampleSource {
+        self.source_with(walls, move |x| *x == pole, |_, _, _| 0)
+    }
+
     /// The source with a change `fault(x, lane, matrix)` of its samples, which
     /// returns the bits that it admits to have lost.
     pub fn faulty_source(
         &self,
         walls: Vec<Wall>,
+        fault: impl Fn(&Rational, usize, &mut Matrix) -> u32 + Send + Sync + 'static,
+    ) -> SampleSource {
+        self.source_with(walls, |_| false, fault)
+    }
+
+    fn source_with(
+        &self,
+        walls: Vec<Wall>,
+        pole: impl Fn(&Rational) -> bool + Send + Sync + 'static,
         fault: impl Fn(&Rational, usize, &mut Matrix) -> u32 + Send + Sync + 'static,
     ) -> SampleSource {
         let (n, system) = (self.n, Arc::new(self.clone()));
@@ -231,7 +245,8 @@ impl Mixed {
                 let place = Rational::from(&step * x) + from;
                 let mut report = SampleReport::default();
                 for (lane, value) in lanes.values.iter().enumerate() {
-                    let Some(mut matrix) = system.matrix(&place, value) else {
+                    let matrix = system.matrix(&place, value).filter(|_| !pole(&place));
+                    let Some(mut matrix) = matrix else {
                         return Ok(SampleReport {
                             pole: true,
                             ..Default::default()

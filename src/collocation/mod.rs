@@ -22,13 +22,15 @@
 //!
 //! **No check on one line can see a start value that is wrong in a way the
 //! equations allow.** Only a second start or a relation outside the equations can.
-use crate::{Error, Result};
+use crate::{Error, Result, RunContext};
 use rug::{Complex, Float, Rational};
 use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
 use symbolica::prelude::{Atom, Symbol};
 
 mod arithmetic;
 mod grid;
+mod parallel;
 mod pattern;
 mod planner;
 mod solver;
@@ -206,6 +208,34 @@ pub trait LineConnection: Sync {
     /// result must depend on `x` and `bits` only. A pole at `x`, which a false
     /// pole can have anywhere, is reported and not an error.
     fn sample(&self, x: &Rational, bits: u32, out: &mut SampleValues) -> Result<SampleReport>;
+
+    /// Samples at several points, `out[i]` and the report `i` at `points[i]`. The
+    /// transport asks for all points that a cell misses in one call; points at
+    /// which a pole was reported follow in another call, moved a little.
+    ///
+    /// A supplier for which several points together are cheaper replaces this
+    /// method and divides them as it likes, on up to `threads` threads. The
+    /// values must not depend on the division: they are those of
+    /// [`Self::sample`], bit by bit. `out` holds zeros at the call. The supplier
+    /// should check `context.cancellation` between its groups.
+    fn sample_many(
+        &self,
+        points: &[Rational],
+        bits: u32,
+        threads: usize,
+        context: &RunContext,
+        out: &mut [SampleValues],
+    ) -> Result<Vec<SampleReport>> {
+        // Every index is taken once, so that no thread waits.
+        let slots = out.iter_mut().map(Mutex::new).collect::<Vec<_>>();
+        parallel::map(threads, points.len(), |index| {
+            context.cancellation.check()?;
+            let mut slot = slots[index].lock().unwrap_or_else(PoisonError::into_inner);
+            self.sample(&points[index], bits, &mut slot)
+        })
+        .into_iter()
+        .collect()
+    }
 }
 
 /// What a supplier states about one sample.
