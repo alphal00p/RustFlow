@@ -17,7 +17,7 @@ and Idenso from the canonical `https://github.com/alphal00p/gammaloop`
 repository. The standalone manifest declares every GammaLoop crate and RustRed
 with `branch = "main"`; `Cargo.lock` holds the exact commits, GammaLoop
 `6f218a3535c04bd32f7cae93be612b00a727b306` and RustRed
-`4ae61fd93bb7e6ec7d80f7bafeaa8191edaa0a99`. An embedding workspace must
+`ec242498f52dd9a398da789368c29492fc056c83`. An embedding workspace must
 declare the same `branch`: Cargo treats `branch = "main"` and a `rev` as different
 sources of the same crates, even where both name one commit, and would build the
 crates declared by `rev`, and those they need from that repository, twice with
@@ -26,7 +26,7 @@ RustFlow was tested with, give them to `cargo update --precise`:
 
 ```sh
 cargo update feynkit-graph --precise 6f218a3535c04bd32f7cae93be612b00a727b306
-cargo update rustred --precise 4ae61fd93bb7e6ec7d80f7bafeaa8191edaa0a99
+cargo update rustred --precise ec242498f52dd9a398da789368c29492fc056c83
 cargo update symbolica --precise 1548cdd3b9457cf28e09f403b79e89525ec45297
 ```
 

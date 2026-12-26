@@ -67,7 +67,7 @@ The embedding host owns its corresponding shared dependency graph; the frozen no
 wheel retains its recorded revision. See
 [embedding and source fingerprints](docs/dependency-embedding.md).
 
-RustRed is a Git dependency on its `main` branch, locked at `4ae61fd9`; its
+RustRed is a Git dependency on its `main` branch, locked at `ec242498`; its
 experimental reconstruction feature is disabled. The high-level multiloop solver defaults to
 exact rational epsilon specialization before IBP elimination;
 `sampled_reduction: false` selects fully symbolic epsilon reduction. Upstream
