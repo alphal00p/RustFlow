@@ -2,7 +2,7 @@
 
 Times of [`collocation`](collocation.md) and of the engines that existed before it, on
 the same input, the same requested digits and the same core. All times here are from a
-**loaded machine**: two AMD EPYC 9754, load 210 to 270 on 384 hardware threads. Each
+**loaded machine**: two AMD EPYC 9754, load 200 to 270 on 384 hardware threads. Each
 program had **one core**. The same case varies by a factor of up to 2 between runs, so
 smaller differences between rows mean nothing; the times in one row come from one
 process, except where a note says otherwise. Wall time of the transport with its

@@ -86,8 +86,10 @@ is made.
 
 "Many values" is measured for eight on one system with 447 functions (loaded machine, one
 core, 16 digits): per value the collocation was faster than `AlgebraicKernel` with one
-value on two segments; on the third the difference was within the variation of the times. A wall *on* the way must be declared; one next to it can cost more samples
-declared than not, because the way is divided there.
+value on two segments; on the third the difference was within the variation of the times.
+
+A wall *on* the way must be declared; one next to it can cost more samples declared than
+not, because the way is divided there.
 
 Do not use it to start or end at a singular point, to go around a branch point (choose
 complex points and one call for every line), for Laurent coefficients in epsilon (take
