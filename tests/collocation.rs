@@ -733,6 +733,49 @@ fn values_of_other_equations_points_or_lanes_are_refused() {
 }
 
 #[test]
+fn errors_that_grow_after_a_good_cell_are_made_smaller_there() {
+    // y = e^(-k x) of y'' = k^2 y, with y_1' = u^7 y_2 and u = x + 1/5, start
+    // values exact. The error of the first cell grows with e^(k x) in the second.
+    // Expected: 32 digits of the largest modulus on the way, which is that of the
+    // start, however good the first cell was without the growth.
+    for k in [33, 36] {
+        let pattern = BlockPattern::new(2, vec![(0, 1), (1, 0), (1, 1)]).unwrap();
+        let source = SampleSource::new(
+            "growth",
+            pattern,
+            vec![],
+            move |_: &Line, _: &LaneSet, x: &Rational, bits, out: &mut SampleValues| {
+                let u = Float::with_val(bits + 60, x + q(1, 5));
+                let power = Float::with_val(bits + 60, rug::ops::Pow::pow(&u, 7));
+                out.set_real(0, 0, &power)?;
+                out.set_real(1, 0, &(Float::with_val(bits + 60, k * k) / &power))?;
+                out.set_real(2, 0, &(Float::with_val(bits + 60, -7) / &u))?;
+                Ok(SampleReport::default())
+            },
+        );
+        let exact = |x: i64| {
+            let u = Float::with_val(BITS, q(5 * x + 1, 5));
+            let y = Float::with_val(BITS, -k * x).exp();
+            let slope =
+                Float::with_val(BITS, &y * -k) / Float::with_val(BITS, rug::ops::Pow::pow(&u, 7));
+            [y, slope].map(|v| Complex::with_val(BITS, v))
+        };
+        let start = vec![exact(0).to_vec()];
+        let mut start = LaneBoundary::supplied(&source, point(0), lanes(1), start, 60);
+        start.errors = vec![vec![0.0; 2]];
+        let result = run(&source, &start, &point(1), &options(32)).unwrap();
+        assert!(result.report.reserve_digits.is_finite());
+        assert!(result.report.target_met, "k = {k}: {:?}", result.report);
+        for (c, exact) in exact(1).iter().enumerate() {
+            let error = difference(&result.boundary.values[0][c], exact);
+            assert!(error <= result.boundary.errors[0][c], "k = {k}, {c}");
+            let largest = start.values[0][c].real().to_f64().abs();
+            assert!(error <= 1e-32 * largest, "k = {k}, {c}");
+        }
+    }
+}
+
+#[test]
 fn functions_of_very_different_size_keep_their_relative_digits() {
     // Expected: with the functions multiplied by 2^(+-400) the same relative
     // values; every number has its own exponent.

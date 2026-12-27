@@ -11,6 +11,9 @@ use super::{ConnectionSource, LaneBoundary, LineConnection, SampleValues, parall
 use crate::{Error, Result, RunContext};
 use rug::{Complex, Rational};
 
+/// Repetitions of a transport that misses its target.
+const REPETITIONS: usize = 2;
+
 /// What a transport that misses its target needs. More points and shorter cells
 /// were tried already, as far as the options allow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,6 +310,8 @@ struct Sample {
 
 struct Solved {
     cell: SolvedCell,
+    /// Largest relative error, 0 if that of the earlier cells hides its own.
+    own: f64,
     /// Digits per point.
     rate: f64,
     /// The reserve of points that it needed.
@@ -477,7 +482,7 @@ impl Run<'_> {
             let quality = self.quality(&solutions, scales);
             let rate = (-quality.tail.log10() / count as f64).clamp(0.0, 9.9);
             let reserve = planned.rate * count as f64 + (2.0 * quality.own).log10();
-            let solved = |solutions, short| {
+            let solved = |solutions, own, short| {
                 Ok(Outcome::Solved(Box::new(Solved {
                     cell: SolvedCell {
                         cell: cell.clone(),
@@ -485,13 +490,14 @@ impl Run<'_> {
                         words: self.words,
                         lanes: solutions,
                     },
+                    own,
                     rate,
                     reserve,
                     short,
                 })))
             };
             if quality.own <= 0.5 * target || quality.hidden {
-                return solved(solutions, false);
+                return solved(solutions, quality.own, false);
             }
             // Rounding, sample errors and errors of earlier cells are noise: against
             // them neither more points nor shorter cells help. It is left if the
@@ -502,7 +508,7 @@ impl Run<'_> {
                 let (own, points) = *converged.get_or_insert((quality.own, count));
                 let promised = 0.5 * rate * (count - points) as f64;
                 if promised >= 1.0 && quality.own > own * 10_f64.powf(-promised) {
-                    return solved(solutions, false);
+                    return solved(solutions, 0.0, false);
                 }
             }
             let missing = (quality.own / (0.3 * target)).log10().clamp(0.0, 1000.0);
@@ -513,7 +519,7 @@ impl Run<'_> {
                     return Ok(Outcome::Split);
                 }
                 if quality.tail <= whole {
-                    return solved(solutions, true);
+                    return solved(solutions, 0.0, true);
                 }
                 return Err(Error::Accuracy(format!(
                     "no convergence for x between {:.6e} and {:.6e} with {count} points ({rate:.2} digits per point): a singular point of the solution that is not among the walls lies on or next to the way",
@@ -639,9 +645,9 @@ fn validate(
 ///
 /// Errors of the samples, of the rounding and of the polynomials of one cell grow
 /// on the rest of the way like those of the start values. Where they miss the
-/// target at the end, the whole transport is repeated once with as many more
-/// digits in the arithmetic and in every cell as were missing, if the supplier
-/// can give them.
+/// target at the end, the whole transport is repeated, at most twice, with as many
+/// more digits in the arithmetic as were missing and in every cell as the way
+/// costs, if the supplier can give them.
 ///
 /// The result is the same, bit by bit, for every number of threads.
 pub fn transport(
@@ -650,39 +656,49 @@ pub fn transport(
     plan: &CollocationPlan,
     context: &RunContext,
 ) -> Result<LaneTransport> {
-    let first = transport_with(source, start, plan, context, false, 0.0)?;
-    let digits = plan.options.digits as i32;
     let largest = |errors: &[f64]| errors.iter().copied().fold(0.0, worse);
-    // Every cell was good by itself, or the transport would have been refused:
-    // what is missing at the end is the growth on the way.
-    let missing = largest(&first.report.defect).log10() + f64::from(digits);
-    if first.report.target_met
-        || first.report.shortfall == Some(Shortfall::Points)
-        || !(-1.0..100.0).contains(&missing)
-        || largest(&first.report.inherited) > 10_f64.powi(-digits)
-    {
-        return Ok(first);
-    }
-    let mut longer = plan.clone();
-    longer.options.guard_digits += missing.ceil() as u32 + 2;
-    if longer.options.validate().is_err() {
-        return Ok(first);
-    }
-    match transport_with(
-        source,
-        start,
-        &longer,
-        context,
-        false,
-        missing.max(0.0) + 1.0,
-    ) {
-        Ok(mut second) => {
-            second.report.samples += first.report.samples;
-            Ok(second)
+    let digits = f64::from(plan.options.digits);
+    let (mut best, mut own) = transport_with(source, start, plan, context, false, 0.0)?;
+    let mut plan = plan.clone();
+    for _ in 0..REPETITIONS {
+        // Every cell was good by itself, or the transport would have been refused:
+        // what is missing at the end is the growth on the way.
+        let defect = largest(&best.report.defect);
+        let missing = defect.log10() + digits;
+        if best.report.target_met
+            || best.report.shortfall == Some(Shortfall::Points)
+            || !(-1.0..100.0).contains(&missing)
+            || largest(&best.report.inherited).log10() > -digits
+        {
+            break;
         }
-        Err(Error::Accuracy(_) | Error::Limit(_)) => Ok(first),
-        Err(error) => Err(error),
+        plan.options.guard_digits += missing.ceil() as u32 + 2;
+        if plan.options.validate().is_err() {
+            break;
+        }
+        // A cell can have been better than it had to be and still be the cause:
+        // then the growth of its errors counts and not what is missing.
+        let growth = if own > 0.0 {
+            (defect / own).log10()
+        } else {
+            0.0
+        };
+        let reserve = growth.max(missing).clamp(0.0, 100.0) + 1.0;
+        match transport_with(source, start, &plan, context, false, reserve) {
+            Ok((mut next, errors)) => {
+                next.report.samples += best.report.samples;
+                if largest(&next.report.defect) < defect {
+                    (best, own) = (next, errors);
+                } else {
+                    best.report.samples = next.report.samples;
+                    break;
+                }
+            }
+            Err(Error::Accuracy(_) | Error::Limit(_)) => break,
+            Err(error) => return Err(error),
+        }
     }
+    Ok(best)
 }
 
 /// Relative decimal digits that the start values need so that their errors alone
@@ -712,6 +728,7 @@ pub fn required_start_digits(
     Ok(needed + f64::from(digits) - 5.0)
 }
 
+/// One transport, and the largest relative error of a cell that reached its target.
 pub(super) fn transport_with(
     source: &dyn ConnectionSource,
     start: &LaneBoundary,
@@ -719,7 +736,7 @@ pub(super) fn transport_with(
     context: &RunContext,
     long: bool,
     reserve: f64,
-) -> Result<LaneTransport> {
+) -> Result<(LaneTransport, f64)> {
     validate(source, start, plan)?;
     let options = &plan.options;
     let connection = source.on_line(&plan.line, &plan.lanes)?;
@@ -764,6 +781,7 @@ pub(super) fn transport_with(
     let mut slowest = f64::INFINITY;
     let mut reserve_digits = 0.0_f64;
     let mut short = false;
+    let mut largest_own = 0.0;
     let mut work = Work::default();
     while let Some(planned) = waiting.pop() {
         let may_split = cells.len() + waiting.len() + 2 <= options.max_cells;
@@ -779,11 +797,13 @@ pub(super) fn transport_with(
             Outcome::Solved(solved) => {
                 let Solved {
                     mut cell,
+                    own,
                     rate,
                     reserve,
                     short: ran_out,
                 } = *solved;
                 short |= ran_out;
+                largest_own = worse(largest_own, own);
                 reserve_digits = reserve_digits.max(reserve);
                 slowest = slowest.min(rate);
                 state = cell.end();
@@ -866,9 +886,10 @@ pub(super) fn transport_with(
         line: plan.line.clone(),
         cells,
     };
-    Ok(LaneTransport {
+    let result = LaneTransport {
         boundary: solution.at(&Rational::from(1))?,
         solution,
         report,
-    })
+    };
+    Ok((result, largest_own))
 }

@@ -40,8 +40,11 @@ fn long_factorisation_and_binary64_factorisation_agree() {
     };
     let plan = plan(&source, &start, &target, &options).unwrap();
     let context = RunContext::default();
-    let [short, long] = [false, true]
-        .map(|long| transport_with(&source, &start, &plan, &context, long, 0.0).unwrap());
+    let [short, long] = [false, true].map(|long| {
+        transport_with(&source, &start, &plan, &context, long, 0.0)
+            .unwrap()
+            .0
+    });
     assert_eq!((short.report.long_blocks, long.report.long_blocks), (0, 1));
     assert!(long.report.corrections < short.report.corrections);
     // y = (exp(3 i x), 3 i exp(3 i x))
