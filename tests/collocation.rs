@@ -1293,6 +1293,42 @@ fn inherited_errors_of_two_functions_never_cancel() {
 }
 
 #[test]
+fn the_sum_of_moduli_bounds_the_errors_of_the_start() {
+    // y_3' = y_1 - y_2 and y_4' = 9 y_3 - 9 y_1. Expected: the exact sums of the
+    // moduli, 2 e and (9 + 9/2 + 9/2) e at x = 1, for errors e of y_1 and y_2 and none
+    // of the others.
+    let source = SampleSource::new(
+        "sums",
+        BlockPattern::new(4, vec![(2, 0), (2, 1), (3, 0), (3, 2)]).unwrap(),
+        vec![],
+        |_: &Line, _: &LaneSet, _: &Rational, bits, out: &mut SampleValues| {
+            for (entry, value) in [1, -1, -9, 9].into_iter().enumerate() {
+                out.set_real(entry, 0, &Float::with_val(bits, value))?;
+            }
+            Ok(SampleReport::default())
+        },
+    );
+    let mut start = real_start(
+        &source,
+        point(0),
+        &[2, 1, 0, 0].map(|value| Float::with_val(BITS, value)),
+    );
+    let e = 1e-25;
+    start.errors = vec![vec![e, e, 0.0, 0.0]];
+    let options = CollocationOptions {
+        start_errors: StartErrors::SumOfModuli,
+        ..options(20)
+    };
+    let result = run(&source, &start, &point(1), &options).unwrap();
+    assert!(result.report.target_met);
+    // y_4 = -9 y_1 + 9/2 (y_1 - y_2): the coefficients are -9/2 and -9/2.
+    for (stated, exact) in result.boundary.errors[0].iter().zip([1.0, 1.0, 2.0, 9.0]) {
+        let ratio = stated / (e * exact);
+        assert!((1.0..1.001).contains(&ratio), "{stated:.6e} {exact}");
+    }
+}
+
+#[test]
 fn a_table_that_does_not_reach_the_end_is_refused() {
     // y' = 20 y. Expected: refused without a sample at x = 1, solved with it.
     let pattern = BlockPattern::new(1, vec![(0, 0)]).unwrap();

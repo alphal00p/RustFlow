@@ -15,13 +15,27 @@ use rug::{Complex, ops::CompleteRound};
 use std::ops::Range;
 
 /// Solves with random weights that measure the propagation of errors.
-pub(super) const PROBES: usize = 8;
-/// Factor on the largest of them, for errors that add up. With eight solves the
-/// estimate was below the largest possible sum of the errors for one value in
-/// 170000 of random systems with 2 to 30 functions, and for one in 90 of sums of
-/// a hundred equal errors. Four solves with signs only and the factor 8 missed
-/// one in 145 and two in five.
-const PROBE_FACTOR: f64 = 12.0;
+pub(super) const PROBES: usize = 12;
+/// Factor on the largest of them, for errors that add up; `docs/collocation.md` has
+/// the measured shares of estimates that are too small.
+const PROBE_FACTOR: f64 = 8.0;
+
+/// The solutions that carry the errors.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Carried {
+    /// How many of them are for the errors of the boundary; [`PROBES`] follow for
+    /// all others.
+    pub(super) boundary: usize,
+    /// Whether those of the boundary have the error of one function each, and their
+    /// moduli are added.
+    pub(super) sum: bool,
+}
+
+impl Carried {
+    pub(super) fn count(&self) -> usize {
+        self.boundary + PROBES
+    }
+}
 /// Bits that every correction must gain.
 const LEAST_GAIN: i32 = 3;
 const MAX_CORRECTIONS: usize = 400;
@@ -750,6 +764,7 @@ pub(super) struct Problem<'a> {
     pub(super) earlier: &'a [f64],
     /// The same errors as [`Probes`] at the start.
     pub(super) probes: &'a Probes,
+    pub(super) carried: Carried,
     /// Number of the cell, for signs of its own.
     pub(super) cell: usize,
     /// Working bits.
@@ -781,22 +796,20 @@ pub(super) struct Solution {
 }
 
 /// Real and imaginary parts of solutions of the equations for errors with
-/// random weights, `[component * 2 PROBES + probe]`: first [`PROBES`] for the errors of
-/// the boundary, then as many for all others.
+/// random weights, `[component * count + probe]`: first those for the errors of the
+/// boundary, then [`PROBES`] for all others; see [`Carried`].
 pub(super) type Probes = [Vec<f64>; 2];
 
 /// The probes at the start of the way for errors of the boundary.
-pub(super) fn first_probes(errors: &[f64]) -> Probes {
+pub(super) fn first_probes(errors: &[f64], carried: Carried) -> Probes {
     let real = errors
         .iter()
         .enumerate()
         .flat_map(|(component, error)| {
-            (0..2 * PROBES).map(move |probe| {
-                if probe < PROBES {
-                    error * weight(Origin::Boundary, 0, component, 0, probe)
-                } else {
-                    0.0
-                }
+            (0..carried.count()).map(move |probe| match carried {
+                Carried { boundary, .. } if probe >= boundary => 0.0,
+                Carried { sum: true, .. } => error * f64::from(u8::from(probe == component)),
+                _ => error * weight(Origin::Boundary, 0, component, 0, probe),
             })
         })
         .collect::<Vec<_>>();
@@ -864,8 +877,8 @@ pub(super) fn solve<const K: usize, const W: usize>(problem: &Problem<'_>) -> Re
             .map(|_| Vector::new(K, dimension))
             .collect(),
         errors: [
-            vec![0.0; dimension * n * 2 * PROBES],
-            vec![0.0; dimension * n * 2 * PROBES],
+            vec![0.0; dimension * n * problem.carried.count()],
+            vec![0.0; dimension * n * problem.carried.count()],
         ],
         inherited: vec![0.0; dimension * n],
         defect: vec![0.0; dimension * n],
@@ -898,7 +911,7 @@ struct State<'a, const K: usize, const W: usize> {
     /// Values at the points of the checks.
     checked: Vec<Vector>,
     /// Real and imaginary parts of the propagated random errors:
-    /// `[(component * n + node) * 2 PROBES + probe]`, first those of the
+    /// `[(component * n + node) * count + probe]`, first those of the
     /// boundary, then the others.
     errors: Probes,
     inherited: Vec<f64>,
@@ -1242,17 +1255,17 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
     /// through all cells as solutions of the equations; the factor for errors
     /// that add up enters the stated errors only, once and not in every cell.
     fn propagate(&mut self, block: &Block, factorisation: &Factorisation, defects: &[f64]) {
-        const COUNT: usize = 2 * PROBES;
         let problem = self.problem;
+        let (carried, count) = (problem.carried, problem.carried.count());
         let (grid, lanes, lane) = (problem.grid, problem.lanes, problem.lane);
         let (n, m) = (grid.len(), block.components.len());
         let size = factorisation.size;
         let rounding = scaled(1.0, 2 - problem.bits as i32);
-        let mut right = [vec![0.0; size * COUNT], vec![0.0; size * COUNT]];
+        let mut right = [vec![0.0; size * count], vec![0.0; size * count]];
         for (c, &component) in block.components.iter().enumerate() {
             for (errors, start) in self.errors.iter_mut().zip(problem.probes) {
-                errors[component * n * COUNT..][..COUNT]
-                    .copy_from_slice(&start[component * COUNT..][..COUNT]);
+                errors[component * n * count..][..count]
+                    .copy_from_slice(&start[component * count..][..count]);
             }
             self.inherited[component * n] = problem.inherited[component];
             self.defect[component * n] = problem.earlier[component];
@@ -1264,14 +1277,16 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
                 }
                 let own = defects[c] / problem.slopes[i] + whole * self.scale[component] * rounding;
                 let coupling = grid.derivative.binary64(i * n, 0);
-                for probe in 0..COUNT {
-                    let mut value = -coupling * self.errors[0][component * n * COUNT + probe];
-                    if probe >= PROBES {
-                        value += own * weight(Origin::Defect, problem.cell, component, i, probe);
+                for probe in 0..count {
+                    let mut value = -coupling * self.errors[0][component * n * count + probe];
+                    if probe >= carried.boundary {
+                        let own_probe = probe - carried.boundary + PROBES;
+                        value +=
+                            own * weight(Origin::Defect, problem.cell, component, i, own_probe);
                     }
-                    right[0][row * COUNT + probe] = value;
-                    right[1][row * COUNT + probe] =
-                        -coupling * self.errors[1][component * n * COUNT + probe];
+                    right[0][row * count + probe] = value;
+                    right[1][row * count + probe] =
+                        -coupling * self.errors[1][component * n * count + probe];
                 }
             }
         }
@@ -1296,15 +1311,15 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
                 let place = column * n + i;
                 let y = self.values.pair(place);
                 sample_errors[c] += a.hypot(b) * y.0.hypot(y.1);
-                let row = ((i - 1) * m + c) * COUNT;
-                let range = place * COUNT..(place + 1) * COUNT;
+                let row = ((i - 1) * m + c) * count;
+                let range = place * count..(place + 1) * count;
                 let from = self.errors[0][range.clone()]
                     .iter()
                     .zip(&self.errors[1][range]);
                 let [re, im] = &mut right;
-                let into = re[row..row + COUNT]
+                let into = re[row..row + count]
                     .iter_mut()
-                    .zip(&mut im[row..row + COUNT]);
+                    .zip(&mut im[row..row + count]);
                 for ((x, y), (u, v)) in into.zip(from) {
                     *x += a * u - b * v;
                     *y += a * v + b * u;
@@ -1315,41 +1330,45 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
                 .zip(block.components.iter().enumerate())
             {
                 let row = (i - 1) * m + c;
-                for probe in PROBES..COUNT {
-                    right[0][row * COUNT + probe] += error
+                for probe in 0..PROBES {
+                    right[0][row * count + carried.boundary + probe] += error
                         * problem.sample_error
-                        * weight(Origin::Sample, problem.cell, component, i, probe);
+                        * weight(Origin::Sample, problem.cell, component, i, PROBES + probe);
                 }
             }
         }
         for row in 0..size {
             for part in &mut right {
-                for value in &mut part[row * COUNT..(row + 1) * COUNT] {
+                for value in &mut part[row * count..(row + 1) * count] {
                     *value = scaled(*value, -factorisation.scales[row]);
                 }
             }
         }
         let [re, im] = &mut right;
-        factorisation.solve(re, im, COUNT);
+        factorisation.solve(re, im, count);
         for (c, &component) in block.components.iter().enumerate() {
             for node in 1..n {
-                let row = ((node - 1) * m + c) * COUNT;
+                let row = ((node - 1) * m + c) * count;
                 let place = component * n + node;
                 let mut largest = [0.0_f64; 2];
-                for probe in 0..COUNT {
+                for probe in 0..count {
                     let (a, b) = (re[row + probe], im[row + probe]);
-                    self.errors[0][place * COUNT + probe] = a;
-                    self.errors[1][place * COUNT + probe] = b;
+                    self.errors[0][place * count + probe] = a;
+                    self.errors[1][place * count + probe] = b;
                     let size = a.hypot(b);
-                    let kind = &mut largest[probe / PROBES];
+                    let boundary = probe < carried.boundary;
+                    let kind = &mut largest[usize::from(!boundary)];
                     // A failed estimate must not look small.
                     *kind = if size.is_nan() {
                         f64::INFINITY
+                    } else if boundary && carried.sum {
+                        *kind + size
                     } else {
                         kind.max(size)
                     };
                 }
-                self.inherited[place] = PROBE_FACTOR * largest[0];
+                let factor = if carried.sum { 1.0 } else { PROBE_FACTOR };
+                self.inherited[place] = factor * largest[0];
                 self.defect[place] = PROBE_FACTOR * largest[1];
             }
         }

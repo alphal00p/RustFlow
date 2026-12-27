@@ -22,6 +22,19 @@ const MAX_POINTS: usize = 1000;
 const MAX_CELLS: usize = 10_000;
 const MAX_THREADS: usize = 1024;
 
+/// How the errors of the start values are carried to the end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StartErrors {
+    /// From twelve solutions with random weights: cheap, and an estimate.
+    #[default]
+    Estimated,
+    /// The sum of the moduli, from one solution for every function: the largest
+    /// error that start values with the stated errors can cause, up to the accuracy
+    /// of the solutions in binary64. The memory grows with the square of the number
+    /// of functions.
+    SumOfModuli,
+}
+
 /// Request of a transport.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CollocationOptions {
@@ -45,6 +58,8 @@ pub struct CollocationOptions {
     pub check_points: usize,
     /// Largest number of cells of the way, up to 10000.
     pub max_cells: usize,
+    /// How the errors of the start values are carried.
+    pub start_errors: StartErrors,
     /// Worker threads, up to 1024. The result does not depend on them, bit by bit.
     pub threads: usize,
 }
@@ -58,6 +73,7 @@ impl Default for CollocationOptions {
             max_points: 120,
             check_points: 2,
             max_cells: 16,
+            start_errors: StartErrors::Estimated,
             threads: 1,
         }
     }

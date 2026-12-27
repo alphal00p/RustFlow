@@ -2,12 +2,12 @@
 use super::arithmetic::{Words, dispatch, words_for};
 use super::grid::{Cell, Grid, largest_defect};
 use super::planner::{
-    CollocationOptions, CollocationPlan, LARGEST_RATE, PlannedCell, cell_points, first_points,
-    halves,
+    CollocationOptions, CollocationPlan, LARGEST_RATE, PlannedCell, StartErrors, cell_points,
+    first_points, halves,
 };
 use super::solver::{
-    Check, Layout, Origin, PROBE_SEED, PROBES, Probes, Problem, Solution, Work, first_probes,
-    solve, weight,
+    Carried, Check, Layout, Origin, PROBE_SEED, PROBES, Probes, Problem, Solution, Work,
+    first_probes, solve, weight,
 };
 use super::{ConnectionSource, LaneBoundary, LineConnection, SampleValues, parallel};
 use crate::{Error, Result, RunContext};
@@ -203,8 +203,8 @@ impl SolvedCell {
 
 impl SolvedCell {
     /// The start of the next cell. The probes are taken out of the solution.
-    fn end(&mut self, number: usize) -> Start {
-        const COUNT: usize = 2 * PROBES;
+    fn end(&mut self, number: usize, carried: Carried) -> Start {
+        let count = carried.count();
         let to = self.cell.to.clone();
         let points = self.at(&to);
         let n = self.nodes.len();
@@ -223,18 +223,19 @@ impl SolvedCell {
             .map(|(lane, point)| {
                 let nodes = std::mem::take(&mut lane.probes);
                 let mut probes = nodes.map(|errors| {
-                    (0..lane.tail.len() * COUNT)
+                    (0..lane.tail.len() * count)
                         .map(|index| {
-                            let (component, probe) = (index / COUNT, index % COUNT);
-                            let along = errors[component * n * COUNT + probe..].iter();
-                            let along = along.step_by(COUNT).zip(&weights);
+                            let (component, probe) = (index / count, index % count);
+                            let along = errors[component * n * count + probe..].iter();
+                            let along = along.step_by(count).zip(&weights);
                             along.map(|(error, weight)| error * weight).sum()
                         })
                         .collect::<Vec<f64>>()
                 });
                 for (index, error) in probes[0].iter_mut().enumerate() {
-                    let (component, probe) = (index / COUNT, index % COUNT);
-                    if probe >= PROBES {
+                    let (component, probe) = (index / count, index % count);
+                    if probe >= carried.boundary {
+                        let probe = probe - carried.boundary + PROBES;
                         *error += lane.tail[component]
                             * weight(Origin::Tail, number, component, 0, probe);
                     }
@@ -310,6 +311,7 @@ struct Run<'a> {
     zeros: Option<Vec<(Rational, Rational)>>,
     /// How many of them had a test of their own.
     tested: usize,
+    carried: Carried,
 }
 
 /// Relative errors of the worst function and lane.
@@ -670,7 +672,7 @@ impl Run<'_> {
         scales: &[Vec<f64>],
         may_split: bool,
     ) -> Result<bool> {
-        const COUNT: usize = 2 * PROBES;
+        let count = self.carried.count();
         const BITS: u32 = 64;
         let rate = solved.rate;
         let cell = &mut solved.cell;
@@ -821,9 +823,9 @@ impl Run<'_> {
                 for node in 0..n {
                     let place = c * n + node;
                     solution.defect[place] += jump;
-                    for probe in PROBES..COUNT {
-                        solution.probes[0][place * COUNT + probe] +=
-                            jump * weight(Origin::Zero, number, c, 0, probe);
+                    for probe in 0..PROBES {
+                        solution.probes[0][place * count + self.carried.boundary + probe] +=
+                            jump * weight(Origin::Zero, number, c, 0, PROBES + probe);
                     }
                 }
             }
@@ -886,6 +888,7 @@ impl Run<'_> {
                 inherited: &start[lane].point.inherited,
                 earlier: &start[lane].point.defect,
                 probes: &start[lane].probes,
+                carried: self.carried,
                 cell: number,
                 bits: self.bits,
                 sample_error: super::arithmetic::scaled(
@@ -1061,6 +1064,9 @@ pub(super) fn transport_with(
         ));
     }
     let bits = options.bits();
+    let sum = options.start_errors == StartErrors::SumOfModuli;
+    let boundary = if sum { source.dimension() } else { PROBES };
+    let carried = Carried { boundary, sum };
     let mut run = Run {
         plan,
         connection: &*connection,
@@ -1077,6 +1083,7 @@ pub(super) fn transport_with(
             None => connection.denominator_zeros(),
         },
         tested: 0,
+        carried,
     };
     if connection.points().is_none() {
         run.regular_start()?;
@@ -1091,7 +1098,7 @@ pub(super) fn transport_with(
                 inherited: errors.clone(),
                 defect: vec![0.0; errors.len()],
             },
-            probes: first_probes(errors),
+            probes: first_probes(errors, carried),
         })
         .collect::<Vec<_>>();
     let mut scales = start
@@ -1138,7 +1145,7 @@ pub(super) fn transport_with(
                 largest_own = worse(largest_own, own);
                 reserve_digits = reserve_digits.max(reserve);
                 slowest = slowest.min(rate);
-                state = cell.end(cells.len());
+                state = cell.end(cells.len(), run.carried);
                 for (lane, scales) in cell.lanes.iter().zip(&mut scales) {
                     work.corrections = work.corrections.max(lane.work.corrections);
                     work.long_blocks += lane.work.long_blocks;
