@@ -665,7 +665,11 @@ fn eliminate(x: &mut [f64], row: usize, other: usize, count: usize, factor: f64)
     let (low, high) = x.split_at_mut(row.max(other) * count);
     let low = &mut low[row.min(other) * count..][..count];
     let high = &mut high[..count];
-    let (target, from) = if row > other { (high, low) } else { (low, high) };
+    let (target, from) = if row > other {
+        (high, low)
+    } else {
+        (low, high)
+    };
     for (value, other) in target.iter_mut().zip(from) {
         *value -= factor * *other;
     }
