@@ -1451,3 +1451,54 @@ fn a_pole_at_the_start_of_the_way_is_refused() {
     // All solutions C x start with 0.
     refused_at(0, "1/x", 0.0);
 }
+
+#[test]
+fn values_whose_errors_have_no_binary64_number_are_refused() {
+    // y'' = -9 y with samples that are wrong at random by 10 percent. Expected:
+    // missed at the size 1, refused at the sizes 2^-1100 and 2^1100.
+    let pattern = BlockPattern::new(2, vec![(0, 1), (1, 0)]).unwrap();
+    let source = SampleSource::new(
+        "rough oscillator",
+        pattern,
+        vec![],
+        |_: &Line, _: &LaneSet, x: &Rational, bits, out: &mut SampleValues| {
+            let error = sign(x.to_f64().to_bits());
+            out.set_real(0, 0, &Float::with_val(bits, 1))?;
+            out.set_real(
+                1,
+                0,
+                &(Float::with_val(bits, 0.9 * f64::from(error)) - 9u32),
+            )?;
+            Ok(SampleReport::default())
+        },
+    );
+    for power in [0, -1100, 1100] {
+        let values = [Float::with_val(BITS, 1) << power, Float::new(BITS)];
+        let start = real_start(&source, point(0), &values);
+        let result = run(&source, &start, &point(1), &options(10));
+        match (power, result) {
+            (0, Ok(result)) => assert!(!result.report.target_met),
+            (0, Err(Error::Accuracy(_))) | (_, Err(Error::Unsupported(_))) => {}
+            // Its errors are infinite already at the start.
+            (1100, Err(Error::InvalidInput(_))) => {}
+            (_, other) => panic!("2^{power}: {other:?}"),
+        }
+    }
+    // A function of the size 2^-1100 that a large one drives.
+    let source = SampleSource::new(
+        "small driven function",
+        BlockPattern::new(2, vec![(1, 0)]).unwrap(),
+        vec![],
+        |_: &Line, _: &LaneSet, _: &Rational, bits, out: &mut SampleValues| {
+            out.set_real(0, 0, &(Float::with_val(bits, 1) >> 1100))?;
+            Ok(SampleReport::default())
+        },
+    );
+    let start = real_start(
+        &source,
+        point(0),
+        &[Float::with_val(BITS, 1), Float::new(BITS)],
+    );
+    let result = run(&source, &start, &point(1), &options(10));
+    assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+}

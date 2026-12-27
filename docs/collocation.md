@@ -133,7 +133,9 @@ not, because the way is divided there.
 A way on which the matrix has a pole at its start or end is refused, also where the solution is
 regular there. Do not use it to start or end at a singular point, to go around a branch point (choose
 complex points and one call for every line), for Laurent coefficients in epsilon (take
-several values as lanes), where a proof of the error is needed, or beyond 1024 bits.
+several values as lanes), for functions smaller than about `2^-1020 10^digits` or larger than
+`2^1000`, whose errors have no binary64 number (refused; multiply them by a power of two),
+where a proof of the error is needed, or beyond 1024 bits.
 Lines with complex coordinates are refused for explicit systems with square roots.
 
 ## Open point

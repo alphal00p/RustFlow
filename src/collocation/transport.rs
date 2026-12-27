@@ -2,7 +2,8 @@
 use super::arithmetic::{Words, dispatch, words_for};
 use super::grid::{Cell, Grid};
 use super::planner::{
-    CollocationPlan, LARGEST_RATE, PlannedCell, cell_points, first_points, halves,
+    CollocationOptions, CollocationPlan, LARGEST_RATE, PlannedCell, cell_points, first_points,
+    halves,
 };
 use super::solver::{
     Check, Layout, Origin, PROBE_SEED, PROBES, Probes, Problem, Solution, Work, first_probes,
@@ -356,6 +357,31 @@ fn ratio(error: f64, scale: f64) -> f64 {
 fn distance(x: &Rational, zero: &(Rational, Rational)) -> Float {
     let real = Float::with_val(64, Rational::from(x - &zero.0));
     real.hypot(&Float::with_val(64, &zero.1))
+}
+
+/// Refuse functions whose errors have no binary64 number. `exponents` are those
+/// of the largest value of every function.
+fn representable(exponents: &[Option<i32>], options: &CollocationOptions) -> Result<()> {
+    const LEAST: i32 = -1020;
+    let Some(top) = exponents.iter().copied().flatten().max() else {
+        return Ok(());
+    };
+    let digits = (f64::from(options.digits) * std::f64::consts::LOG2_10).ceil() as i32;
+    for (component, exponent) in exponents.iter().enumerate() {
+        let Some(exponent) = *exponent else { continue };
+        // Below the resolution next to the largest function only the value counts.
+        let error = if exponent < top - options.bits() as i32 {
+            exponent
+        } else {
+            exponent - digits
+        };
+        if error < LEAST || exponent > 1000 {
+            return Err(Error::Unsupported(format!(
+                "function {component} has the size 2^{exponent}, for which binary64 numbers cannot hold the errors: multiply it by a power of two in the equations and the start values"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Maximum that keeps a failure visible.
@@ -858,6 +884,13 @@ fn validate(
     {
         return refuse("start values and errors must be finite, errors not negative");
     }
+    for lane in &start.values {
+        let exponents = lane
+            .iter()
+            .map(|value| value.real().get_exp().max(value.imag().get_exp()))
+            .collect::<Vec<_>>();
+        representable(&exponents, &plan.options)?;
+    }
     Ok(())
 }
 
@@ -1034,6 +1067,9 @@ pub(super) fn transport_with(
                 if run.near_zeros(cells.len(), &mut solved.cell, &scales, may_split)? {
                     waiting.extend(split(&planned.cell));
                     continue;
+                }
+                for lane in &solved.cell.lanes {
+                    representable(&lane.exponents(), options)?;
                 }
                 let Solved {
                     mut cell,

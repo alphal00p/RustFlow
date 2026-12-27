@@ -82,7 +82,26 @@ pub(super) struct Vector {
     pub(super) imaginary: Words,
 }
 
+impl Solution {
+    /// Largest exponent of every function at the nodes, `None` for zero.
+    pub(super) fn exponents(&self) -> Vec<Option<i32>> {
+        let n = self.defect.len() / self.tail.len();
+        (0..self.tail.len())
+            .map(|c| {
+                (c * n..(c + 1) * n)
+                    .filter_map(|place| self.values.modulus_exponent(place))
+                    .max()
+            })
+            .collect()
+    }
+}
+
 impl Vector {
+    fn modulus_exponent(&self, index: usize) -> Option<i32> {
+        let exponent = self.exponent(index);
+        (exponent > i32::MIN / 8).then_some(exponent)
+    }
+
     pub(super) fn new(words: usize, length: usize) -> Self {
         Self {
             real: Words::new(words, length),
