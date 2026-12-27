@@ -1,7 +1,9 @@
 //! The transport over the cells of a plan, its error estimate and its solution.
 use super::arithmetic::{Words, dispatch, words_for};
 use super::grid::{Cell, Grid};
-use super::planner::{CollocationPlan, PlannedCell, cell_points, first_points, halves};
+use super::planner::{
+    CollocationPlan, LARGEST_RATE, PlannedCell, cell_points, first_points, halves,
+};
 use super::solver::{
     Check, Layout, PROBES, Probes, Problem, Solution, Work, first_probes, sign, solve,
 };
@@ -769,6 +771,7 @@ pub(super) fn transport_with(
             Outcome::Split => {
                 let [first, second] = halves(&planned.cell, &plan.zeros).map(|(cell, rate)| {
                     let points = first_points(rate, options);
+                    let rate = rate.min(LARGEST_RATE);
                     PlannedCell { cell, rate, points }
                 });
                 waiting.extend([second, first]);

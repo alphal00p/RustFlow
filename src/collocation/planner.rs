@@ -14,7 +14,7 @@ use symbolica::prelude::{
 /// Digits per point below which a cell is split.
 const LEAST_RATE: f64 = 0.4;
 /// Digits per point that are assumed where no wall is known.
-const LARGEST_RATE: f64 = 1.2;
+pub(super) const LARGEST_RATE: f64 = 1.2;
 
 /// Request of a transport.
 #[derive(Clone, Debug, PartialEq)]
