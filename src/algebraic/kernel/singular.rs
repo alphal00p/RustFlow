@@ -672,6 +672,12 @@ pub(super) fn approximate_zeros(line: &[Gaussian]) -> Option<Vec<(Gaussian, f64)
 
 /// See [`approximate_zeros`].
 fn binary64_zeros(line: &[Gaussian]) -> Option<Vec<(Gaussian, f64)>> {
+    aberth_zeros(line, false)
+}
+
+/// The zeros of [`approximate_zeros`]; with `isolated` those whose disks are small
+/// next to their distances from each other instead of from the segment.
+fn aberth_zeros(line: &[Gaussian], isolated: bool) -> Option<Vec<(Gaussian, f64)>> {
     type Pair = (f64, f64);
     let add = |a: Pair, b: Pair| (a.0 + b.0, a.1 + b.1);
     let sub = |a: Pair, b: Pair| (a.0 - b.0, a.1 - b.1);
@@ -790,7 +796,16 @@ fn binary64_zeros(line: &[Gaussian]) -> Option<Vec<(Gaussian, f64)>> {
         let distance = (re - re.clamp(0.0, 1.0)).hypot(im);
         // Also when any of them is not a number.
         #[allow(clippy::neg_cmp_op_on_partial_ord)]
-        if !(radius <= DISTANCE_ACCURACY * distance) {
+        let small = if isolated {
+            let nearest = (0..degree)
+                .filter(|&j| j != i)
+                .map(|j| modulus(sub(zeros[i], zeros[j])))
+                .fold(f64::INFINITY, f64::min);
+            radius <= 1e-3 * nearest * unit
+        } else {
+            radius <= DISTANCE_ACCURACY * distance
+        };
+        if !small {
             return None;
         }
         let zero = (zero.re.try_to_rational()?, zero.im.try_to_rational()?);
@@ -985,6 +1000,18 @@ pub(crate) fn line_zeros(line: Vec<Gaussian>) -> Option<Vec<Gaussian>> {
             (re - re.clamp(0.0, 1.0)).hypot(im) > 1e-6
         })
     };
+    // Simple zeros far enough from each other: Newton's iteration does the rest.
+    let refined = |line: &[Gaussian]| {
+        let zeros = aberth_zeros(line, true)?;
+        let p = Precision { bits: 512 };
+        let line = to_complex(p, line);
+        let polish =
+            |(zero, _): (Gaussian, f64)| polished(p, &line, Ring::rational(p, &zero.0, &zero.1));
+        exact(zeros.into_iter().map(polish).collect())
+    };
+    if let Some(zeros) = refined(&line) {
+        return Some(zeros);
+    }
     // A zero next to the segment: the exact factors have simple zeros, and most of
     // them are far away again.
     let mut result = Vec::new();
@@ -994,6 +1021,8 @@ pub(crate) fn line_zeros(line: Vec<Gaussian>) -> Option<Vec<Gaussian>> {
             result.push((-zero.0, -zero.1));
         } else if let Some(zeros) = binary64_zeros(&factor) {
             result.extend(zeros.into_iter().map(|(zero, _)| zero));
+        } else if let Some(zeros) = refined(&factor) {
+            result.extend(zeros);
         } else {
             // Two zeros close to each other next to the segment need many bits.
             let zeros = solved(&factor, variable, 128)

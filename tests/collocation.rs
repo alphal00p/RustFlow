@@ -1430,6 +1430,38 @@ fn slowly_falling_coefficients_leave_a_larger_rest() {
 }
 
 #[test]
+fn zeros_of_a_large_denominator_are_found_quickly() {
+    // Degree 53 with a zero on the way, and a pair at the distance 1e-12 besides.
+    // Expected: every zero once, both exact places among them, in seconds.
+    let far = (0..26)
+        .map(|k| format!("((x-{}/97)^2+{}/53)", 13 * k % 97, 1 + 7 * k % 11))
+        .collect::<Vec<_>>()
+        .join("*");
+    let clock = std::time::Instant::now();
+    for (near, count) in [("(x-3/7)", 53), ("(x-3/7)^2*((x-2/5)^2+1/10^24)", 55)] {
+        let source = explicit(&[&[&format!("1/(({far}+1/7919)*{near})")]]);
+        let line = Line {
+            from: place(0),
+            to: place(1),
+        };
+        let connection = source.on_line(&line, &lanes(1)).unwrap();
+        let zeros = connection.denominator_zeros().unwrap();
+        assert_eq!(zeros.len(), count);
+        let found = |re: Rational, im: Rational| {
+            zeros.iter().any(|zero| {
+                let near = |a: &Rational, b: &Rational| {
+                    Rational::from(a - b).abs() < Rational::from((1, 1_i64 << 60))
+                };
+                near(&zero.0, &re) && near(&zero.1, &im)
+            })
+        };
+        assert!(found(q(3, 7), Rational::new()));
+        assert!(count == 53 || found(q(2, 5), q(1, 1_000_000_000_000)));
+    }
+    assert!(clock.elapsed().as_secs() < 20);
+}
+
+#[test]
 fn a_narrow_false_pair_is_no_obstacle() {
     // y = (x - 2/5)^2 + d^2 is regular although its matrix has poles at the
     // distance d. Expected: solved, also with a second function that mixes in.
