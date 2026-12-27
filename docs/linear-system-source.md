@@ -25,7 +25,7 @@ let system = LinearSystem {
     order,          // all unknowns, the lowest first
     free,           // the functions of the connection
     derivatives,    // their derivatives in terms of unknowns
-    walls,          // the known singular surfaces of the functions
+    walls,          // the known singular surfaces of the functions, see "Limits"
 };
 let source = SystemSource::record(&system, &RecordOptions::default())?;
 source.report();                        // rows, products, entries, relations
@@ -137,15 +137,17 @@ most `d / 2^62`; for `d = 100` and `10^7` entries the chance that a single point
 hides any entry is `2 * 10^-10`, and an entry must be hidden at both points. To
 exclude also what is not accidental, an exact control forms a random combination
 of all derivatives from the *original* equations, with all their unknowns, and
-compares with the entries that the program states. It runs
+compares with the entries that the program states. A coefficient that `2^62 - 57`
+divides would count as zero everywhere, so the control uses `2^61 - 1` as a second
+prime. It runs
 
 * at the end of `record`, at a third independent point,
 * in every `on_line`, at a random point of the line,
 * on request with `SystemSource::control`, at any point.
 
 The rows that are formed once for a line are taken at another point in this
-control, so a wrong mark is seen as well. The control works modulo the prime and
-costs a small part of a sample. It says nothing about rounding.
+control, so a wrong mark is seen as well. The control costs a small part of a sample
+and says nothing about rounding.
 
 ## Samples
 
@@ -157,7 +159,7 @@ row, the row to which it is added gets a larger unit first.
 
 The instructions of AVX-512 with IFMA are used if the processor has them. The
 portable version gives the same bits, and so does any number of threads and any
-grouping of the lanes and points. Lanes that do not fill a vector share it with
+grouping of the points. Lanes that do not fill a vector share it with
 those of other points if the transport asks for several samples at once
 (`sample_many`): with 11 lanes, two points take three vectors and not four. With 8
 or 16 lanes there is nothing to share. In whole samples of 3 * 10^5 to 4 * 10^6 products
@@ -174,29 +176,56 @@ lifetimes of the rows and not from their number.
 ## Accuracy
 
 `sample(x, bits, ..)` aims at `bits` good bits of every entry, relative to its own
-size.
+size. **What it finds out about its errors is an estimate and not a bound.**
 
-* The loss by cancellations is measured where a line is first used: at three
-  points, in the middle and near both ends, with two lengths. The length of all
-  samples follows from the larger loss and a margin of eight bits. At the first
-  of these points one lane is compared with a replay in ordinary multi-precision
-  numbers, which shares no arithmetic with the limbs. These points are not those
-  of the transport: that would save a small part of its time, but the samples
-  would then be judged by themselves.
-* Every replay notes how much each pivot has lost. If one lost more than 16 bits
-  beyond the measured points, for example near a false pole, the sample is
-  repeated with longer numbers until two lengths agree. If that fails with twice
-  the length, a pole is reported.
-* An entry that is much smaller at `x` than at the measured points, for example
-  near one of its zeros, may miss some bits relative to its own size.
-  `SampleReport::lost_bits` states an upper estimate.
+* **The loss is measured at every sample, for every lane and every entry.** All
+  numbers of a row are rounded relative to the unit of the row, a small one as much
+  as a large one. A second, shorter replay changes every number of every row at
+  random by up to `2^16` units in the last place, more than the roundings of the
+  row. By how many bits more than that an entry moves, relative to its own size, is
+  its loss. An entry that is small in its row, a cancellation, and a chain of small
+  pivots that each lose a little are all contained, because the elimination itself
+  carries them.
+* **The length follows from the loss**, with a margin of 20 bits. The loss at
+  three points of the line, in the middle and near both ends, only serves to guess the
+  first length. If the measured loss asks for more, the sample is repeated with
+  longer numbers, up to 64 limbs.
+* **Two replays that both give zero agree in nothing.** The entry is zero if exact
+  arithmetic modulo two primes says so; otherwise longer numbers are taken
+  until 32 leading bits agree. If the longest do not suffice, the point is
+  reported as a pole.
+* At the first of the three points one lane is compared with a replay in
+  ordinary multi-precision numbers, which shares no arithmetic with the limbs.
 
-These are estimates and not bounds. The result depends on `x` and `bits` only.
+So a sample either has the bits that were asked for, by this estimate, or it is
+reported as a pole or refused. `SampleReport::lost_bits` is always 0.
+
+A random number can be small by accident, and then the loss of an entry comes out too small. In
+811000 entries of random systems, of wide rows and of chains of 5 to 34 small pivots
+the true rounding exceeded the measured loss by `m` bits or more in a fraction of at
+most `0.15 * 2^-m`; the largest excess was 16 bits. With the margin of 20 bits about one entry
+in `10^7` has a last bit that is wrong, and one in `10^10` ten of them. In a long
+calculation with very many entries single misses are therefore to be expected.
+What sees them:
+
+* **In a transport, the test of the equations.** An entry that is wrong at one point
+  does not fit the samples beside it. It leaves a defect and larger last coefficients
+  and so enters the stated errors. In 3000 random transports with one wrong entry in one
+  sample, each with a relative error between `10^12` and `10^-8` times the target, 543
+  results were wrong by more than the target, and none of these stated that the
+  target was met. The stated errors were too small in 10, by up to 15 times. The samples
+  also have more bits than the target needs, `guard_digits`.
+* **In `reduce_words` and `all_values`, nothing.** They compute at one point. If a
+  number matters, compute it again with some tens of bits more and compare.
+
+The result depends on the line, `x`, `bits` and the set of lanes. The length follows
+the lane that loses most, so a lane that is asked for alone can have other last bits, beyond
+the requested ones.
 
 An unknown whose size differs from that of the others by many orders of magnitude
 makes its pivots small in every row, and each of them costs digits with limbs.
-The loss is then seen, and longer numbers are used. It is better to normalise the
-unknowns to similar size.
+Longer numbers are then used. It is better to normalise the unknowns to similar
+size.
 
 ## When a transport misses its target
 
@@ -239,10 +268,13 @@ the choices of the record: two records of one system describe the same functions
 * Points must be real. A line through complex points is refused as unsupported.
 * The denominators of the derivatives must be coefficients of the system. A zero
   of one, or of a pivot, is reported as a pole of the sample.
-* The source does not know the zeros of its denominators
-  (`CollocationReport::denominator_zeros` is `None`), so a singular point of the
-  functions that is not among the `walls` and lies in a gap between two points of the
-  transport is not noticed, and the stated errors do not contain what it changes.
+* **Without known walls a transport is not protected between two samples.** The source
+  does not know the zeros of its denominators (`CollocationReport::denominator_zeros` is
+  `None`). A singular point of the functions that is not among the `walls` and lies in
+  a gap between two points of the transport is not noticed, and the stated errors do not
+  contain what it changes. Give every singular surface that you know, also those that
+  you believe to be far from the way. If you know none, compare with a transport on
+  another way.
 * The free unknowns must suffice for the derivatives, see below.
 * A relation is found only if the equations contain it. Functions that depend on
   each other by equations that are not given stay in the matrix.
@@ -253,10 +285,12 @@ the choices of the record: two records of one system describe the same functions
 | --- | --- | --- |
 | the equations do not reduce unknowns to the free ones | With all equations used, the derivatives still contain the unknown that is named. The equations need not be wrong; they, or the functions, are too few. | Add equations that contain it, or make it a function of the connection with its own derivatives. |
 | other rows at two random points; a denominator vanishes at a random number | An accident of the random numbers. | Another `RecordOptions::seed`. |
-| the record does not reproduce its equations | Something was left out that does not vanish. | Use no sample of this record. Record with another seed; the same error once more is an error of the module. |
+| the pivot of an unknown vanishes at the point of the control; the elimination divides by a number that vanishes on the whole line | The record is good, but its elimination does not exist at this point, on this line or for the lane that is named. | Leave the value of the parameter out, go another way, or record the equations in another order. |
+| the record does not reproduce its equations | Something was left out that does not vanish, for example a coefficient that the first prime divides. | Use no sample of this record. Record with another seed; the same error once more is an error of the module. |
 | two ways to compute the matrix do not agree | The limbs and ordinary numbers give different matrices. | An error of the module. More digits do not help. |
-| cancellations leave no digits of the matrix on this line | Even 48 limbs do not suffice, or a pivot vanishes everywhere on the line. | Normalise the unknowns to similar size, or choose another line. |
-| cancellations leave less than the requested bits of a word | The same at one point. | Another point. |
+| an entry of the matrix is not zero, but too far below the other numbers of its elimination | Even 64 limbs do not suffice at any point that was tried. | Normalise the unknowns to similar size, or choose another line. |
+| the point is too close to one where a pivot vanishes; a factor of a word is not zero, but too far below the other numbers | The same at the point of a word. | Another point, or normalised unknowns. |
+| a start value is not finite | A value given to `start` is infinite or no number. | Correct it. |
 | the equations do not reduce the word to the free unknowns | This word contains an open unknown that does not cancel. | Exact factors, more equations with the unknown that is named, or it as a function of the connection. |
 | the record did not keep an unknown for words | The word contains an unknown that `RecordOptions::words` did not name. | Record once more with its name. |
 | the record does not reproduce the words modulo a prime, or a pivot vanishes at the point | The control of the words failed. | Another point; if it fails there too, another seed. |

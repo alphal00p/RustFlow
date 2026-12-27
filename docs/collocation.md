@@ -10,7 +10,7 @@ On the line `v(x) = v_0 + x (v_1 - v_0)`, `0 <= x <= 1`, the system is
 `y'(x) = A(x) y(x)`. Poles of `A` where `y` is regular (false poles, which another
 basis would not have) limit every power series, because the series of `A` stops
 there. They do not limit a polynomial in `x` that approximates `y` itself. They are not free:
-in the [measured](collocation-benchmarks.md) synthetic systems 34 samples became 69 with
+in the [measured](collocation-benchmarks.md) synthetic systems 36 samples became 96 with
 52 false poles.
 
 With a variable `u(x)`, points `x_0 = 0, x_1, ..., x_N` and the derivative `D` of the
@@ -54,10 +54,13 @@ that resolution instead: its error is then not relative to itself.
 "Carried" means: twelve solutions with errors that have weights go through the whole way
 and take up the errors of every cell; the largest of them times 8 is stated. A weight is a
 sign times a number between 1/2 and 3/2. The weights are pseudo-random but fixed: the seed
-is part of the report, and the same transport gives the same numbers. **These are estimates
-and no bounds.** The number of solutions decides how often an estimate is below the
-largest error that errors of the stated sizes can cause. Two measurements, on random
-systems with known propagation:
+is part of the report, and the same transport gives the same numbers. The errors of the
+start values are carried in this way for more than 64 functions only. For up to 64 every
+function has a solution of its own with its error alone, and the moduli are added.
+
+**These are estimates and no bounds.** The number of solutions decides how often an
+estimate is below the largest error that errors of the stated sizes can cause. Two
+measurements, on random systems with known propagation:
 
 | Solutions, weights | 813120 values from 600 systems | two equal errors |
 |---|---|---|
@@ -79,9 +82,21 @@ of systems with 2 to 30 functions, and sums of 100 equal errors:
 | 12, 1/2 to 3/2, 8 (now) | none | 4.3 % |
 
 So many errors of the same size that all add up can still exceed the estimate; with random
-signs they never did. `StartErrors::SumOfModuli` in the options carries the errors of the start
-with one solution for every function instead and adds the moduli. Within one cell this is
-the largest error that the start values can cause; the other errors stay estimates.
+signs they never did. The share grows with their number: 4 % for 100 equal errors that all add
+up, 33 % for 200, 63 % for 300 and 88 % for 447, by up to a factor of 4.
+
+There are also combinations of errors that all twelve solutions miss, without any limit to the
+factor. Chance does not find them, a search does: for `y' = c_1 y_1 + ... + c_30 y_30` with
+certain integers `c_i` up to 41 the estimate was `10^4` times too small, for 14 functions 45
+times. So the errors of the start values of up to 64 functions are not estimated in this way,
+and for more `StartErrors::SumOfModuli` in the options carries them one by one too. This is the
+largest error that start values with the stated errors can cause, up to the accuracy of
+the solutions in binary64 and except for false poles, see below. Its cost is one more
+right-hand side for every function. The errors of the cells are always estimated.
+
+At a single point of the check the defect can vanish by chance: one in 6000 random equations
+had an error above the stated one with one such point, none with two. At least two are
+needed; the default is 2.
 
 The estimates are of first order. If the errors of a cell reach a tenth of the solution, or
 if the coefficients do not fall, **no error is known**: the transport then divides the way or
@@ -128,15 +143,25 @@ for, or the options allow too few points or cells.
   other. A pair of poles at the distance `1e-12` changes the solution by a finite factor
   and leaves no trace at the points. `ExplicitSource` therefore gives the zeros of its
   denominators, and the transport takes a sample next to each one that is so close:
-  a singular point is refused with its place, a false pole is no obstacle, and a singular
-  point too weak to be told from the error of the solution enters the errors. Farther
-  zeros that can limit the rate of the cell are tested too, for the errors only: one
+  a singular point is refused with its place, and a false pole is no obstacle. What the
+  equations leave next to a zero can also come from the errors of the solution, its start
+  values included, times the large matrix. Then the two cannot be told apart, and the whole
+  change that a singular point of this strength would make enters the errors, of this
+  function and of those that follow from it. Next to a false pole the errors can therefore
+  be larger than elsewhere; more digits or better start values make them smaller. The errors
+  that come into a cell excite the same poles, and this is carried too. A singular point whose
+  rest is cancelled by the error of the solution to many digits would be missed. In 24000
+  random systems with such a zero, two thirds of them singular, no error was above the stated
+  one where the target was met, and two, by at most one percent, where it was not. Another
+  0.4 % were refused although they had no singular point or named none.
+  Farther zeros that can limit the rate of the cell are tested too, for the errors only: one
   sample where the defect is largest, a second one for a pair of conjugate zeros, whose
   parts can cancel at one place, and the integral of the shape through them. A zero at
   the distance `1e-12` of an end or less counts as a pole there. For a function, stored
   samples, an unreduced linear system and other suppliers that do not give their zeros
   `denominator_zeros` in the report is `None`: then all singular points must be declared as
-  walls. Essential singularities whose residue is hidden under the error of the solution
+  walls, and **a singular point between two samples that is not declared is not noticed**.
+  Essential singularities whose residue is hidden under the error of the solution
   times the matrix are not found either.
 
 ## When to use it
@@ -146,7 +171,7 @@ for, or the options allow too few points or cells.
 | many values of epsilon at once | collocation |
 | many false poles, or false poles on the way | collocation |
 | the matrix is known only at points | collocation |
-| one value of epsilon, some hundred functions, a system that `AlgebraicKernel` accepts | `AlgebraicKernel`, faster by 2 to 3 |
+| one value of epsilon, some hundred functions, a system that `AlgebraicKernel` accepts | `AlgebraicKernel`, 2.5 to 3.3 times as fast |
 | the same with some ten functions | either; the [measured times](collocation-benchmarks.md) differ in both directions |
 | several Laurent orders in epsilon, or proven error bounds | `AlgebraicKernel` |
 | start or end at a singular point | the other engines |
@@ -154,16 +179,22 @@ for, or the options allow too few points or cells.
 "Many values" is measured for eight on one system with 447 functions (loaded machine, one
 core, 16 digits): per value the collocation was faster than `AlgebraicKernel` with one
 value on two segments; on the third the difference was within the variation of the times.
+These times, and the factor 2.5 to 3.3, are of the first version. The present one tests the
+zeros of denominators and carries more errors; it takes more samples in some cases, and has
+not been measured in full.
 
 A wall *on* the way must be declared; one next to it can cost more samples declared than
 not, because the way is divided there.
 
 A way on which the matrix has a pole at its start or end is refused, also where the solution is
-regular there. Do not use it to start or end at a singular point, to go around a branch point (choose
+regular there: start values at a pole do not determine the solution. With stored points this
+needs the start among them. `TabulatedSource::record` adds it; for another supplier without it
+`start_tested` in the report is false, and nobody has looked. Do not use it to start or end at a singular point, to go around a branch point (choose
 complex points and one call for every line), for Laurent coefficients in epsilon (take
 several values as lanes), for functions smaller than about `2^-1020 10^digits` or larger than
-`2^1000`, whose errors have no binary64 number (refused; multiply them by a power of two),
-where a proof of the error is needed, or beyond 1024 bits.
+`2^1000`, whose errors have no binary64 number (refused; multiply them by a power of two. Only
+next to a function larger by more than the bits of the arithmetic a small one is accepted down
+to `2^-1020`; its error is then stated as `2^-1022` at least), where a proof of the error is needed, or beyond 1024 bits.
 Lines with complex coordinates are refused for explicit systems with square roots.
 
 ## Open point

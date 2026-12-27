@@ -193,6 +193,10 @@ supports persistent transport caches across processes.
 - [`collocation`](docs/collocation.md) transports a linear system between regular points
   by one polynomial on the whole way, from samples of its matrix at some tens of points; poles
   of the matrix that the solution does not have may lie on the way.
+- [`linear_source`](docs/linear-system-source.md) gives these samples straight from an unreduced
+  sparse linear system, for example the integration-by-parts identities of a family with the
+  derivatives of its masters: one elimination is recorded modulo a prime and repeated
+  with real numbers at every point, for several values of epsilon side by side.
 - [`contour::PrescribedContour`](docs/prescribed-contours.md) constructs real-axis
   detours from explicit polynomial prescriptions, retaining exact root identities
   and certified isolation disks from Symbolica.

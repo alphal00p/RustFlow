@@ -36,9 +36,11 @@ So for the systems of 12 and 27 integrals that version was no longer faster than
 irreducible denominator of that degree. In the top corner its first pass just missed the
 target and was repeated.
 
-**The present version has not been measured in full.** It has twelve error solutions, evaluates
-every place of the test of zeros once, solves shared factors of denominators once and has a
-faster method for close zeros. Of these only the first two were in the one measurement that
+**The present version has not been measured in full.** It has twelve error solutions, or one for
+every function up to 64, evaluates every place of the test of zeros once, solves shared factors
+of denominators once and has a faster method for close zeros. It takes 36, 39, 55 and 96 samples
+for the four synthetic systems, 51 and 45 for those of 12 and 27 integrals. Of these changes
+only twelve error solutions and the places taken once were in the one measurement of times that
 exists, next to the version of the tables below at the same load:
 
 | System | Version of the tables below | with twelve error solutions |

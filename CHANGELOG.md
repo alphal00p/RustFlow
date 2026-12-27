@@ -60,8 +60,10 @@
 - Collocation transport (`collocation`, `docs/collocation.md`): linear systems between regular points by one polynomial on the
   whole way, from some tens of samples of the matrix. False poles of the matrix may lie on the way; true singular surfaces are
   given as walls and tested exactly. Several values of one parameter side by side; suppliers from exact rational and
-  algebraic systems, functions and stored samples (`ConnectionSource`); error estimates from last coefficients, defects
-  and start values. The other engines are unchanged and do not use it.
+  algebraic systems, functions and stored samples (`ConnectionSource`); error estimates, no bounds, from last coefficients,
+  defects and start values. What a hidden singular point next to a zero of a denominator could change enters the errors, also
+  if errors of the solution or of the start values explain what is seen there. The errors of the start values of up to 64
+  functions are carried one by one. The other engines are unchanged and do not use it.
 - Complex paths in the algebraic kernel (`docs/complex-paths.md`): `AlgebraicKernel::transport_path` takes points with
   Gaussian rational coordinates. A complex segment is restricted exactly (Gaussian integer polynomials in the segment
   parameter); a factor that is complex there enters the charts as `|q^d F|^2` with the conjugates of its powers in the
@@ -102,9 +104,9 @@
   systems) and `evaluate` with the three nonplanar boundaries that carry weight (`uses_first_nonplanar_crossing`).
 - Differential equations from an unreduced linear system (`linear_source::{LinearSystem, SystemSource}`): a source of `A(x)`
   for transport by collocation that replays one elimination of sparse equations, recorded modulo a 62-bit prime, in
-  fixed-point numbers of 3 to 12 limbs of 52 bits for eight values of the parameter at once (AVX-512 IFMA if the processor
-  has it, the same bits without it); beyond that length in MPFR. Exact control of the record on every line, digits measured
-  and not bounded, files with a digest, `reduce_words` for linear combinations at one point, also for those that reduce only
+  fixed-point numbers of limbs of 52 bits for eight values of the parameter at once (AVX-512 IFMA if the processor
+  has it, the same bits without it); beyond 12 limbs in MPFR. Exact control of the record on every line, modulo two primes;
+  the loss of every entry measured at every sample, an estimate and no bound; files with a digest, `reduce_words` for linear combinations at one point, also for those that reduce only
   as a whole. Functions that the equations express by others are taken out of the matrix; their relations test the start
   values (`start`) and give them at the end (`all_values`). Real points only. See `docs/linear-system-source.md`.
 - Stage timing (`stage_timing::collect`): opt-in exclusive wall-clock accounting of the stages of a transport on the calling
