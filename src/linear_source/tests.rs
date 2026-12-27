@@ -5,7 +5,7 @@ use super::*;
 use crate::RunContext;
 use crate::collocation::{
     CollocationOptions, ConnectionSource, ExactPoint, LaneBoundary, LaneSet, Line, LineConnection,
-    SampleReport, SampleValues, plan, transport,
+    SampleReport, SampleValues, Shortfall, StartErrors, TabulatedSource, plan, transport,
 };
 use rug::{Complex, Float, ops::Pow};
 use std::collections::BTreeMap;
@@ -1512,15 +1512,17 @@ fn a_relation_removes_a_false_pole_from_the_way() {
     let lanes = lanes(8, 601);
     let [from, to] = [Rational::from(1), Rational::from(3)];
     let values = related_values(&from, &lanes, 1, 1e-20);
-    let options = CollocationOptions {
-        digits: 24,
-        ..Default::default()
-    };
     let target = point(&[to.clone(), 1.into()]);
-    let go = |source: &SystemSource, start: &LaneBoundary| {
+    let go_with = |source: &SystemSource, start: &LaneBoundary, start_errors| {
+        let options = CollocationOptions {
+            digits: 24,
+            start_errors,
+            ..Default::default()
+        };
         let plan = plan(source, start, &target, &options)?;
         transport(source, start, &plan, &RunContext::default())
     };
+    let go = |source: &_, start: &_| go_with(source, start, StartErrors::Estimated);
     // Without the relation both are functions of the connection.
     let source = related(false).record();
     assert_eq!(source.dimension(), 2);
@@ -1531,20 +1533,88 @@ fn a_relation_removes_a_false_pole_from_the_way() {
     let source = related(true).record();
     let (start, report) = source.start(&at, &lanes, &values, 32).unwrap();
     assert!(report.stated_too_much());
-    let result = go(&source, &start).unwrap();
-    // Only the errors of the start values are left.
-    assert!(result.report.defect.iter().all(|&error| error < 1e-24));
-    assert!(result.report.inherited.iter().all(|&error| error > 1e-21));
-    let all = source.all_values(&result.boundary).unwrap();
     let exact = related_values(&to, &lanes, 0, 0.0);
-    for (lane, exact) in exact.iter().enumerate() {
-        for (f, exact) in exact.iter().enumerate() {
-            let difference = Complex::with_val(300, &all.values[lane][f] - exact);
-            let difference = Float::with_val(53, difference.abs_ref()).to_f64();
-            assert!(difference <= all.errors[lane][f], "{difference:e}");
-            assert!(all.errors[lane][f] < 1e-18);
+    for errors in [StartErrors::Estimated, StartErrors::SumOfModuli] {
+        let result = go_with(&source, &start, errors).unwrap();
+        // Only the errors of the start values are left.
+        assert!(result.report.defect.iter().all(|&error| error < 1e-24));
+        assert!(result.report.inherited.iter().all(|&error| error > 1e-21));
+        assert_eq!(result.report.shortfall, Some(Shortfall::StartValues));
+        // Nothing protects against a singular point that is not among the walls.
+        assert_eq!(result.report.denominator_zeros, None);
+        let all = source.all_values(&result.boundary).unwrap();
+        for (lane, exact) in exact.iter().enumerate() {
+            for (f, exact) in exact.iter().enumerate() {
+                let difference = Complex::with_val(300, &all.values[lane][f] - exact);
+                let difference = Float::with_val(53, difference.abs_ref()).to_f64();
+                assert!(difference <= all.errors[lane][f], "{difference:e}");
+                assert!(all.errors[lane][f] < 1e-18);
+            }
         }
     }
+}
+
+#[test]
+fn false_poles_are_avoided_on_the_way_and_refused_at_its_ends() {
+    // The matrix of both functions of `related` has a pole at x = 2.
+    let source = related(false).record();
+    let lanes = lanes(8, 601);
+    let options = CollocationOptions {
+        digits: 20,
+        ..Default::default()
+    };
+    let start = |x: i64| {
+        let values = related_values(&x.into(), &lanes, 0, 0.0);
+        LaneBoundary::supplied(
+            &source,
+            point(&[x.into(), 1.into()]),
+            lanes.clone(),
+            values,
+            60,
+        )
+    };
+    let context = RunContext::default();
+    let go = |from: i64, to: i64| {
+        let start = start(from);
+        let plan = plan(&source, &start, &point(&[to.into(), 1.into()]), &options)?;
+        transport(&source, &start, &plan, &context)
+    };
+    for (from, to, place) in [(2, 3, "start of the way"), (1, 2, "end of the way")] {
+        let error = go(from, to).unwrap_err();
+        assert!(matches!(error, Error::Unsupported(_)), "{error}");
+        assert!(error.to_string().contains(place), "{error}");
+    }
+    let exact = related_values(&3.into(), &lanes, 0, 0.0);
+    let check = |end: &LaneBoundary| {
+        let lane = |lane: usize| end.values[lane].iter().zip(&end.errors[lane]);
+        for (l, exact) in exact.iter().enumerate() {
+            for ((value, &error), exact) in lane(l).zip(exact) {
+                let difference = Complex::with_val(300, value - exact);
+                assert!(error < 1e-19 && Float::with_val(53, difference.abs_ref()) <= error);
+            }
+        }
+    };
+    check(&go(1, 3).unwrap().boundary);
+    // The same from stored samples, one of them at the pole and alone in its
+    // neighbourhood, so that it is asked for.
+    let start = start(1);
+    let to = point(&[3.into(), 1.into()]);
+    let line = Line {
+        from: start.point.clone(),
+        to: to.clone(),
+    };
+    let table = |points: std::ops::RangeInclusive<u32>| {
+        let kept = points.filter(|i| *i == 60 || i.abs_diff(60) > 6);
+        let points = kept.map(|i| Rational::from((i, 120))).collect();
+        let table = TabulatedSource::record(&source, &line, &lanes, points, 200).unwrap();
+        let plan = plan(&table, &start, &to, &options)?;
+        transport(&table, &start, &plan, &context)
+    };
+    let result = table(1..=120).unwrap();
+    assert_eq!(result.report.left_out, [Rational::from((1, 2))]);
+    check(&result.boundary);
+    let error = table(1..=119).unwrap_err();
+    assert!(matches!(error, Error::InvalidInput(_)), "{error}");
 }
 
 /// Start values for the integrals of [`triangle`]: any solution will do.

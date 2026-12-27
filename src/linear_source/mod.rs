@@ -109,7 +109,9 @@ pub struct LinearSystem {
     pub free: Vec<u32>,
     /// Their derivatives.
     pub derivatives: DerivativeRows,
-    /// The known singular surfaces of the functions.
+    /// The singular surfaces of the functions. Give all of them: this source does not
+    /// know the zeros of its denominators, so a transport cannot notice one that is
+    /// missing here if it lies in a gap between two of its points.
     pub walls: Vec<Wall>,
 }
 

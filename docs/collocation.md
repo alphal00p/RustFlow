@@ -134,10 +134,10 @@ for, or the options allow too few points or cells.
   sample where the defect is largest, a second one for a pair of conjugate zeros, whose
   parts can cancel at one place, and the integral of the shape through them. A zero at
   the distance `1e-12` of an end or less counts as a pole there. For a function, stored
-  samples and suppliers that do not give their zeros `denominator_zeros` in the report
-  is `None`: then all singular points must be declared as walls. Essential singularities
-  whose residue is hidden under the error of the solution times the matrix are not found
-  either.
+  samples, an unreduced linear system and other suppliers that do not give their zeros
+  `denominator_zeros` in the report is `None`: then all singular points must be declared as
+  walls. Essential singularities whose residue is hidden under the error of the solution
+  times the matrix are not found either.
 
 ## When to use it
 
@@ -202,10 +202,11 @@ fn example(source: &ExplicitSource, eps: Symbol, x: Symbol) -> Result<()> {
 ```
 
 `ExplicitSource` takes exact rational and algebraic systems, `SampleSource` a function,
-`TabulatedSource` stored samples, one of them at the end of the way; other suppliers
-implement `ConnectionSource`. A supplier sets every entry of the pattern in every lane, zeros
-too (`SampleValues::set_zero` sets all at once); a sample with entries that were never set, or
-of another shape, is refused. Stored points at which the matrix has a pole are left out, and
-`left_out` in the report names them.
+`TabulatedSource` stored samples, one of them at the end of the way, and
+[`linear_source::SystemSource`](linear-system-source.md) an unreduced linear system; other
+suppliers implement `ConnectionSource`. A supplier sets every entry of the pattern in every
+lane, zeros too (`SampleValues::set_zero` sets all at once); a sample with entries that were
+never set, or of another shape, is refused. Stored points at which the matrix has a pole are
+left out, and `left_out` in the report names them.
 [Measured times](collocation-benchmarks.md) include cases where the other engines are
 faster.

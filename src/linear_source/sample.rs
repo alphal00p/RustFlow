@@ -6,7 +6,7 @@ use super::program::{Program, Target};
 use super::{Random, SystemSource};
 use crate::collocation::{
     BlockPattern, ConnectionSource, ExactPoint, LaneSet, Line, LineConnection, SampleReport,
-    SampleValues, Wall, parallel,
+    SampleValues, Wall, at_point, parallel,
 };
 use crate::{Error, Result, RunContext};
 use rug::{Float, Rational};
@@ -441,6 +441,13 @@ impl LineConnection for SystemLine<'_> {
         &self.source.pattern
     }
 
+    /// Not known. The matrix has a pole where a pivot vanishes, and a pivot is only
+    /// ever a number at one point. The denominators of the derivatives alone would
+    /// promise too much.
+    fn denominator_zeros(&self) -> Option<Vec<(Rational, Rational)>> {
+        None
+    }
+
     fn sample(&self, x: &Rational, bits: u32, out: &mut SampleValues) -> Result<SampleReport> {
         let (points, out) = (std::slice::from_ref(x), std::slice::from_mut(out));
         self.together(points, bits, out).map(|reports| reports[0])
@@ -496,13 +503,15 @@ impl SystemLine<'_> {
         let mut result = Ok(());
         let mut set = |point: usize, entry: usize, lane: usize, value: Float| {
             if result.is_ok() {
-                result = out[regular[point]].set_real(entry, lane, &value);
+                let set = out[regular[point]].set_real(entry, lane, &value);
+                result = set.map_err(|error| at_point(error, &points[regular[point]]));
             }
         };
         let lost = self.plan.replay_many(limbs, &values, &mut set);
         result?;
         for ((point, values), lost) in regular.into_iter().zip(&values).zip(lost) {
-            reports[point] = self.judge(limbs, bits, values, lost, &mut out[point])?;
+            let judged = self.judge(limbs, bits, values, lost, &mut out[point]);
+            reports[point] = judged.map_err(|error| at_point(error, &points[point]))?;
         }
         Ok(reports)
     }

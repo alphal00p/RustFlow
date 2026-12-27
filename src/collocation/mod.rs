@@ -255,7 +255,7 @@ pub trait LineConnection: Sync {
 }
 
 /// `error` with the point of the line at which it happened.
-fn at_point(error: Error, x: &Rational) -> Error {
+pub(crate) fn at_point(error: Error, x: &Rational) -> Error {
     let named = |why: String| format!("sample at x = {}: {why}", x.to_f64());
     match error {
         Error::InvalidInput(why) => Error::InvalidInput(named(why)),

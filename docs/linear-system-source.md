@@ -107,7 +107,9 @@ matrix is unique.
   violation is `10^-32 / 2`, and the test says 32.3 digits.
 * `SystemSource::all_values` gives all functions in `free` at the point of a
   boundary, for example the end of a transport, with their errors. The dependent
-  ones follow from the relations at that point.
+  ones follow from the relations at that point. Their errors are the sums of the
+  moduli of all terms, so nothing cancels in them; they cover the truth if those of
+  the independent functions do, which are estimates.
 
 If you did not expect any relation, look at the equations: one of them may be
 wrong. A wrong one shows as a basis that is smaller than it should be.
@@ -200,13 +202,16 @@ unknowns to similar size.
 
 `CollocationReport::target_met` is false if the estimated error of some function
 is above the target. The values are given all the same, with their errors in
-`LaneBoundary::errors`. Three lists of the report tell the reason.
+`LaneBoundary::errors`. `CollocationReport::shortfall` tells the reason.
 
-| What is too large | Reason | What to do |
+| `shortfall` | Reason | What to do |
 | --- | --- | --- |
-| `inherited` | The equations enlarge the errors of the start values. More points do not help. | Start values with `start_digits` digits; `required_start_digits` finds this number beforehand with a few samples. Or accept the stated errors. |
-| `defect`, but not `last_coefficients` | Rounding, or errors of the samples. The transport has already repeated itself once with longer numbers. | More `guard_digits`. |
-| `last_coefficients`, or the error *no convergence* | The solution has a singular point on the way or next to it. | Another way; more `max_cells` or `max_points` if the point is only near. |
+| `StartValues` | The equations enlarge the errors of the start values. More points do not help. | Start values with `start_digits` digits; `required_start_digits` finds this number beforehand with a few samples. Or accept the stated errors. |
+| `Samples` | Rounding, or errors of the samples. The transport has already repeated itself with longer numbers, which this source follows. | More `guard_digits`. |
+| `Points` | The errors still fell when the points ran out. | More `max_points` or `max_cells`; another way, if a singular point is near. |
+
+All errors are estimates. If a number matters, compare: a transport with other
+digits, or from another start.
 
 The transport cannot see start values that are worse than stated. Take them from
 `SystemSource::start`, which tests them where the functions depend on each other
@@ -217,6 +222,9 @@ A refusal with *no convergence* names the part of the way. If the source is a
 the functions, or an apparent one: the functions are smooth there, but errors of
 the start values excite solutions that are not. Better start values help in the
 second case only.
+
+A pole of the matrix at the start or at the end of the way is refused as well, also a
+false one: end at another point. Between them poles are avoided.
 
 ## Files
 
@@ -231,6 +239,10 @@ the choices of the record: two records of one system describe the same functions
 * Points must be real. A line through complex points is refused as unsupported.
 * The denominators of the derivatives must be coefficients of the system. A zero
   of one, or of a pivot, is reported as a pole of the sample.
+* The source does not know the zeros of its denominators
+  (`CollocationReport::denominator_zeros` is `None`), so a singular point of the
+  functions that is not among the `walls` and lies in a gap between two points of the
+  transport is not noticed, and the stated errors do not contain what it changes.
 * The free unknowns must suffice for the derivatives, see below.
 * A relation is found only if the equations contain it. Functions that depend on
   each other by equations that are not given stay in the matrix.
