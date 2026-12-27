@@ -17,6 +17,15 @@ use rug::{Complex, Float, Rational};
 /// point counts as a pole of the matrix.
 const AT_A_POLE: f64 = 1e-12;
 
+/// Largest ratio of the last coefficients to the largest value at which they count
+/// as falling.
+const LEAST_FALL: f64 = 1e-3;
+
+/// Largest relative error of a cell for which the estimates hold. They are of first
+/// order: if they reach the size of the solution, it can be another function, and
+/// much smaller than the true one.
+const LARGEST_ERROR: f64 = 0.1;
+
 /// Repetitions of a transport that misses its target.
 const REPETITIONS: usize = 2;
 
@@ -545,6 +554,31 @@ impl Run<'_> {
         quality
     }
 
+    /// Whether the errors of a cell are small next to the solution, block by block.
+    /// `sizes` are the largest values so far, or what the functions of earlier
+    /// blocks can change if this is more: a function whose terms cancel is no larger
+    /// than its errors, and they are known all the same.
+    fn estimates_hold(&self, cell: &SolvedCell, sizes: &mut [Vec<f64>]) -> bool {
+        let n = cell.nodes.len();
+        let mut hold = true;
+        for (solution, sizes) in cell.lanes.iter().zip(sizes) {
+            for (c, size) in sizes.iter_mut().enumerate() {
+                *size = size.max(solution.scale[c]).max(solution.driven[c]);
+            }
+            for block in &self.layout.blocks {
+                let (mut error, mut size) = (0.0, 0.0_f64);
+                for &c in &block.components {
+                    let defect = &solution.defect[c * n..(c + 1) * n];
+                    let own = defect.iter().copied().fold(0.0, worse) + solution.tail[c];
+                    error = worse(error, own);
+                    size = size.max(sizes[c]);
+                }
+                hold &= ratio(error, size) <= LARGEST_ERROR;
+            }
+        }
+        hold
+    }
+
     /// Solve one cell, with more points until the errors are below the target.
     fn cell(
         &mut self,
@@ -606,7 +640,10 @@ impl Run<'_> {
                     short,
                 })))
             };
-            if quality.own <= 0.5 * target || quality.hidden {
+            // Without this the coefficients tell nothing about the rest, and neither
+            // do the other numbers: the solution can be another function.
+            let falls = quality.tail <= LEAST_FALL;
+            if falls && (quality.own <= 0.5 * target || quality.hidden) {
                 return solved(solutions, quality.own, false);
             }
             // Rounding, sample errors and errors of earlier cells are noise: against
@@ -614,7 +651,7 @@ impl Run<'_> {
             // polynomials have converged and the errors have fallen, since the
             // last coefficients reached the target, by less than half of what the
             // points promise. Below one digit chance decides, not the points.
-            if quality.tail <= whole {
+            if falls && quality.tail <= whole {
                 let (own, points) = *converged.get_or_insert((quality.own, count));
                 let promised = 0.5 * rate * (count - points) as f64;
                 if promised >= 1.0 && quality.own > own * 10_f64.powf(-promised) {
@@ -628,7 +665,7 @@ impl Run<'_> {
                 if may_split {
                     return Ok(Outcome::Split);
                 }
-                if quality.tail <= whole {
+                if falls && quality.tail <= whole {
                     return solved(solutions, 0.0, true);
                 }
                 let middle = Rational::from(&cell.from + &cell.to) / 2u32;
@@ -643,8 +680,16 @@ impl Run<'_> {
                         zero.1.to_f64()
                     )
                 });
+                let lost = f64::from(self.lost_bits) * std::f64::consts::LOG10_2;
+                let cause = if lost >= 1.0 {
+                    format!(
+                        "the samples are worse than asked for by {lost:.0} digits, or a singular point"
+                    )
+                } else {
+                    "the solution needs more points or cells than the options allow, or a singular point".into()
+                };
                 return Err(Error::Accuracy(format!(
-                    "no convergence for x between {:.6e} and {:.6e} with {count} points ({rate:.2} digits per point): a singular point of the solution that is not among the walls lies on or next to the way{nearest}",
+                    "no convergence for x between {:.6e} and {:.6e} with {count} points ({rate:.2} digits per point), so that no error is known: {cause} of the solution that is not among the walls lies on or next to the way{nearest}",
                     cell.from.to_f64(),
                     cell.to.to_f64()
                 )));
@@ -973,7 +1018,7 @@ pub fn transport(
 ) -> Result<LaneTransport> {
     let largest = |errors: &[f64]| errors.iter().copied().fold(0.0, worse);
     let digits = f64::from(plan.options.digits);
-    let (mut best, mut own) = transport_with(source, start, plan, context, false, 0.0)?;
+    let (mut best, mut own, mut known) = transport_with(source, start, plan, context, false, 0.0)?;
     let mut plan = plan.clone();
     for _ in 0..REPETITIONS {
         // Every cell was good by itself, or the transport would have been refused:
@@ -1000,11 +1045,13 @@ pub fn transport(
         };
         let reserve = growth.max(missing).clamp(0.0, 100.0) + 1.0;
         match transport_with(source, start, &plan, context, false, reserve) {
-            Ok((next, errors)) => {
+            Ok((next, errors, reliable)) => {
                 let samples = best.report.samples + next.report.samples;
                 let better = largest(&next.report.defect) < defect;
+                // Errors that say nothing cannot be compared.
+                let better = reliable && (better || !known);
                 if better {
-                    (best, own) = (next, errors);
+                    (best, own, known) = (next, errors, reliable);
                 }
                 best.report.samples = samples;
                 // If every cell ended in noise, none can give more digits.
@@ -1015,6 +1062,12 @@ pub fn transport(
             Err(Error::Accuracy(_) | Error::Limit(_)) => break,
             Err(error) => return Err(error),
         }
+    }
+    if !known {
+        return Err(Error::Accuracy(format!(
+            "the errors of a cell reach the size of the solution, so that no error is known: the equations enlarge errors so much that {} bits do not suffice; raise guard_digits, or max_cells for shorter cells",
+            best.report.working_bits
+        )));
     }
     Ok(best)
 }
@@ -1046,7 +1099,8 @@ pub fn required_start_digits(
     Ok(needed + f64::from(digits) - 5.0)
 }
 
-/// One transport, and the largest relative error of a cell that reached its target.
+/// One transport, the largest relative error of a cell that reached its target, and
+/// whether the errors of all cells are known.
 pub(super) fn transport_with(
     source: &dyn ConnectionSource,
     start: &LaneBoundary,
@@ -1054,7 +1108,7 @@ pub(super) fn transport_with(
     context: &RunContext,
     long: bool,
     reserve: f64,
-) -> Result<(LaneTransport, f64)> {
+) -> Result<(LaneTransport, f64, bool)> {
     validate(source, start, plan)?;
     let options = &plan.options;
     let connection = source.on_line(&plan.line, &plan.lanes)?;
@@ -1112,6 +1166,9 @@ pub(super) fn transport_with(
     let mut reserve_digits = 0.0_f64;
     let mut short = false;
     let mut largest_own = 0.0;
+    let mut known = true;
+    // Largest values and driving terms on the way so far.
+    let mut sizes = scales.clone();
     let mut work = Work::default();
     // The halves of a cell, the first one last.
     let split = |cell: &Cell| {
@@ -1131,6 +1188,7 @@ pub(super) fn transport_with(
                     waiting.extend(split(&planned.cell));
                     continue;
                 }
+                known &= run.estimates_hold(&solved.cell, &mut sizes);
                 for lane in &solved.cell.lanes {
                     representable(&lane.exponents(), options)?;
                 }
@@ -1232,5 +1290,5 @@ pub(super) fn transport_with(
         solution,
         report,
     };
-    Ok((result, largest_own))
+    Ok((result, largest_own, known))
 }

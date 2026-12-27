@@ -45,8 +45,8 @@ const MAX_UNKNOWNS: usize = 32_768;
 const LONG_WORDS: usize = 2;
 
 /// One coupled block with its entries inside and those to blocks before it.
-struct Block {
-    components: Vec<usize>,
+pub(super) struct Block {
+    pub(super) components: Vec<usize>,
     /// Row, column (both within the block) and entry of the pattern.
     inside: Vec<(usize, usize, usize)>,
     /// Row within the block, component and entry of the pattern.
@@ -55,7 +55,7 @@ struct Block {
 
 /// The pattern sorted by blocks.
 pub(super) struct Layout {
-    blocks: Vec<Block>,
+    pub(super) blocks: Vec<Block>,
 }
 
 impl Layout {
@@ -789,7 +789,10 @@ pub(super) struct Solution {
     pub(super) tail: Vec<f64>,
     /// Largest modulus over the nodes, by component.
     pub(super) scale: Vec<f64>,
-    /// The probes at every node, `[(component * nodes + node) * 2 PROBES + probe]`;
+    /// Largest change over the cell that the functions of earlier blocks can cause, by
+    /// component: the integral of the moduli of their terms.
+    pub(super) driven: Vec<f64>,
+    /// The probes at every node, `[(component * nodes + node) * count + probe]`;
     /// dropped when the next cell has its start.
     pub(super) probes: Probes,
     pub(super) work: Work,
@@ -884,6 +887,7 @@ pub(super) fn solve<const K: usize, const W: usize>(problem: &Problem<'_>) -> Re
         defect: vec![0.0; dimension * n],
         tail: vec![0.0; dimension],
         scale: vec![0.0; dimension],
+        driven: vec![0.0; dimension],
         work: Work::default(),
         problem,
     };
@@ -900,6 +904,7 @@ pub(super) fn solve<const K: usize, const W: usize>(problem: &Problem<'_>) -> Re
         defect: state.defect,
         tail: state.tail,
         scale: state.scale,
+        driven: state.driven,
         probes: state.errors,
         work: state.work,
     })
@@ -918,6 +923,7 @@ struct State<'a, const K: usize, const W: usize> {
     defect: Vec<f64>,
     tail: Vec<f64>,
     scale: Vec<f64>,
+    driven: Vec<f64>,
     work: Work,
 }
 
@@ -1306,11 +1312,12 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
                 let y = self.values.modulus(block.components[column] * n + i);
                 sample_errors[c] += a.hypot(b) * y;
             }
+            let mut outside = vec![0.0; m];
             for &(c, column, entry) in &block.outside {
                 let (a, b) = entry_value(entry);
                 let place = column * n + i;
                 let y = self.values.pair(place);
-                sample_errors[c] += a.hypot(b) * y.0.hypot(y.1);
+                outside[c] += a.hypot(b) * y.0.hypot(y.1);
                 let row = ((i - 1) * m + c) * count;
                 let range = place * count..(place + 1) * count;
                 let from = self.errors[0][range.clone()]
@@ -1324,6 +1331,11 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
                     *x += a * u - b * v;
                     *y += a * v + b * u;
                 }
+            }
+            for (c, &component) in block.components.iter().enumerate() {
+                sample_errors[c] += outside[c];
+                let driven = &mut self.driven[component];
+                *driven = driven.max(outside[c] * problem.slopes[i]);
             }
             for (error, (c, &component)) in sample_errors
                 .iter()

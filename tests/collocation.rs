@@ -1329,6 +1329,44 @@ fn the_sum_of_moduli_bounds_the_errors_of_the_start() {
 }
 
 #[test]
+fn a_growth_beyond_the_bits_has_no_known_error() {
+    // y'' = k^2 y with y = exp(k x) on one cell. The coefficients fall, but the
+    // rounding, enlarged by exp(k), makes a much smaller function of it. Expected:
+    // the true error below the stated one, or a refusal.
+    for (k, digits, max_points) in [
+        (20, 1, 16),
+        (45, 6, 30),
+        (60, 3, 30),
+        (60, 3, 60),
+        (60, 10, 60),
+    ] {
+        let (source, _) = decay(k, vec![]);
+        let start = [1, k].map(|value| Float::with_val(BITS, value));
+        let start = real_start(&source, point(0), &start);
+        let options = CollocationOptions {
+            max_points,
+            max_cells: 1,
+            ..options(digits)
+        };
+        let exact = Complex::with_val(BITS, Float::with_val(BITS, k).exp());
+        match run(&source, &start, &point(1), &options) {
+            Ok(result) => {
+                let error = difference(&result.boundary.values[0][0], &exact);
+                let stated = result.boundary.errors[0][0];
+                assert!(
+                    error <= stated,
+                    "{k} {digits} {max_points}: {error:.1e} {stated:.1e}"
+                );
+            }
+            Err(error) => assert!(
+                matches!(&error, Error::Accuracy(why) if why.contains("no error is known")),
+                "{error}"
+            ),
+        }
+    }
+}
+
+#[test]
 fn a_table_that_does_not_reach_the_end_is_refused() {
     // y' = 20 y. Expected: refused without a sample at x = 1, solved with it.
     let pattern = BlockPattern::new(1, vec![(0, 0)]).unwrap();
