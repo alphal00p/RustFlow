@@ -1403,3 +1403,42 @@ fn a_narrow_false_pair_is_no_obstacle() {
         );
     }
 }
+
+/// A function whose matrix `1e-9 / (x - pole)` reports the pole.
+fn reporting(pole: i64) -> SampleSource {
+    SampleSource::new(
+        "pole at an end",
+        BlockPattern::new(1, vec![(0, 0)]).unwrap(),
+        vec![],
+        move |_: &Line, _: &LaneSet, x: &Rational, bits, out: &mut SampleValues| {
+            if *x == pole {
+                return Ok(SampleReport {
+                    pole: true,
+                    ..Default::default()
+                });
+            }
+            let value = Rational::from(x - pole).recip() / 1_000_000_000;
+            out.set_real(0, 0, &Float::with_val(bits, value))?;
+            Ok(SampleReport::default())
+        },
+    )
+}
+
+/// Expected: refused, from explicit equations with the start value `value`, and from
+/// a function that reports the pole.
+fn refused_at(pole: i64, equation: &str, value: f64) {
+    for digits in [8, 20] {
+        let result = carried(&explicit(&[&[equation]]), &[value], digits);
+        assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+        let source = reporting(pole);
+        let start = real_start(&source, point(0), &[Float::with_val(BITS, 1)]);
+        let result = run(&source, &start, &point(1), &options(digits));
+        assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+    }
+}
+
+#[test]
+fn a_pole_at_the_end_of_the_way_is_refused() {
+    // The solution vanishes at x = 1, however small the residue is.
+    refused_at(1, "-1/10^9/(1-x)", 1.0);
+}

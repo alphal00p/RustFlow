@@ -407,6 +407,11 @@ impl Run<'_> {
             }
             let mut poles = Vec::new();
             for ((index, values), report) in missing.into_iter().zip(values).zip(reports) {
+                if report.pole && points[index] == 1 {
+                    return Err(Error::Unsupported(
+                        "the matrix has a pole at the end of the way, x = 1: the solution can be singular there".into(),
+                    ));
+                }
                 if report.pole {
                     poles.push(index);
                 } else {
