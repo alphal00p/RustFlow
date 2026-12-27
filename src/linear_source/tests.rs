@@ -1469,6 +1469,20 @@ fn start_values_are_tested_by_their_relations() {
 #[test]
 fn a_function_too_many_does_not_change_the_matrix() {
     let example = triangle(5);
+    let relations = extra_functions(&example);
+    // Against the order of the blocks: the last function of a relation is not the
+    // one of its last block any more.
+    let mut reversed = example;
+    reversed.free.reverse();
+    reversed.derivatives.reverse();
+    let against = extra_functions(&reversed);
+    assert_eq!(relations.iter().sum::<u32>(), 2);
+    assert_eq!(against.iter().sum::<u32>(), 2);
+}
+
+/// Add two functions that depend on the others and compare the matrix with the one
+/// without them. The number of relations by block.
+fn extra_functions(example: &Example) -> Vec<u32> {
     let mut more = example.clone();
     // Their derivatives are not used, so they may be missing.
     more.free.insert(2, 33);
@@ -1487,7 +1501,8 @@ fn a_function_too_many_does_not_change_the_matrix() {
     assert_eq!(source.report().relations, expected.collect::<Vec<_>>());
     let (way, lanes, x) = (some_way(), lanes(8, 601), Rational::from((2, 5)));
     let (_, values) = sample(&source, &way, &lanes, &x, 160).unwrap();
-    assert!(good_bits(&example, &source, &way, &lanes, &x, &values) >= 160);
+    assert!(good_bits(example, &source, &way, &lanes, &x, &values) >= 160);
+    source.report().relations.clone()
 }
 
 #[test]
