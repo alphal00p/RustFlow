@@ -5,7 +5,8 @@ use super::planner::{
     CollocationPlan, LARGEST_RATE, PlannedCell, cell_points, first_points, halves,
 };
 use super::solver::{
-    Check, Layout, PROBES, Probes, Problem, Solution, Work, first_probes, sign, solve,
+    Check, Layout, Origin, PROBE_SEED, PROBES, Probes, Problem, Solution, Work, first_probes,
+    solve, weight,
 };
 use super::{ConnectionSource, LaneBoundary, LineConnection, SampleValues, parallel};
 use crate::{Error, Result, RunContext};
@@ -73,6 +74,9 @@ pub struct CollocationReport {
     pub long_blocks: usize,
     /// Bits of the arithmetic.
     pub working_bits: u32,
+    /// Seed of the random weights of the error estimate, the same in every
+    /// transport.
+    pub probe_seed: u64,
     /// Whether the sum of the three errors of every function is below the
     /// target. An error of the start values that is larger than stated and that
     /// the equations allow stays invisible.
@@ -188,7 +192,7 @@ impl SolvedCell {
 
 impl SolvedCell {
     /// The start of the next cell. The probes are taken out of the solution.
-    fn end(&mut self) -> Start {
+    fn end(&mut self, number: usize) -> Start {
         const COUNT: usize = 2 * PROBES;
         let to = self.cell.to.clone();
         let points = self.at(&to);
@@ -218,8 +222,10 @@ impl SolvedCell {
                         .collect::<Vec<f64>>()
                 });
                 for (index, error) in probes[0].iter_mut().enumerate() {
-                    if index % COUNT >= PROBES {
-                        *error += lane.tail[index / COUNT] * sign((index as u64) << 24);
+                    let (component, probe) = (index / COUNT, index % COUNT);
+                    if probe >= PROBES {
+                        *error += lane.tail[component]
+                            * weight(Origin::Tail, number, component, 0, probe);
                     }
                 }
                 StartLane { point, probes }
@@ -809,7 +815,7 @@ pub(super) fn transport_with(
                 largest_own = worse(largest_own, own);
                 reserve_digits = reserve_digits.max(reserve);
                 slowest = slowest.min(rate);
-                state = cell.end();
+                state = cell.end(cells.len());
                 for (lane, scales) in cell.lanes.iter().zip(&mut scales) {
                     work.corrections = work.corrections.max(lane.work.corrections);
                     work.long_blocks += lane.work.long_blocks;
@@ -837,6 +843,7 @@ pub(super) fn transport_with(
         corrections: work.corrections,
         long_blocks: work.long_blocks,
         working_bits: bits,
+        probe_seed: PROBE_SEED,
         target_met: true,
         shortfall: None,
     };

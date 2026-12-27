@@ -14,10 +14,14 @@ use crate::{Error, Result};
 use rug::{Complex, ops::CompleteRound};
 use std::ops::Range;
 
-/// Solves with random signs that measure the propagation of errors.
-pub(super) const PROBES: usize = 4;
-/// Factor on the largest of them, for errors that add up.
-const PROBE_FACTOR: f64 = 8.0;
+/// Solves with random weights that measure the propagation of errors.
+pub(super) const PROBES: usize = 8;
+/// Factor on the largest of them, for errors that add up. With eight solves the
+/// estimate was below the largest possible sum of the errors for one value in
+/// 170000 of random systems with 2 to 30 functions, and for one in 90 of sums of
+/// a hundred equal errors. Four solves with signs only and the factor 8 missed
+/// one in 145 and two in five.
+const PROBE_FACTOR: f64 = 12.0;
 /// Bits that every correction must gain.
 const LEAST_GAIN: i32 = 3;
 const MAX_CORRECTIONS: usize = 400;
@@ -753,8 +757,8 @@ pub(super) struct Solution {
     pub(super) work: Work,
 }
 
-/// Real and imaginary parts of solutions of the equations for errors of random
-/// signs, `[component * 2 PROBES + probe]`: first [`PROBES`] for the errors of
+/// Real and imaginary parts of solutions of the equations for errors with
+/// random weights, `[component * 2 PROBES + probe]`: first [`PROBES`] for the errors of
 /// the boundary, then as many for all others.
 pub(super) type Probes = [Vec<f64>; 2];
 
@@ -765,9 +769,8 @@ pub(super) fn first_probes(errors: &[f64]) -> Probes {
         .enumerate()
         .flat_map(|(component, error)| {
             (0..2 * PROBES).map(move |probe| {
-                let seed = ((component * 2 * PROBES + probe) as u64) << 24;
                 if probe < PROBES {
-                    error * sign(seed)
+                    error * weight(Origin::Boundary, 0, component, 0, probe)
                 } else {
                     0.0
                 }
@@ -778,16 +781,39 @@ pub(super) fn first_probes(errors: &[f64]) -> Probes {
     [real, imaginary]
 }
 
-/// Signs that do not depend on anything but their place.
-pub(super) fn sign(seed: u64) -> f64 {
-    let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    if (z ^ (z >> 31)) >> 63 == 0 {
-        1.0
-    } else {
-        -1.0
+/// Seed of the weights of the probes. It is fixed, so that a transport can be
+/// repeated bit by bit.
+pub(super) const PROBE_SEED: u64 = 0x636f_6c6c_6f63_0001;
+
+/// What an error of a probe comes from; every kind has its own weights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Origin {
+    Boundary,
+    Defect,
+    Sample,
+    Tail,
+}
+
+/// Weight of one error in one probe: a random sign times a random number between
+/// 1/2 and 3/2. With signs alone two equal errors would cancel exactly in every
+/// probe for one pair of functions in `2^PROBES`.
+pub(super) fn weight(
+    origin: Origin,
+    cell: usize,
+    component: usize,
+    node: usize,
+    probe: usize,
+) -> f64 {
+    let mut state = PROBE_SEED;
+    for part in [origin as usize, cell, component, node, probe] {
+        // One step of SplitMix64 for every part, so that no two places coincide.
+        state = (state ^ part as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        state = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        state = (state ^ (state >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        state ^= state >> 31;
     }
+    let size = 0.5 + (state >> 12) as f64 / (1_u64 << 52) as f64;
+    if state & 1 == 0 { size } else { -size }
 }
 
 /// Solve one cell in one lane. `K` words, `W = K + 2`.
@@ -1168,7 +1194,7 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
         self.propagate(block, factorisation, &defects);
     }
 
-    /// Carry errors of random signs through a block: those of the boundary, and
+    /// Carry errors with random weights through a block: those of the boundary, and
     /// those of earlier cells, defects, samples and rounding. The probes go
     /// through all cells as solutions of the equations; the factor for errors
     /// that add up enters the stated errors only, once and not in every cell.
@@ -1179,7 +1205,6 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
         let (n, m) = (grid.len(), block.components.len());
         let size = factorisation.size;
         let rounding = scaled(1.0, 2 - problem.bits as i32);
-        let own_signs = (problem.cell as u64) << 48;
         let mut right = [vec![0.0; size * COUNT], vec![0.0; size * COUNT]];
         for (c, &component) in block.components.iter().enumerate() {
             for (errors, start) in self.errors.iter_mut().zip(problem.probes) {
@@ -1199,8 +1224,7 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
                 for probe in 0..COUNT {
                     let mut value = -coupling * self.errors[0][component * n * COUNT + probe];
                     if probe >= PROBES {
-                        let seed = (((component * COUNT + probe) as u64) << 24) | i as u64;
-                        value += own * sign(seed ^ own_signs);
+                        value += own * weight(Origin::Defect, problem.cell, component, i, probe);
                     }
                     right[0][row * COUNT + probe] = value;
                     right[1][row * COUNT + probe] =
@@ -1243,12 +1267,15 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
                     *y += a * v + b * u;
                 }
             }
-            for (c, error) in sample_errors.iter().enumerate() {
+            for (error, (c, &component)) in sample_errors
+                .iter()
+                .zip(block.components.iter().enumerate())
+            {
                 let row = (i - 1) * m + c;
                 for probe in PROBES..COUNT {
-                    let seed = ((row * COUNT + probe) as u64) | (1 << 60);
-                    right[0][row * COUNT + probe] +=
-                        error * problem.sample_error * sign(seed ^ own_signs);
+                    right[0][row * COUNT + probe] += error
+                        * problem.sample_error
+                        * weight(Origin::Sample, problem.cell, component, i, probe);
                 }
             }
         }
@@ -1336,7 +1363,8 @@ mod tests {
             for complex in [false, true] {
                 let entry = |k: usize, part: u64| {
                     let seed = 2 * k as u64 + part;
-                    sign(seed) * (1.0 + (seed.wrapping_mul(2_654_435_761) % 1000) as f64)
+                    weight(Origin::Defect, 0, k, part as usize, 0).signum()
+                        * (1.0 + (seed.wrapping_mul(2_654_435_761) % 1000) as f64)
                 };
                 let mut a = (0..n * n).map(|k| entry(k, 0)).collect::<Vec<_>>();
                 let mut b = (0..n * n)
@@ -1351,6 +1379,37 @@ mod tests {
                 });
                 plain(&mut x, &mut y, &mut expected, complex);
                 assert!(order == expected && a == x && (!complex || b == y), "{n}");
+            }
+        }
+    }
+
+    #[test]
+    fn weights_do_not_cancel_for_any_pair_of_errors() {
+        // Expected: with the factor the estimate of a sum of two equal errors is
+        // never below 2, for every pair of 40 functions and both signs.
+        let sums = |origin, a, b, sign: f64| {
+            (0..PROBES)
+                .map(|p| {
+                    let x = weight(origin, 0, a, 0, p);
+                    let y = weight(origin, 0, b, 0, p);
+                    assert!((0.5..1.5).contains(&x.abs()));
+                    (x + sign * y).abs()
+                })
+                .fold(0.0, f64::max)
+        };
+        for origin in [
+            Origin::Boundary,
+            Origin::Defect,
+            Origin::Sample,
+            Origin::Tail,
+        ] {
+            for a in 0..40 {
+                for b in 0..a {
+                    for sign in [1.0, -1.0] {
+                        let estimate = PROBE_FACTOR * sums(origin, a, b, sign);
+                        assert!(estimate >= 2.0, "{origin:?} {a} {b} {sign}: {estimate}");
+                    }
+                }
             }
         }
     }

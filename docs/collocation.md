@@ -49,9 +49,22 @@ on the way, and `target_met` is true only if their sum is below the target:
   and the errors of the samples, carried to the end;
 * `inherited`: the errors of the start values, carried to the end.
 
-"Carried" means: four solutions with errors of random signs go through the whole way
-and take up the errors of every cell; the largest of them times 8 is stated. These are
-estimates and no bounds. If the target is missed at the end although every cell was good
+"Carried" means: eight solutions with errors that have random weights, a sign times a
+number between 1/2 and 3/2, go through the whole way and take up the errors of every cell;
+the largest of them times 12 is stated. The seed of the weights is fixed and part of the
+report. These are estimates and no bounds. How often the estimate is below the largest sum
+that errors of the stated sizes can have was measured on 168000 values of random systems with
+2 to 30 functions, and on sums of 100 equal errors:
+
+| Solutions, weights, factor | random systems | 100 equal errors |
+|---|---|---|
+| 4, signs, 8 (first version) | 0.7 % | 42 % |
+| 4, 1/2 to 3/2, 12 | 0.07 % | 11 % |
+| 6, 1/2 to 3/2, 12 | 0.002 % | 4 % |
+| 8, 1/2 to 3/2, 12 (now) | 0.0006 % | 1 % |
+
+With errors whose signs are random too the last three rows gave 0.004 %, 0 and 0. A bound
+instead of an estimate needs one solution for every function. If the target is missed at the end although every cell was good
 by itself, the transport is repeated, at most twice, with more digits everywhere: as many
 as the errors of the cells grew by on the rest of the way, or as were missing if these are
 more. The second repetition is made only if some cell still reached its own target in the

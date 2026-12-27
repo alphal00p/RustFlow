@@ -3,7 +3,7 @@
 #[path = "common/collocation.rs"]
 mod common;
 use common::*;
-use rug::{Complex, Float, Rational};
+use rug::{Complex, Float, Rational, ops::Pow};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -1213,5 +1213,45 @@ fn a_regular_segment_agrees_with_the_patch_kernel_to_thirty_digits() {
     for (value, other) in result.boundary.values[0].iter().zip(&state.y) {
         let size = Float::with_val(53, other.abs_ref()).to_f64();
         assert!(difference(value, other) <= 1e-30 * size);
+    }
+}
+
+#[test]
+fn inherited_errors_of_two_functions_never_cancel() {
+    // Thirty constants and the integrals of the sums of all their pairs, which
+    // start from 0. Expected: errors of 25 digits of both constants show in
+    // every sum, those of equal sign as well as those of opposite signs.
+    let n = 30;
+    let pairs = (0..n)
+        .flat_map(|a| (a + 1..n).map(move |b| (a, b)))
+        .collect::<Vec<_>>();
+    for sign in [1, -1] {
+        let entries = pairs
+            .iter()
+            .enumerate()
+            .flat_map(|(k, &(a, b))| [(n + k as u32, a), (n + k as u32, b)])
+            .collect();
+        let pattern = BlockPattern::new(n as usize + pairs.len(), entries).unwrap();
+        let source = SampleSource::new(
+            "pairs",
+            pattern,
+            vec![],
+            move |_: &Line, _: &LaneSet, _: &Rational, bits, out: &mut SampleValues| {
+                for entry in 0..(n * (n - 1)) as usize {
+                    let value = if entry % 2 == 0 { 1 } else { sign };
+                    out.set_real(entry, 0, &Float::with_val(bits, value))?;
+                }
+                Ok(SampleReport::default())
+            },
+        );
+        let mut values = vec![Complex::with_val(BITS, 1); n as usize];
+        values.resize(n as usize + pairs.len(), Complex::new(BITS));
+        let start = LaneBoundary::supplied(&source, point(0), lanes(1), vec![values], 25);
+        let result = run(&source, &start, &point(1), &options(20)).unwrap();
+        for (k, pair) in pairs.iter().enumerate() {
+            let stated = result.boundary.errors[0][n as usize + k];
+            assert!(stated >= 2e-25, "{pair:?}, sign {sign}: {stated:.1e}");
+            assert!(stated <= 1e-23, "{pair:?}, sign {sign}: {stated:.1e}");
+        }
     }
 }
