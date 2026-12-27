@@ -503,6 +503,9 @@ impl Run<'_> {
                 if report.pole {
                     poles.push(index);
                 } else {
+                    values
+                        .check(entries, lanes, self.bits)
+                        .map_err(|error| super::at_point(error, &places[index]))?;
                     samples[index] = Some(Sample {
                         x: places[index].clone(),
                         values: values.resized(self.words),

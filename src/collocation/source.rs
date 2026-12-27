@@ -1364,6 +1364,11 @@ impl TabulatedSource {
                 "the supplier reports another number of samples than asked for".into(),
             ));
         }
+        for (values, report) in values.iter().zip(&reports) {
+            if !report.pole {
+                values.check(pattern.entries().len(), lanes.values.len(), bits)?;
+            }
+        }
         let samples = values.into_iter().zip(reports).collect();
         Ok(Self {
             identity: source.identity().to_owned(),

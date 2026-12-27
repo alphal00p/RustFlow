@@ -300,6 +300,26 @@ impl SampleValues {
         })
     }
 
+    /// Refuse a sample of another shape or with fewer bits than asked for, which a
+    /// supplier can have put in the place of its own.
+    fn check(&self, entries: usize, lanes: usize, bits: u32) -> Result<()> {
+        let words = arithmetic::words_for(bits).unwrap_or(usize::MAX);
+        let length = self.real.len();
+        if self.lanes != lanes || length != entries * lanes {
+            return Err(Error::InvalidInput(format!(
+                "the supplier gave {length} numbers in {} lanes instead of {entries} entries in each of {lanes} lanes",
+                self.lanes
+            )));
+        }
+        if self.real.words() < words {
+            return Err(Error::InvalidInput(format!(
+                "the supplier gave numbers of {} bits instead of {bits}",
+                64 * self.real.words()
+            )));
+        }
+        Ok(())
+    }
+
     /// Set an entry, by its index in the pattern. It must be finite.
     pub fn set(&mut self, entry: usize, lane: usize, value: &Complex) -> Result<()> {
         self.set_parts(entry, lane, value.real(), Some(value.imag()))
