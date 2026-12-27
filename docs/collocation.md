@@ -163,6 +163,6 @@ fn example(source: &ExplicitSource, eps: Symbol, x: Symbol) -> Result<()> {
 ```
 
 `ExplicitSource` takes exact rational and algebraic systems, `SampleSource` a function,
-`TabulatedSource` stored samples; other suppliers implement `ConnectionSource`.
+`TabulatedSource` stored samples, one of them at the end of the way; other suppliers implement `ConnectionSource`.
 [Measured times](collocation-benchmarks.md) include cases where the other engines are
 faster.

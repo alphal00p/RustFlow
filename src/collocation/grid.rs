@@ -349,6 +349,27 @@ impl Grid {
             .unzip()
     }
 
+    /// How much larger the defect can be between the nodes than at the points
+    /// `checks`: the largest value of `prod_j |t - t_j|` in the middle of two
+    /// neighbouring nodes over the largest at a check. The defect of a smooth
+    /// matrix has these zeros. About 1 for the points of a plan, but much more
+    /// where stored points leave a gap.
+    pub(super) fn gaps(&self, cell: &Cell, checks: &[Rational]) -> f64 {
+        let mut nodes = self.t.iter().map(Float::to_f64).collect::<Vec<_>>();
+        nodes.sort_unstable_by(f64::total_cmp);
+        let product = |t: f64| nodes.iter().map(|node| (t - node).abs().ln()).sum::<f64>();
+        let largest = |values: &mut dyn Iterator<Item = f64>| {
+            values.map(product).fold(f64::NEG_INFINITY, f64::max)
+        };
+        let between = largest(&mut nodes.windows(2).map(|pair| 0.5 * (pair[0] + pair[1])));
+        let checks = largest(
+            &mut checks
+                .iter()
+                .map(|x| ((cell.variable(x, self.bits) - &self.start) / &self.length).to_f64()),
+        );
+        (between - checks).exp().max(1.0)
+    }
+
     /// `dx/dt` at a point of the cell.
     pub(super) fn slope(&self, cell: &Cell, x: &Rational) -> f64 {
         (Float::with_val(64, &self.length) / Float::with_val(64, cell.slope(x))).to_f64()

@@ -735,6 +735,8 @@ pub(super) struct Problem<'a> {
     pub(super) bits: u32,
     /// Relative error of the samples.
     pub(super) sample_error: f64,
+    /// Factor on the defects at the checks, from [`Grid::gaps`].
+    pub(super) gaps: f64,
     /// Factorise in long arithmetic from the start.
     pub(super) long: bool,
 }
@@ -1188,7 +1190,7 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
                 let mut value = Vector::new(K, 1);
                 long_sum::<K, W>(real, &mut value.real, 0);
                 long_sum::<K, W>(imaginary, &mut value.imaginary, 0);
-                *defect = defect.max(value.modulus(0) * check.slope);
+                *defect = defect.max(value.modulus(0) * check.slope * problem.gaps);
             }
         }
         self.propagate(block, factorisation, &defects);

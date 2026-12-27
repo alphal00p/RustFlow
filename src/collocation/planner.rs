@@ -324,6 +324,12 @@ pub fn plan(
         }
         let mut points = first_points(rate, options);
         if let Some(stored) = connection.points() {
+            if stored.iter().all(|x| *x != 1) {
+                return Err(Error::InvalidInput(
+                    "the stored points do not reach the end of the way: a sample at x = 1 is needed"
+                        .into(),
+                ));
+            }
             let available = stored.iter().filter(|x| **x > 0 && **x <= 1).count();
             if available < options.check_points + 3 {
                 return Err(Error::InvalidInput(format!(

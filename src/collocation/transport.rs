@@ -464,6 +464,11 @@ impl Run<'_> {
                 "too few points of the supplier in a cell of the way".into(),
             ));
         }
+        if self.connection.points().is_some() && points[0] != cell.to {
+            return Err(Error::InvalidInput(
+                "the stored points do not reach the end of the way".into(),
+            ));
+        }
         let may_split = may_split && self.connection.points().is_none();
         let whole = 10_f64.powi(-(options.digits as i32));
         let target = whole * 10_f64.powf(-self.reserve);
@@ -573,6 +578,10 @@ impl Run<'_> {
             })
             .collect::<Vec<_>>();
         let samples = samples[..count].iter().collect::<Vec<_>>();
+        let gaps = match self.connection.points() {
+            Some(_) => grid.gaps(cell, after),
+            None => 1.0,
+        };
         let lanes = self.plan.lanes.values.len();
         parallel::map(self.plan.options.threads, lanes, |lane| {
             self.context.cancellation.check()?;
@@ -594,6 +603,7 @@ impl Run<'_> {
                     1.0,
                     1 + self.lost_bits.min(4096) as i32 - self.bits as i32,
                 ),
+                gaps,
                 long: self.long,
             };
             dispatch!(self.words, solve(&problem))

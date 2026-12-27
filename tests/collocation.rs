@@ -1216,6 +1216,11 @@ fn a_regular_segment_agrees_with_the_patch_kernel_to_thirty_digits() {
     }
 }
 
+fn real_start(source: &dyn ConnectionSource, from: ExactPoint, values: &[Float]) -> LaneBoundary {
+    let values = values.iter().map(|v| Complex::with_val(BITS, v)).collect();
+    LaneBoundary::supplied(source, from, lanes(1), vec![values], 60)
+}
+
 #[test]
 fn inherited_errors_of_two_functions_never_cancel() {
     // Thirty constants and the integrals of the sums of all their pairs, which
@@ -1252,6 +1257,48 @@ fn inherited_errors_of_two_functions_never_cancel() {
             let stated = result.boundary.errors[0][n as usize + k];
             assert!(stated >= 2e-25, "{pair:?}, sign {sign}: {stated:.1e}");
             assert!(stated <= 1e-23, "{pair:?}, sign {sign}: {stated:.1e}");
+        }
+    }
+}
+
+#[test]
+fn a_table_that_does_not_reach_the_end_is_refused() {
+    // y' = 20 y. Expected: refused without a sample at x = 1, solved with it.
+    let pattern = BlockPattern::new(1, vec![(0, 0)]).unwrap();
+    let source = SampleSource::new(
+        "growth of a table",
+        pattern,
+        vec![],
+        |_: &Line, _: &LaneSet, _: &Rational, bits, out: &mut SampleValues| {
+            out.set_real(0, 0, &Float::with_val(bits, 20))?;
+            Ok(SampleReport::default())
+        },
+    );
+    let line = Line {
+        from: point(0),
+        to: point(1),
+    };
+    let start = real_start(&source, point(0), &[Float::with_val(BITS, 1)]);
+    let exact = Complex::with_val(BITS, Float::with_val(BITS, 20).exp());
+    let table = |points: Vec<Rational>| {
+        let table = TabulatedSource::record(&source, &line, &lanes(1), points, 256).unwrap();
+        run(&table, &start, &point(1), &options(9))
+    };
+    let half = table((1..=60).map(|i| q(i, 120)).collect());
+    assert!(matches!(half, Err(Error::InvalidInput(_))), "{half:?}");
+    // With the end, but nothing between 0 and 1/2: no true error above the
+    // stated one, whether the target is met or not.
+    for points in [
+        (60..=120).map(|i| q(i, 120)).collect::<Vec<_>>(),
+        (1..=60).map(|i| q(i, 120)).chain([q(1, 1)]).collect(),
+    ] {
+        if let Ok(result) = table(points) {
+            let error = difference(&result.boundary.values[0][0], &exact);
+            assert!(
+                error <= result.boundary.errors[0][0],
+                "{error:.1e} {:?}",
+                result.report
+            );
         }
     }
 }
