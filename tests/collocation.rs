@@ -1498,6 +1498,60 @@ fn a_weak_singular_pair_below_the_target_enters_the_errors() {
 }
 
 #[test]
+fn errors_that_excite_a_hidden_pair_go_on_into_the_other_functions() {
+    // y' = 0 and z' = 0, s' = R d (y - z) / ((x - a)^2 + d^2), t' = b t - k s, and y = z
+    // up to the error of the start: no point sees that s changes by pi R (y - z) at a, by
+    // which t changes further. Expected: the errors of s and t cover that for a on the
+    // whole way and are not much larger, also for p = s + t and r = s + 2 t, whose
+    // equations are coupled.
+    let (b, k, size, off) = (1.7_f64, 5000.0, 1e4, 0.9e-9);
+    for coupled in [false, true] {
+        for tenth in 1..20 {
+            let pair = format!("10^4/10^30*x^0/((x-{tenth}/20)^2+1/10^60)");
+            let minus = format!("-{pair}");
+            let (one, two) = if coupled {
+                (["-100017/10", "50017/10"], ["-100017/5", "50017/5"])
+            } else {
+                (["0", "0"], ["-5000", "17/10"])
+            };
+            let zero: &[&str] = &["0"; 4];
+            let last: [&str; 2] = if coupled { [&pair, &minus] } else { ["0", "0"] };
+            let rows = [
+                [&pair, &minus, one[0], one[1]],
+                [last[0], last[1], two[0], two[1]],
+            ];
+            let source = explicit(&[zero, zero, &rows[0], &rows[1]]);
+            let start = [
+                1.0,
+                1.0,
+                if coupled { 2.0 } else { 1.0 },
+                if coupled { 3.0 } else { 1.0 },
+            ];
+            let start = start.iter().map(|v| Complex::with_val(BITS, *v)).collect();
+            let start = LaneBoundary::supplied(&source, place(0), lanes(1), vec![start], 9);
+            let result = run(&source, &start, &place(1), &options(6)).unwrap();
+            let rest = 1.0 - f64::from(tenth) / 20.0;
+            let grown = |x: f64| ((b * x).exp() - 1.0) / b;
+            let jump = -std::f64::consts::PI * size * off;
+            let (s, t) = (1.0 + jump, b.exp() - k * (grown(1.0) + jump * grown(rest)));
+            let exact = if coupled {
+                [s + t, s + 2.0 * t]
+            } else {
+                [s, t]
+            };
+            for (c, exact) in exact.iter().enumerate() {
+                let value = result.boundary.values[0][2 + c].real().to_f64();
+                let (error, stated) = ((value - exact).abs(), result.boundary.errors[0][2 + c]);
+                assert!(
+                    error <= stated && stated <= 10.0 * error,
+                    "coupled {coupled}, pair at {tenth}/20, function {c}: {error:.2e} {stated:.2e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn slowly_falling_coefficients_leave_a_larger_rest() {
     // A singular pair next to the way that many short cells resolve with less than
     // 0.1 digits per point. Expected: the true error stays below the stated one.

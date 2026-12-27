@@ -531,6 +531,33 @@ impl Grid {
         (between - checks).exp().max(1.0)
     }
 
+    /// Values at the nodes that stand for a step from 0 to 1 at the point `x` of the cell
+    /// under an integral. The polynomial through the values 0 and 1 of the step itself can
+    /// have quite another integral. This one is orthogonal to the difference from the step
+    /// up to half of the degree, so that the other half is left for the matrix.
+    pub(super) fn step(&self, cell: &Cell, x: &Rational) -> Vec<f64> {
+        let place = (cell.variable(x, self.bits) - &self.start) / &self.length;
+        let place = 2.0 * place.to_f64() - 1.0;
+        let degree = self.len().saturating_sub(2) / 2;
+        // Legendre polynomials P_0 to P_(degree + 1).
+        let legendre = |z: f64| {
+            let mut values = vec![1.0, z];
+            for k in 1..=degree {
+                let k_real = k as f64;
+                let next = (2.0 * k_real + 1.0) * z * values[k] - k_real * values[k - 1];
+                values.push(next / (k_real + 1.0));
+            }
+            values
+        };
+        let at_place = legendre(place);
+        let nodes = self.t.iter().map(|t| {
+            let at_node = legendre(2.0 * t.to_f64() - 1.0);
+            let terms = (1..=degree).map(|k| at_node[k] * (at_place[k - 1] - at_place[k + 1]));
+            0.5 * (1.0 - place + terms.sum::<f64>())
+        });
+        nodes.collect()
+    }
+
     /// `dx/dt` at a point of the cell.
     pub(super) fn slope(&self, cell: &Cell, x: &Rational) -> f64 {
         (Float::with_val(64, &self.length) / Float::with_val(64, cell.slope(x))).to_f64()
@@ -612,6 +639,45 @@ mod tests {
                 .map(|j| grid.derivative.float(4 * n + j))
                 .collect::<Vec<_>>();
             assert!(close(&apply(&row), &quotient(&nodes[4])));
+        }
+    }
+
+    #[test]
+    fn a_step_has_the_integral_of_the_step_times_a_smooth_function() {
+        for map in maps() {
+            let cell = cell(map);
+            // Points that leave the polynomial through 0 and 1 far from the step.
+            for count in [2, 7, 22] {
+                let mut nodes = vec![cell.from.clone()];
+                nodes.extend(free_points(&cell, count));
+                let grid = Grid::new(&cell, &nodes, 4);
+                for place in [0.0, 0.03, 0.4, 0.694, 1.0] {
+                    let place = cell.point(place);
+                    let t = cell.position(&place);
+                    // Integrals over `t` of the polynomial through given values, from a
+                    // rule with many more points.
+                    let steps = grid.step(&cell, &place);
+                    let integral = |power: i32| {
+                        let count = 400;
+                        let sum = (0..count).map(|i| {
+                            let at = (f64::from(i) + 0.5) / f64::from(count);
+                            let (weights, _) = grid.between(&cell, &cell.point(at));
+                            let value = weights.iter().zip(&steps).map(|(w, s)| w.to_f64() * s);
+                            value.sum::<f64>() * at.powi(power)
+                        });
+                        sum.sum::<f64>() / f64::from(count)
+                    };
+                    for power in 0..=(count as i32 - 1) / 2 {
+                        let next = f64::from(power + 1);
+                        let exact = (1.0 - t.powi(power + 1)) / next;
+                        let found = integral(power);
+                        assert!(
+                            (found - exact).abs() < 2e-3,
+                            "{count} points, step at {t}, power {power}: {found} for {exact}"
+                        );
+                    }
+                }
+            }
         }
     }
 

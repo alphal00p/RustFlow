@@ -21,11 +21,15 @@ pub(super) const LARGEST_RATE: f64 = 1.2;
 const MAX_POINTS: usize = 1000;
 const MAX_CELLS: usize = 10_000;
 const MAX_THREADS: usize = 1024;
+/// Most functions for which [`StartErrors::Estimated`] adds the moduli.
+const SUMMED_FUNCTIONS: usize = 64;
 
 /// How the errors of the start values are carried to the end.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StartErrors {
-    /// From twelve solutions with pseudo-random weights: cheap, and an estimate.
+    /// [`Self::SumOfModuli`] for up to 64 functions. For more, from twelve solutions with
+    /// pseudo-random weights: cheap, and an estimate. The weights are fixed, so there
+    /// are combinations of errors that all twelve miss, but they have to be looked for.
     #[default]
     Estimated,
     /// The sum of the moduli, from one solution for every function: the largest
@@ -54,7 +58,8 @@ pub struct CollocationOptions {
     pub reserve_digits: u32,
     /// Largest number of points of one cell, up to 1000.
     pub max_points: usize,
-    /// Points of every cell at which the equations are tested only, up to 1000.
+    /// Points of every cell at which the equations are tested only, from 2 to 1000: at a
+    /// single one the defect can vanish by chance.
     pub check_points: usize,
     /// Largest number of cells of the way, up to 10000.
     pub max_cells: usize,
@@ -79,6 +84,13 @@ impl Default for CollocationOptions {
     }
 }
 
+impl StartErrors {
+    /// Whether the errors of so many functions are carried one by one.
+    pub(super) fn are_summed(self, functions: usize) -> bool {
+        self == Self::SumOfModuli || functions <= SUMMED_FUNCTIONS
+    }
+}
+
 impl CollocationOptions {
     /// Bits of the arithmetic.
     pub(super) fn bits(&self) -> u32 {
@@ -94,10 +106,10 @@ impl CollocationOptions {
         if words_for(self.bits()).is_none() {
             return Err(Error::Limit("collocation holds at most 1024 bits".into()));
         }
-        if self.max_points < 4 || self.check_points == 0 || self.max_cells == 0 || self.threads == 0
+        if self.max_points < 4 || self.check_points < 2 || self.max_cells == 0 || self.threads == 0
         {
             return Err(Error::InvalidInput(
-                "collocation needs at least 4 points, one check point, one cell and one thread"
+                "collocation needs at least 4 points, two check points, one cell and one thread"
                     .into(),
             ));
         }

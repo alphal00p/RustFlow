@@ -26,8 +26,8 @@ pub(super) struct Carried {
     /// How many of them are for the errors of the boundary; [`PROBES`] follow for
     /// all others.
     pub(super) boundary: usize,
-    /// Whether those of the boundary have the error of one function each, and their
-    /// moduli are added.
+    /// Whether those of the boundary have the error of one function each, with one more
+    /// for changes of these errors on the way, and their moduli are added.
     pub(super) sum: bool,
 }
 
@@ -35,11 +35,32 @@ impl Carried {
     pub(super) fn count(&self) -> usize {
         self.boundary + PROBES
     }
+
+    /// The errors of one function from its probes, given by their moduli: that from
+    /// the boundary and that from everything else.
+    pub(super) fn errors(&self, moduli: impl Iterator<Item = f64>) -> [f64; 2] {
+        let mut largest = [0.0_f64; 2];
+        for (probe, size) in moduli.enumerate() {
+            let boundary = probe < self.boundary;
+            let kind = &mut largest[usize::from(!boundary)];
+            // A failed estimate must not look small.
+            *kind = if size.is_nan() {
+                f64::INFINITY
+            } else if boundary && self.sum {
+                *kind + size
+            } else {
+                kind.max(size)
+            };
+        }
+        let factor = if self.sum { 1.0 } else { PROBE_FACTOR };
+        [factor * largest[0], PROBE_FACTOR * largest[1]]
+    }
 }
 /// Bits that every correction must gain.
 const LEAST_GAIN: i32 = 3;
 const MAX_CORRECTIONS: usize = 400;
-/// Largest number of equations of a block, 8 GiB for real factors.
+/// Largest number of equations of a block: 8 GiB for real factors in binary64. Factors in
+/// longer numbers take about 112 bytes for every entry, fourteen times as much.
 const MAX_UNKNOWNS: usize = 32_768;
 /// Words of a long factorisation beyond those of the values.
 const LONG_WORDS: usize = 2;
@@ -803,6 +824,18 @@ pub(super) struct Check<'a> {
     pub(super) slope: f64,
 }
 
+/// A change of the errors at a place between two nodes that the nodes do not see: next
+/// to a zero of a denominator.
+#[derive(Clone, Debug)]
+pub(super) struct Jump {
+    /// Whether a node lies behind the place. The end always does.
+    pub(super) after: Vec<bool>,
+    /// The same step under an integral, from [`Grid::step`].
+    pub(super) step: Vec<f64>,
+    /// The change of every probe, `[component * count + probe]`.
+    pub(super) probes: Probes,
+}
+
 /// Input of the solution of one cell in one lane.
 pub(super) struct Problem<'a> {
     pub(super) layout: &'a Layout,
@@ -820,6 +853,8 @@ pub(super) struct Problem<'a> {
     pub(super) earlier: &'a [f64],
     /// The same errors as [`Probes`] at the start.
     pub(super) probes: &'a Probes,
+    /// Changes of the errors between two nodes.
+    pub(super) jumps: &'a [Jump],
     pub(super) carried: Carried,
     /// Number of the cell, for signs of its own.
     pub(super) cell: usize,
@@ -1326,6 +1361,18 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
         let (n, m) = (grid.len(), block.components.len());
         let size = factorisation.size;
         let rounding = scaled(1.0, 2 - problem.bits as i32);
+        // The error of a function next to 2^-1022 has no binary64 number any more. It
+        // counts as the smallest one, since zero stands for an exact value.
+        let least = |component: usize| {
+            let scale = self.scale[component];
+            let lost = scale > 0.0 && scale * rounding < f64::MIN_POSITIVE;
+            if lost { f64::MIN_POSITIVE } else { 0.0 }
+        };
+        let least = block
+            .components
+            .iter()
+            .map(|&c| least(c))
+            .collect::<Vec<_>>();
         let mut right = [vec![0.0; size * count], vec![0.0; size * count]];
         for (c, &component) in block.components.iter().enumerate() {
             for (errors, start) in self.errors.iter_mut().zip(problem.probes) {
@@ -1341,6 +1388,7 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
                     whole += grid.derivative.binary64(i * n + j, 0).abs();
                 }
                 let own = defects[c] / problem.slopes[i] + whole * self.scale[component] * rounding;
+                let own = own.max(least[c]);
                 let coupling = grid.derivative.binary64(i * n, 0);
                 for probe in 0..count {
                     let mut value = -coupling * self.errors[0][component * n * count + probe];
@@ -1371,17 +1419,11 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
                 let y = self.values.modulus(block.components[column] * n + i);
                 sample_errors[c] += a.hypot(b) * y;
             }
-            let mut outside = vec![0.0; m];
-            for &(c, column, entry) in &block.outside {
-                let (a, b) = entry_value(entry);
-                let place = column * n + i;
-                let y = self.values.pair(place);
-                outside[c] += a.hypot(b) * y.0.hypot(y.1);
+            // An entry times the errors `from` that it multiplies.
+            let mut drive = |c: usize, (a, b): Pair, from: &Probes, place: usize| {
                 let row = ((i - 1) * m + c) * count;
                 let range = place * count..(place + 1) * count;
-                let from = self.errors[0][range.clone()]
-                    .iter()
-                    .zip(&self.errors[1][range]);
+                let from = from[0][range.clone()].iter().zip(&from[1][range]);
                 let [re, im] = &mut right;
                 let into = re[row..row + count]
                     .iter_mut()
@@ -1389,6 +1431,29 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
                 for ((x, y), (u, v)) in into.zip(from) {
                     *x += a * u - b * v;
                     *y += a * v + b * u;
+                }
+            };
+            let mut outside = vec![0.0; m];
+            for &(c, column, entry) in &block.outside {
+                let (a, b) = entry_value(entry);
+                let place = column * n + i;
+                let y = self.values.pair(place);
+                outside[c] += a.hypot(b) * y.0.hypot(y.1);
+                drive(c, (a, b), &self.errors, place);
+            }
+            // The errors are the jumps plus a smooth rest, for which this is solved. Those
+            // of the functions outside contain the jumps already, but as they are at a
+            // node and not as they are under an integral.
+            for jump in problem.jumps {
+                let step = jump.step[i];
+                let inside = block.inside.iter();
+                let inside = inside.map(|&(c, j, entry)| (c, block.components[j], entry, step));
+                let change = step - f64::from(u8::from(jump.after[i]));
+                let outside = block.outside.iter();
+                let outside = outside.map(|&(c, column, entry)| (c, column, entry, change));
+                for (c, column, entry, factor) in inside.chain(outside) {
+                    let (a, b) = entry_value(entry);
+                    drive(c, (a * factor, b * factor), &jump.probes, column);
                 }
             }
             for (c, &component) in block.components.iter().enumerate() {
@@ -1421,26 +1486,20 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
             for node in 1..n {
                 let row = ((node - 1) * m + c) * count;
                 let place = component * n + node;
-                let mut largest = [0.0_f64; 2];
                 for probe in 0..count {
-                    let (a, b) = (re[row + probe], im[row + probe]);
+                    let (mut a, mut b) = (re[row + probe], im[row + probe]);
+                    for jump in problem.jumps.iter().filter(|jump| jump.after[node]) {
+                        a += jump.probes[0][component * count + probe];
+                        b += jump.probes[1][component * count + probe];
+                    }
                     self.errors[0][place * count + probe] = a;
                     self.errors[1][place * count + probe] = b;
-                    let size = a.hypot(b);
-                    let boundary = probe < carried.boundary;
-                    let kind = &mut largest[usize::from(!boundary)];
-                    // A failed estimate must not look small.
-                    *kind = if size.is_nan() {
-                        f64::INFINITY
-                    } else if boundary && carried.sum {
-                        *kind + size
-                    } else {
-                        kind.max(size)
-                    };
                 }
-                let factor = if carried.sum { 1.0 } else { PROBE_FACTOR };
-                self.inherited[place] = factor * largest[0];
-                self.defect[place] = PROBE_FACTOR * largest[1];
+                let [re, im] = [0, 1].map(|part| &self.errors[part][place * count..][..count]);
+                let moduli = re.iter().zip(im).map(|(a, b)| a.hypot(*b));
+                let [inherited, own] = carried.errors(moduli);
+                self.inherited[place] = inherited;
+                self.defect[place] = own.max(least[c]);
             }
         }
     }

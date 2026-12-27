@@ -1369,7 +1369,9 @@ pub struct TabulatedSource {
 
 impl TabulatedSource {
     /// Take the samples of `source` at `points` of `line` with `bits` bits. The
-    /// table has the identity and the walls of `source`.
+    /// table has the identity and the walls of `source`. The start of the line is
+    /// stored too, if `source` can say whether it has a pole there: the transport
+    /// refuses to start at a pole.
     pub fn record(
         source: &dyn ConnectionSource,
         line: &Line,
@@ -1379,10 +1381,8 @@ impl TabulatedSource {
     ) -> Result<Self> {
         let connection = source.on_line(line, lanes)?;
         let pattern = connection.pattern().clone();
-        let mut values = points
-            .iter()
-            .map(|_| SampleValues::new(pattern.entries().len(), lanes.values.len(), bits))
-            .collect::<Result<Vec<_>>>()?;
+        let empty = || SampleValues::new(pattern.entries().len(), lanes.values.len(), bits);
+        let mut values = points.iter().map(|_| empty()).collect::<Result<Vec<_>>>()?;
         let context = RunContext::default();
         let reports = connection.sample_many(&points, bits, 1, &context, &mut values)?;
         if reports.len() != points.len() {
@@ -1395,7 +1395,16 @@ impl TabulatedSource {
                 values.check(pattern.entries().len(), lanes.values.len(), bits)?;
             }
         }
-        let samples = values.into_iter().zip(reports).collect();
+        let mut samples = values.into_iter().zip(reports).collect::<Vec<_>>();
+        let (mut points, start) = (points, Rational::new());
+        if !points.contains(&start) {
+            // An error leaves the question open, and the transport reports that.
+            let mut values = empty()?;
+            if let Ok(report) = connection.sample(&start, bits, &mut values) {
+                points.push(start);
+                samples.push((values, report));
+            }
+        }
         Ok(Self {
             identity: source.identity().to_owned(),
             walls: source.walls().to_vec(),

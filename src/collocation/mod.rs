@@ -5,7 +5,7 @@
 //! solution is regular (false poles, which a change of basis would remove). A
 //! polynomial on the whole way is limited only by the singular points of the
 //! solution itself. [`transport`] therefore needs no series and no closed form
-//! of the matrix: it takes `A` at some points, 23 to 279 in the measured cases, and
+//! of the matrix: it takes `A` at some points, 23 to 246 in the measured cases, and
 //! solves one linear system for every coupled block. `docs/collocation.md`
 //! describes the method, its error estimate and its limits; the other engines stay as
 //! they are, and this one is chosen by name.
@@ -408,6 +408,13 @@ impl SampleValues {
             imaginary: self.imaginary.map(resize),
             written: self.written,
         }
+    }
+
+    /// The modulus of a stored entry in binary64.
+    fn modulus(&self, entry: usize, lane: usize) -> f64 {
+        let index = entry * self.lanes + lane;
+        let part = |part: &Words| part.binary64(index, 0);
+        part(&self.real).hypot(self.imaginary.as_ref().map_or(0.0, part))
     }
 
     /// The stored entry.
