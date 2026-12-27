@@ -51,6 +51,7 @@ pub enum Shortfall {
 /// modulus of the function on the way. A function smaller than the resolution of
 /// the arithmetic next to the largest one is judged on that resolution instead.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct CollocationReport {
     /// Samples of the matrix that were taken, without the test of the start for a
     /// pole.
@@ -1049,6 +1050,7 @@ impl Run<'_> {
                 ),
                 gaps,
                 long: self.long,
+                context: self.context,
             };
             dispatch!(self.words, solve(&problem))
         })

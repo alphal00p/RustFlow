@@ -10,7 +10,7 @@
 use super::arithmetic::{Sum, Words, largest_product, scaled};
 use super::grid::Grid;
 use super::{BlockPattern, SampleValues};
-use crate::{Error, Result};
+use crate::{Error, Result, RunContext};
 use rug::{Complex, ops::CompleteRound};
 use std::ops::Range;
 
@@ -775,6 +775,8 @@ pub(super) struct Problem<'a> {
     pub(super) gaps: f64,
     /// Factorise in long arithmetic from the start.
     pub(super) long: bool,
+    /// Its cancellation is looked at between blocks and corrections.
+    pub(super) context: &'a RunContext,
 }
 
 /// The solution of one cell in one lane; index `component * nodes + node`.
@@ -943,6 +945,7 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
         }
         let mut long = self.problem.long;
         loop {
+            self.problem.context.cancellation.check()?;
             let factorisation = Factorisation::new(
                 block,
                 self.problem.grid,
