@@ -1,7 +1,8 @@
 //! The matrix on one line, and rows for given linear combinations at one point.
 use super::coefficient::{Coefficient, OnLine, evaluate};
-use super::lengths::{DOUBTFUL, Lost, MOST, Plan, Table, Values, bits_of, limbs_for};
+use super::lengths::{MOST, Plan, Rounded, Values, agreement, rounded};
 use super::limbs::LIMB_BITS;
+use super::loss::{Lengths, Unknown};
 use super::program::{Program, Target};
 use super::{Random, SystemSource};
 use crate::collocation::{
@@ -12,19 +13,11 @@ use crate::{Error, Result, RunContext};
 use rug::{Float, Rational};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-/// Bits kept beyond those that are asked for, since the loss is measured at a
-/// few points only.
-const MARGIN: u32 = 8;
-/// Bits that a pivot may lose beyond the measured points before the accuracy of
-/// a sample is measured once more. Pivots vary by about ten bits on a line; this
-/// has no visible effect on the entries.
-const USUAL: u32 = 16;
-/// Agreement of two lengths that is enough to measure the loss of the shorter.
-const CONCLUSIVE: u32 = 40;
-/// Numbers of limbs with which the loss on a line is measured.
-const MEASURED: [usize; 8] = [4, 5, 6, 7, 9, 12, 24, 48];
-/// Points at which the loss is measured, in the middle and near both ends. The
-/// others of a list are used if there is a pole at the first.
+/// The most bits that a request may ask for.
+const MOST_BITS: u32 = 1 << 20;
+/// Points at which the loss is measured to guess the lengths for a line, in the
+/// middle and near both ends. The others of a list are used if there is a pole at
+/// the first.
 const POINTS: [[(u32, u32); 3]; 3] = [
     [(377, 610), (144, 377), (1597, 1974)],
     [(1, 300), (2, 377), (5, 987)],
@@ -48,17 +41,6 @@ pub struct LaneRow {
     pub values: Vec<Vec<Float>>,
 }
 
-/// What cancellations cost at the measured points of a line.
-#[derive(Clone, Debug)]
-struct Loss {
-    /// Bits that the worst entry lost.
-    bits: u32,
-    /// The largest losses of the single pivots and entries.
-    single: Lost,
-    /// Smallest number of limbs for which this holds.
-    fewest: usize,
-}
-
 /// The matrix of a [`SystemSource`] on one line.
 pub(super) struct SystemLine<'a> {
     source: &'a SystemSource,
@@ -67,7 +49,23 @@ pub(super) struct SystemLine<'a> {
     moving: Vec<(u32, OnLine)>,
     /// The coefficients of the derivatives: sums of quotients.
     derived: Vec<(u32, Vec<(OnLine, OnLine)>)>,
-    loss: OnceLock<std::result::Result<Loss, String>>,
+    /// Entries that vanish at every point, for all lanes of the first entry, then
+    /// of the next.
+    zero: Vec<bool>,
+    /// Why there are no samples: a pivot vanishes at every point in some lane.
+    special: Option<String>,
+    /// The loss from which the lengths are guessed.
+    guess: OnceLock<std::result::Result<u32, String>>,
+}
+
+/// Refuse a number of bits beyond any use.
+fn check_bits(bits: u32) -> Result<()> {
+    if bits > MOST_BITS {
+        return Err(Error::Limit(format!(
+            "a linear system gives at most {MOST_BITS} bits, not {bits}"
+        )));
+    }
+    Ok(())
 }
 
 impl SystemSource {
@@ -173,6 +171,7 @@ impl SystemSource {
         bits: u32,
     ) -> Result<Vec<Result<LaneRow>>> {
         self.check_lanes(lanes)?;
+        check_bits(bits)?;
         let line = Line {
             from: at.clone(),
             to: at.clone(),
@@ -201,25 +200,34 @@ impl SystemSource {
         // Which columns stay, exactly.
         let program = stored.program.with_targets(&good(&targets));
         let plan = self.plan(&program, &coefficients, count, all);
-        let mut stays = vec![false; plan.entries()];
         let random = Random::new(stored.seed);
+        let mut exact = vec![];
         for lane in 0..count {
-            let zero = plan.controlled(lane, &numbers, &random).ok_or_else(|| {
-                Error::Numerical(
-                    "the record does not reproduce the words modulo a prime, or a pivot vanishes \
-                     at the point"
-                        .into(),
-                )
-            })?;
-            for (stays, zero) in stays.iter_mut().zip(zero) {
-                *stays |= !zero;
+            let here = plan.exact(lane, &numbers, Some(&random));
+            let here = here.ok_or_else(super::unlucky)?;
+            if let Some(row) = here.zero_pivot {
+                let why = self.no_pivot(row, "at the point", &lanes.values[lane]);
+                return Err(Error::Numerical(why));
             }
+            if !here.complete {
+                return Err(Error::Numerical(
+                    "the record does not reproduce the words modulo a prime".into(),
+                ));
+            }
+            exact.push(here.zero);
         }
-        let mut stays = stays.into_iter();
+        let (mut next, mut zero) = (0.., vec![]);
         let open = stored.program.pivots + stored.program.free;
         for result in &mut targets {
             let Ok(target) = result else { continue };
-            target.entries.retain(|_| stays.next() == Some(true));
+            let mut own = vec![];
+            target.entries.retain(|_| {
+                let entry = next.next().expect("a counter has no end");
+                let lanes = exact.iter().map(|zero: &Vec<bool>| zero[entry]);
+                let stays = lanes.clone().any(|zero| !zero);
+                own.extend(lanes.filter(|_| stays));
+                stays
+            });
             if let Some(&column) = target
                 .entries
                 .last()
@@ -229,18 +237,25 @@ impl SystemSource {
                     "the equations do not reduce the word to the free unknowns, unknown {} stays",
                     stored.unknowns[column as usize]
                 )));
+            } else {
+                zero.extend(own);
             }
         }
 
         let program = stored.program.with_targets(&good(&targets));
         let plan = self.plan(&program, &coefficients, count, all);
-        let first = limbs_for(bits + MARGIN);
-        let values = verified(&plan, first + 1, first + 17, bits, &numbers).ok_or_else(|| {
-            Error::Accuracy(format!(
-                "cancellations leave less than {bits} good bits of a word, or a pivot vanishes at \
-                 the point"
-            ))
+        let settled = plan.settle(&numbers, &zero, bits, Lengths::new(bits, 0), None);
+        let settled = settled.map_err(|unknown| match unknown {
+            Unknown::Pivot(_) => Error::Accuracy(
+                "the point is too close to one where a pivot of the elimination vanishes".into(),
+            ),
+            Unknown::Entry(_, lane) => Error::Accuracy(format!(
+                "a factor of a word is not zero, but too far below the other numbers of the \
+                 elimination for {} = {}",
+                lanes.parameter, lanes.values[lane]
+            )),
         })?;
+        let values = settled.values;
         let mut values = values.chunks(count);
         let mut row = |target: Target| {
             let mut row = vec![vec![Float::new(LIMB_BITS); count]; stored.program.free];
@@ -276,11 +291,7 @@ impl SystemSource {
         let derived: Vec<_> = derived.collect();
         let numbers = coefficients.len() + derived.len();
         let plan = self.plan(&stored.program, &coefficients, lanes.values.len(), numbers);
-        // One exact control at a random point of the line.
-        let random = Random::new(stored.seed);
-        let x = Rational::from((random.integer(&[5]) >> 32 | 1, 1_u64 << 32));
-        self.control_on_way(&from, &step, &x, &lanes.values[0])?;
-        Ok(SystemLine {
+        let mut line = SystemLine {
             source: self,
             plan,
             moving: (0..)
@@ -288,8 +299,49 @@ impl SystemSource {
                 .filter(|(_, on_line)| !on_line.is_fixed())
                 .collect(),
             derived,
-            loss: OnceLock::new(),
-        })
+            zero: vec![],
+            special: None,
+            guess: OnceLock::new(),
+        };
+        // Exact statements at a random point of the line hold on the whole line.
+        let random = Random::new(stored.seed);
+        let x = Rational::from((random.integer(&[5]) >> 2 | 1, 1_u64 << 62));
+        let values = line.values(&x).ok_or_else(|| {
+            Error::InvalidInput(
+                "a denominator of the derivatives vanishes on the whole line".into(),
+            )
+        })?;
+        let mut zero = vec![];
+        for (lane, value) in lanes.values.iter().enumerate() {
+            let exact = line.plan.exact(lane, &values, None);
+            let exact = exact.ok_or_else(super::unlucky)?;
+            if let Some(row) = exact.zero_pivot {
+                let why = self.no_pivot(row, "on the whole line", value);
+                if lane == 0 {
+                    // Neither can the record be controlled on this line.
+                    return Err(Error::Numerical(why));
+                }
+                line.special.get_or_insert(why);
+            }
+            zero.push(exact.zero);
+        }
+        self.control_on_way(&from, &step, &x, &lanes.values[0])?;
+        let entries = 0..line.plan.entries();
+        line.zero = entries
+            .flat_map(|entry| zero.iter().map(move |lane| lane[entry]))
+            .collect();
+        Ok(line)
+    }
+
+    /// The message for a pivot that vanishes, by its row in the program.
+    fn no_pivot(&self, row: usize, place: &str, lane: &Rational) -> String {
+        let lane = format!(" for {} = {lane}", self.parameter);
+        format!(
+            "the elimination divides by a number that vanishes {place}{lane}, the pivot of unknown \
+             {}: the record is good, but not there; leave this value of the parameter out, go \
+             another way, or record the equations in another order",
+            self.stored.unknowns[row]
+        )
     }
 }
 
@@ -329,93 +381,59 @@ impl SystemLine<'_> {
         Some(out)
     }
 
-    /// The loss at points of the line that do not depend on the samples. At the
-    /// first of them one lane is also computed with ordinary numbers: a fault of
-    /// the arithmetic with limbs, which its own lengths may share, is seen.
-    fn loss(&self) -> Result<&Loss> {
-        let loss = self.loss.get_or_init(|| {
-            let measured = MEASURED.into_iter().find_map(|limbs| self.measure(limbs));
-            measured.unwrap_or_else(|| {
-                Err("cancellations leave no digits of the matrix on this line".into())
-            })
-        });
-        loss.as_ref().map_err(|why| Error::Accuracy(why.clone()))
-    }
-
-    /// The loss with `limbs` limbs; `None` if they are too short.
-    fn measure(&self, limbs: usize) -> Option<std::result::Result<Loss, String>> {
-        let (plan, mut agreement, mut single) = (&self.plan, u32::MAX, None::<Lost>);
-        for points in POINTS {
-            let at = |point| {
-                let values = self.values(&Rational::from(point))?;
-                Some((plan.compare(limbs, &values)?, values))
-            };
-            let Some((compared, values)) = points.into_iter().find_map(at) else {
-                continue;
-            };
-            if compared.agreement < CONCLUSIVE {
-                return None;
-            }
-            if single.is_none() {
-                let (_, lane) = compared.lost.worst(plan.lanes);
-                let same = plan.second_opinion(limbs + 1, lane, &values, &compared.values);
-                if same < CONCLUSIVE {
-                    return Some(Err("two ways to compute the matrix do not agree".into()));
+    /// The loss at points of the line that do not depend on the samples: the middle
+    /// one of three. It serves to guess lengths and is no statement on any sample.
+    ///
+    /// At the first of them one lane is also computed with ordinary numbers: a fault
+    /// of the arithmetic with limbs, which its own lengths may share, is seen.
+    fn guess(&self) -> Result<u32> {
+        if let Some(why) = &self.special {
+            return Err(Error::Numerical(why.clone()));
+        }
+        let guess = self.guess.get_or_init(|| {
+            let mut found = vec![];
+            let mut why = "the matrix has a pole at every point that was tried on this line".into();
+            for points in POINTS {
+                for point in points {
+                    let Some(at) = self.values(&Rational::from(point)) else {
+                        continue;
+                    };
+                    let guess = Lengths::new(0, 0);
+                    let settled = match self.plan.settle(&at, &self.zero, 0, guess, None) {
+                        Err(Unknown::Pivot(_)) => continue,
+                        Err(Unknown::Entry(entry, lane)) => {
+                            why = self.too_small(entry, lane);
+                            continue;
+                        }
+                        Ok(settled) => settled,
+                    };
+                    if found.is_empty() && settled.limbs <= MOST {
+                        let (limbs, lane) = (settled.limbs, settled.loss.1);
+                        let other = self.plan.second_opinion(limbs, lane, &rounded(&at, limbs));
+                        let values = settled.values.iter().skip(lane).step_by(self.plan.lanes);
+                        let mut pairs = values.zip(&other).filter(|pair| !pair.0.is_zero());
+                        if pairs.any(|(value, other)| agreement(value, other) < settled.good) {
+                            return Err("two ways to compute the matrix do not agree".into());
+                        }
+                    }
+                    found.push(settled.guess);
+                    break;
                 }
             }
-            agreement = agreement.min(compared.agreement);
-            single = Some(match single {
-                None => compared.lost,
-                Some(single) => single.with(&compared.lost),
-            });
-        }
-        let single = single?;
-        // Limbs lose more than ordinary numbers: a loss that was measured with
-        // these holds for these only. Of a pivot that is small at every point
-        // one limb must be left.
-        let fewest = if limbs > MOST { MOST + 1 } else { 0 };
-        Some(Ok(Loss {
-            bits: bits_of(limbs).saturating_sub(agreement),
-            fewest: fewest.max(limbs_for(single.worst(plan.lanes).0) + 1),
-            single,
-        }))
+            found.sort_unstable();
+            found.get(found.len() / 2).copied().ok_or(why)
+        });
+        guess.clone().map_err(Error::Accuracy)
     }
-}
 
-/// Entries at a point where the loss is not known, or not the usual one: longer
-/// and longer numbers, up to `most` limbs, until two lengths agree well enough.
-/// `None` near a pole.
-fn verified(
-    plan: &Plan,
-    first: usize,
-    most: usize,
-    bits: u32,
-    values: &Values,
-) -> Option<Vec<Float>> {
-    let mut limbs = first;
-    let mut before: Option<Table> = None;
-    while limbs <= most {
-        let mut table = plan.table(limbs, values);
-        let agreement = match (&before, &mut table) {
-            (Some(before), Some(table)) => plan.agreement(before, table, values),
-            _ => 0,
-        };
-        let more = before.map_or(0, |before| limbs - before.limbs);
-        // What this length has beyond the agreement with the shorter one.
-        let missing = (bits + MARGIN).saturating_sub(agreement.saturating_add(bits_of(more)));
-        if agreement < CONCLUSIVE {
-            // The longest limbs are tried before ordinary numbers.
-            let next = limbs + limbs / 3;
-            limbs = if limbs < MOST { next.min(MOST) } else { next };
-        } else if missing == 0 {
-            return table.map(|table| table.values);
-        } else {
-            // The loss is known now.
-            limbs += missing.div_ceil(LIMB_BITS) as usize;
-        }
-        before = table;
+    /// Why an entry cannot be computed.
+    fn too_small(&self, entry: usize, lane: usize) -> String {
+        let (row, column) = self.source.pattern.entries()[entry];
+        format!(
+            "entry ({row}, {column}) of the matrix is not zero in lane {lane}, but too far below the \
+             other numbers of its elimination"
+        )
     }
-    None
 }
 
 impl ConnectionSource for SystemSource {
@@ -483,78 +501,39 @@ impl LineConnection for SystemLine<'_> {
 }
 
 impl SystemLine<'_> {
-    /// Samples at a few points in one replay.
+    /// Samples at a few points in one replay. Every point is judged by itself, so
+    /// its numbers do not depend on the others.
     fn together(
         &self,
         points: &[Rational],
         bits: u32,
         out: &mut [SampleValues],
     ) -> Result<Vec<SampleReport>> {
-        let loss = self.loss()?;
-        let limbs = limbs_for(bits + loss.bits + MARGIN).max(loss.fewest);
+        check_bits(bits)?;
+        let lengths = Lengths::new(bits, self.guess()?);
         let mut reports = vec![POLE; points.len()];
-        let (mut regular, mut values) = (vec![], vec![]);
-        for (point, x) in points.iter().enumerate() {
-            if let Some(here) = self.values(x) {
-                regular.push(point);
-                values.push(here);
+        let regular: Vec<(usize, Values)> = points
+            .iter()
+            .enumerate()
+            .filter_map(|(point, x)| Some((point, self.values(x)?)))
+            .collect();
+        let round = |(_, at): &(usize, Values)| rounded(at, lengths.value);
+        let at: Vec<Rounded> = regular.iter().map(round).collect();
+        let at: Vec<&Rounded> = at.iter().collect();
+        let values = self.plan.tables(lengths.value, false, &at);
+        let disturbed = self.plan.tables(lengths.disturbed, true, &at);
+        for ((point, at), first) in regular.iter().zip(values.into_iter().zip(disturbed)) {
+            let settled = self.plan.settle(at, &self.zero, bits, lengths, Some(first));
+            // On the line all entries can be computed, so one that is unknown here is
+            // next to a pole, though the longest numbers do not suffice to tell.
+            let Ok(settled) = settled else { continue };
+            let lanes = self.plan.lanes;
+            for (index, value) in settled.values.iter().enumerate() {
+                let set = out[*point].set_real(index / lanes, index % lanes, value);
+                set.map_err(|error| at_point(error, &points[*point]))?;
             }
-        }
-        let mut result = Ok(());
-        let mut set = |point: usize, entry: usize, lane: usize, value: Float| {
-            if result.is_ok() {
-                let set = out[regular[point]].set_real(entry, lane, &value);
-                result = set.map_err(|error| at_point(error, &points[regular[point]]));
-            }
-        };
-        let lost = self.plan.replay_many(limbs, &values, &mut set);
-        result?;
-        for ((point, values), lost) in regular.into_iter().zip(&values).zip(lost) {
-            let judged = self.judge(limbs, bits, values, lost, &mut out[point]);
-            reports[point] = judged.map_err(|error| at_point(error, &points[point]))?;
+            reports[*point] = SampleReport::default();
         }
         Ok(reports)
-    }
-
-    /// Whether a replay with `limbs` limbs at one point is good, and a better one
-    /// if not.
-    fn judge(
-        &self,
-        limbs: usize,
-        bits: u32,
-        values: &Values,
-        lost: Option<Lost>,
-        out: &mut SampleValues,
-    ) -> Result<SampleReport> {
-        let (loss, lanes) = (self.loss()?, self.plan.lanes);
-        let Some(lost) = lost.filter(|lost| lost.excess(&loss.single) <= USUAL) else {
-            let most = (2 * limbs).max(MOST) + 1;
-            let Some(verified) = verified(&self.plan, limbs, most, bits, values) else {
-                return Ok(POLE);
-            };
-            for (index, value) in verified.iter().enumerate() {
-                out.set_real(index / lanes, index % lanes, value)?;
-            }
-            return Ok(SampleReport::default());
-        };
-        // Entries that are small here, for example near one of their zeros.
-        let room = bits_of(limbs) - (bits + loss.bits);
-        let mut vanishing = std::collections::HashMap::new();
-        let mut lost_bits = 0;
-        for (entry, lane, more) in lost.entries_beyond(&loss.single, room, lanes) {
-            let vanishes = more > DOUBTFUL && {
-                let lane = vanishing.entry(lane);
-                lane.or_insert_with_key(|&lane| self.plan.vanishing(lane, values))[entry]
-            };
-            if vanishes {
-                out.set_real(entry, lane, &Float::new(LIMB_BITS))?;
-            } else {
-                lost_bits = lost_bits.max(more);
-            }
-        }
-        Ok(SampleReport {
-            lost_bits,
-            pole: false,
-        })
     }
 }

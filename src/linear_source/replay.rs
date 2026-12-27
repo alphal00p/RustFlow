@@ -14,6 +14,8 @@ pub(crate) struct Space<const K: usize, const N: usize> {
     /// Leading bits that every pivot lost: how far it lies below the largest
     /// number that its row has contained.
     pub lost: Vec<[u16; LANES]>,
+    /// State of the random numbers of a disturbed replay, not zero.
+    pub random: Lanes,
 }
 
 impl<const K: usize, const N: usize> Space<K, N> {
@@ -24,9 +26,15 @@ impl<const K: usize, const N: usize> Space<K, N> {
             store: vec![[Lanes::default(); K]; size],
             place: vec![],
             lost: vec![[0; LANES]; pivots],
+            random: Lanes([1; LANES]),
         }
     }
 }
+
+/// Binary logarithm of the largest disturbance, in units of the last place of a
+/// row. It has to be larger than everything that the roundings of a row add up to,
+/// and has as many different values as the margin of the judgement needs.
+pub(crate) const DISTURBANCE: u32 = 16;
 
 /// Items of the store that hold the prepared pivot of a row.
 pub(crate) const PIVOT_ITEMS: usize = 2;
@@ -36,7 +44,9 @@ pub(crate) trait Sink<const N: usize> {
     fn target(&mut self, target: usize, work: &mut [[Lanes; N]], unit: &[i32; LANES]);
 }
 
-struct LimbEngine<'a, V, S, const K: usize, const N: usize> {
+/// With `D` every number of a row is changed at random by up to
+/// `2^DISTURBANCE` units in the last place before it is used.
+struct LimbEngine<'a, V, S, const K: usize, const N: usize, const D: bool> {
     v: V,
     numbers: &'a [Number<K>],
     space: &'a mut Space<K, N>,
@@ -49,7 +59,31 @@ struct LimbEngine<'a, V, S, const K: usize, const N: usize> {
     products: usize,
 }
 
-impl<V: Vector, S: Sink<N>, const K: usize, const N: usize> LimbEngine<'_, V, S, K, N> {
+impl<V: Vector, S: Sink<N>, const K: usize, const N: usize, const D: bool>
+    LimbEngine<'_, V, S, K, N, D>
+{
+    /// Disturb some slots of the working row, if this is a disturbed replay.
+    #[inline(always)]
+    fn disturb(&mut self, slots: std::ops::Range<usize>) {
+        if !D {
+            return;
+        }
+        let v = self.v;
+        let [a, b, c, rest] = [13, 7, 17, u64::from(63 - DISTURBANCE)].map(|by| v.splat(by));
+        let middle = v.splat(1 << DISTURBANCE);
+        let mut x = v.load(&self.space.random);
+        for entry in &mut self.space.work[slots] {
+            x = v.xor(x, v.raise(x, a));
+            x = v.xor(x, v.lower(x, b));
+            x = v.xor(x, v.raise(x, c));
+            // The limb whose unit is the last place of a stored number.
+            let limb = &mut entry[const { N - K }];
+            let sum = v.add(v.load(limb), v.sub(v.lower(x, rest), middle));
+            v.store(limb, sum);
+        }
+        v.store(&mut self.space.random, x);
+    }
+
     #[inline(always)]
     fn rescale(&mut self, mask: u8) {
         limbs::rescale(self.v, &mut self.space.work[..self.slots], mask);
@@ -59,7 +93,9 @@ impl<V: Vector, S: Sink<N>, const K: usize, const N: usize> LimbEngine<'_, V, S,
     }
 }
 
-impl<V: Vector, S: Sink<N>, const K: usize, const N: usize> Engine for LimbEngine<'_, V, S, K, N> {
+impl<V: Vector, S: Sink<N>, const K: usize, const N: usize, const D: bool> Engine
+    for LimbEngine<'_, V, S, K, N, D>
+{
     const EXTRA: usize = PIVOT_ITEMS;
 
     #[inline(always)]
@@ -89,6 +125,7 @@ impl<V: Vector, S: Sink<N>, const K: usize, const N: usize> Engine for LimbEngin
 
     #[inline(always)]
     fn step(&mut self, slot: usize, at: usize, columns: &[u32], next: usize, place: &[u32]) {
+        self.disturb(slot..slot + 1);
         let mut factor = [Lanes::default(); K];
         loop {
             let pivot = &self.space.store[at..at + Self::EXTRA].as_flattened()[..=K];
@@ -132,6 +169,7 @@ impl<V: Vector, S: Sink<N>, const K: usize, const N: usize> Engine for LimbEngin
 
     #[inline(always)]
     fn keep(&mut self, row: usize, at: usize, count: usize) {
+        self.disturb(1..count + 2);
         let mut pivot = [[Lanes::default(); K]; 1];
         let space = &mut *self.space;
         let (prepared, entries) =
@@ -148,6 +186,7 @@ impl<V: Vector, S: Sink<N>, const K: usize, const N: usize> Engine for LimbEngin
 
     #[inline(always)]
     fn target(&mut self, target: usize, count: usize) {
+        self.disturb(2..count + 2);
         self.sink
             .target(target, &mut self.space.work[2..count + 2], &self.unit);
     }
@@ -159,6 +198,8 @@ pub(crate) struct Replay<'a, const K: usize> {
     pub layout: &'a Layout,
     pub fixed: bool,
     pub numbers: &'a [Number<K>],
+    /// Whether every number of a row is changed at random in its last bits.
+    pub disturbed: bool,
 }
 
 impl<const K: usize> Replay<'_, K> {
@@ -175,7 +216,7 @@ impl<const K: usize> Replay<'_, K> {
             // SAFETY: the value exists only on processors with these features.
             return unsafe { self.run_ifma(v, space, sink) };
         }
-        self.run_with(limbs::Portable, space, sink)
+        self.run_either(limbs::Portable, space, sink)
     }
 
     /// The replay in a function that is compiled for the instructions of the
@@ -188,18 +229,32 @@ impl<const K: usize> Replay<'_, K> {
         space: &mut Space<K, N>,
         sink: &mut impl Sink<N>,
     ) {
-        self.run_with(v, space, sink)
+        self.run_either(v, space, sink)
     }
 
     #[inline(always)]
-    fn run_with<V: Vector, const N: usize>(
+    fn run_either<V: Vector, const N: usize>(
+        &self,
+        v: V,
+        space: &mut Space<K, N>,
+        sink: &mut impl Sink<N>,
+    ) {
+        if self.disturbed {
+            self.run_with::<V, N, true>(v, space, sink)
+        } else {
+            self.run_with::<V, N, false>(v, space, sink)
+        }
+    }
+
+    #[inline(always)]
+    fn run_with<V: Vector, const N: usize, const D: bool>(
         &self,
         v: V,
         space: &mut Space<K, N>,
         sink: &mut impl Sink<N>,
     ) {
         let mut place = std::mem::take(&mut space.place);
-        let mut engine = LimbEngine {
+        let mut engine = LimbEngine::<_, _, K, N, D> {
             v,
             numbers: self.numbers,
             space,

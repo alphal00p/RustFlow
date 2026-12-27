@@ -14,6 +14,9 @@ use symbolica::domains::{
 
 /// The prime `2^62 - 57`.
 pub(crate) const PRIME: u64 = (1 << 62) - 57;
+/// The primes of every control: that of the record, and `2^61 - 1`. The second one
+/// sees what vanishes modulo the first only.
+pub(crate) const PRIMES: [u64; 2] = [PRIME, (1 << 61) - 1];
 
 pub(crate) type Residue = FiniteFieldElement<u64>;
 /// Values at (point 1, lane 1), (point 1, lane 2), (point 2, lane 1),

@@ -1,7 +1,9 @@
 //! Replay of a recorded elimination with ordinary multi-precision numbers, one
 //! lane at a time: for lengths beyond those of the limbs, and as a second
 //! arithmetic against which the limbs are compared once for every line.
+use super::limbs::HEADROOM;
 use super::program::{Engine, Layout, Program};
+use super::replay::DISTURBANCE;
 use rug::Float;
 
 /// The numbers of one replay.
@@ -13,8 +15,29 @@ struct FloatEngine<'a> {
     store: Vec<Float>,
     /// Exponent of the largest number that the row in work has contained.
     largest: Option<i32>,
+    /// State of the random numbers of a disturbed replay.
+    random: Option<u64>,
     kept: &'a mut dyn FnMut(usize, i32, Option<i32>),
-    out: &'a mut dyn FnMut(usize, usize, i32, Float),
+    out: &'a mut dyn FnMut(usize, usize, Float),
+}
+
+impl FloatEngine<'_> {
+    /// Change some entries of the working row at random, as a replay with limbs
+    /// does it: relative to the largest number of the row and not to their own.
+    fn disturb(&mut self, slots: std::ops::Range<usize>) {
+        let (Some(state), Some(largest)) = (&mut self.random, self.largest) else {
+            return;
+        };
+        let bits = self.zero.prec() as i32;
+        for entry in &mut self.work[slots] {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            let mut change = Float::with_val(64, *state as i64);
+            change <<= largest + (HEADROOM + DISTURBANCE) as i32 - bits - 63;
+            *entry += change;
+        }
+    }
 }
 
 impl Engine for FloatEngine<'_> {
@@ -32,6 +55,7 @@ impl Engine for FloatEngine<'_> {
     }
 
     fn step(&mut self, slot: usize, at: usize, columns: &[u32], _: usize, place: &[u32]) {
+        self.disturb(slot..slot + 1);
         let factor = Float::with_val(self.zero.prec(), &self.work[slot] * &self.store[at]);
         for (value, &column) in self.store[at + 1..].iter().zip(columns) {
             let entry = &mut self.work[place[column as usize] as usize];
@@ -41,6 +65,7 @@ impl Engine for FloatEngine<'_> {
     }
 
     fn keep(&mut self, row: usize, at: usize, count: usize) {
+        self.disturb(1..count + 2);
         (self.kept)(row, self.largest.unwrap_or(0), self.work[1].get_exp());
         self.store[at] = Float::with_val(self.zero.prec(), self.work[1].recip_ref());
         for (stored, entry) in self.store[at + 1..]
@@ -52,9 +77,10 @@ impl Engine for FloatEngine<'_> {
     }
 
     fn target(&mut self, target: usize, count: usize) {
+        self.disturb(2..count + 2);
         for (item, value) in self.work[2..count + 2].iter_mut().enumerate() {
             let value = std::mem::replace(value, self.zero.clone());
-            (self.out)(target, item, self.largest.unwrap_or(0), value);
+            (self.out)(target, item, value);
         }
     }
 }
@@ -64,18 +90,21 @@ pub(crate) fn layout(program: &Program) -> Layout {
     program.layout(FloatEngine::EXTRA)
 }
 
-/// Replay `program` with one number for every coefficient and `bits` bits.
+/// Replay `program` with one number for every coefficient and `bits` bits; with a
+/// state of random numbers, which must not be zero, every number of a row is
+/// disturbed.
 ///
 /// Every pivot row goes to `kept(row, largest, pivot)` with the exponents of its
 /// pivot and of the largest number that it has contained, and every entry of a
-/// target to `out(target, item, largest, value)`.
+/// target to `out(target, item, value)`.
 pub(crate) fn replay(
     program: &Program,
     layout: &Layout,
     numbers: &[Float],
     bits: u32,
+    random: Option<u64>,
     kept: &mut dyn FnMut(usize, i32, Option<i32>),
-    out: &mut dyn FnMut(usize, usize, i32, Float),
+    out: &mut dyn FnMut(usize, usize, Float),
 ) {
     let zero = Float::new(bits);
     let mut engine = FloatEngine {
@@ -84,6 +113,7 @@ pub(crate) fn replay(
         store: vec![zero.clone(); layout.size],
         zero,
         largest: None,
+        random,
         kept,
         out,
     };

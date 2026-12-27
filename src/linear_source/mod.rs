@@ -49,7 +49,7 @@ use crate::{Error, Result};
 use coefficient::Coefficient;
 use control::ModularReplay;
 use program::Program;
-use record::{ModularSystem, PRIME, Residue, Residues};
+use record::{ModularSystem, PRIME, PRIMES, Residue, Residues};
 use rug::Rational;
 use serde::{Deserialize, Serialize};
 use symbolica::atom::AtomCore;
@@ -66,6 +66,7 @@ mod control;
 mod floats;
 mod lengths;
 mod limbs;
+mod loss;
 mod program;
 mod record;
 mod relations;
@@ -358,8 +359,12 @@ impl SystemSource {
             system.parameter,
             system.walls.clone(),
         )?;
+        for prime in PRIMES {
+            let field = Zp64::new(prime);
+            let at = ModularPoint::random(&field, &random, source.variables.len(), 2, 2);
+            source.control_at(&field, &random, &at, &at)?;
+        }
         let at = ModularPoint::random(&field, &random, source.variables.len(), 2, 2);
-        source.control_at(&field, &random, &at, &at)?;
         source.stored.report.relations = source.relations_by_block(&field, &random, &at)?;
         Ok(source)
     }
@@ -412,18 +417,21 @@ impl SystemSource {
         x: &Rational,
         lane: &Rational,
     ) -> Result<()> {
-        let field = Zp64::new(PRIME);
         let random = Random::new(self.stored.seed);
-        let mut at = ModularPoint::random(&field, &random, self.variables.len(), 3, 3);
-        for (value, (from, step)) in at.point.iter_mut().zip(from.iter().zip(step)) {
-            let exact = Rational::from(step * x) + from;
-            *value = coefficient::residue(&field, &exact).ok_or_else(unlucky)?;
+        for prime in PRIMES {
+            let field = Zp64::new(prime);
+            let mut at = ModularPoint::random(&field, &random, self.variables.len(), 3, 3);
+            for (value, (from, step)) in at.point.iter_mut().zip(from.iter().zip(step)) {
+                let exact = Rational::from(step * x) + from;
+                *value = coefficient::residue(&field, &exact).ok_or_else(unlucky)?;
+            }
+            at.lane = coefficient::residue(&field, lane).ok_or_else(unlucky)?;
+            // The fixed rows at another point: a wrong mark is seen.
+            let mut other = ModularPoint::random(&field, &random, self.variables.len(), 4, 4);
+            other.lane = at.lane;
+            self.control_at(&field, &random, &at, &other)?;
         }
-        at.lane = coefficient::residue(&field, lane).ok_or_else(unlucky)?;
-        // The fixed rows at another point: a wrong mark is seen.
-        let mut other = ModularPoint::random(&field, &random, self.variables.len(), 4, 4);
-        other.lane = at.lane;
-        self.control_at(&field, &random, &at, &other)
+        Ok(())
     }
 
     /// The control at residues, with the rows that are formed once for a line at
@@ -444,6 +452,13 @@ impl SystemSource {
         };
         let replay = ModularReplay::new(field, &stored.program, &numbers, &early);
         let factor = |target: usize| random.residue(field, &[9, target as u64]);
+        if let Some(row) = replay.zero_pivot {
+            return Err(Error::Numerical(format!(
+                "the pivot of unknown {} vanishes at the point of the control, where the record \
+                 cannot be used; this says nothing against it",
+                stored.unknowns[row]
+            )));
+        }
         if replay.is_complete(field, &stored.program, &numbers, factor) {
             Ok(())
         } else {
@@ -739,7 +754,7 @@ impl Random {
     }
 
     fn residue(&self, field: &Zp64, index: &[u64]) -> Residue {
-        field.to_element(self.integer(index) % PRIME)
+        field.to_element(self.integer(index) % field.get_prime())
     }
 
     fn integer(&self, index: &[u64]) -> u64 {
@@ -753,6 +768,14 @@ impl Random {
         bytes.copy_from_slice(&digest.as_bytes()[..8]);
         u64::from_le_bytes(bytes)
     }
+}
+
+/// A number that looks random (the last step of splitmix64).
+fn mix(number: u64) -> u64 {
+    let z = number.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 /// Residues of a point, of the direction of a line and of the parameter.

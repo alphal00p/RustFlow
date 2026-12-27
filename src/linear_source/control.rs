@@ -26,6 +26,7 @@ pub(crate) struct ModularEngine<'a> {
     factors: Vec<Residue>,
     row_factors: Vec<Vec<Residue>>,
     targets: Vec<Vec<Residue>>,
+    zero_pivot: Option<usize>,
 }
 
 impl Engine for ModularEngine<'_> {
@@ -51,6 +52,9 @@ impl Engine for ModularEngine<'_> {
 
     fn keep(&mut self, row: usize, at: usize, count: usize) {
         let inverse = self.field.try_inv(&self.work[1]);
+        if inverse.is_none() {
+            self.zero_pivot = self.zero_pivot.or(Some(row));
+        }
         self.store[at] = inverse.unwrap_or(self.field.zero());
         self.store[at + 1..at + 1 + count].copy_from_slice(&self.work[2..count + 2]);
         self.row_factors[row] = std::mem::take(&mut self.factors);
@@ -66,6 +70,8 @@ impl Engine for ModularEngine<'_> {
 /// Entries of the targets, and the factors of the steps of every row.
 pub(crate) struct ModularReplay {
     pub targets: Vec<Vec<Residue>>,
+    /// The first pivot that is zero. The entries mean nothing then.
+    pub zero_pivot: Option<usize>,
     factors: Vec<Vec<Residue>>,
 }
 
@@ -87,6 +93,7 @@ impl ModularReplay {
             factors: vec![],
             row_factors: vec![vec![]; program.terms.len()],
             targets: vec![vec![]; program.targets()],
+            zero_pivot: None,
         };
         let mut place = vec![];
         program.run(&layout, true, &mut engine, &mut place);
@@ -94,6 +101,7 @@ impl ModularReplay {
         program.run(&layout, false, &mut engine, &mut place);
         Self {
             targets: engine.targets,
+            zero_pivot: engine.zero_pivot,
             factors: engine.row_factors,
         }
     }

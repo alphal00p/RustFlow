@@ -1,6 +1,5 @@
 //! Systems whose solution is known from an exact elimination that shares nothing
 //! with the module, and planted faults.
-use super::lengths::agreement;
 use super::*;
 use crate::RunContext;
 use crate::collocation::{
@@ -260,6 +259,14 @@ fn sample(
     let lane = |entry: usize, lane: usize| out.get(entry, lane).into_real_imag().0;
     let row = |entry: usize| (0..lanes.values.len()).map(|l| lane(entry, l)).collect();
     Ok((report, (0..entries).map(row).collect()))
+}
+
+/// Bits to which a value agrees with the exact one; all if both are zero.
+fn agreement(value: &Float, exact: &Float) -> u32 {
+    if value.is_zero() && exact.is_zero() {
+        return u32::MAX;
+    }
+    lengths::agreement(value, exact)
 }
 
 /// Good bits of the worst entry of a sample; of an entry that is zero, the bits
@@ -524,15 +531,14 @@ fn groups_threads_and_instructions_do_not_change_a_bit() {
         let [fast, portable] = [false, true].map(|portable| {
             let mut one = source.line(&line(&way), &lanes).unwrap();
             one.plan.portable = portable;
-            let values = one.values(&xs[3]).unwrap();
-            let mut all = vec![];
-            let mut out = |entry: usize, lane: usize, value: Float| {
-                all.push((entry, lane, value.to_string_radix(16, None)));
-            };
-            let worst = one.plan.replay(limbs, &values, &mut out);
-            (worst, all)
+            let values = lengths::rounded(&one.values(&xs[3]).unwrap(), limbs);
+            [false, true].map(|disturbed| {
+                let table = one.plan.table(limbs, disturbed, &values);
+                (table.pivot, bits_of_all(&[table.values]))
+            })
         });
         assert_eq!(fast, portable, "{limbs} limbs");
+        assert_ne!(fast[0].1, fast[1].1, "nothing was disturbed");
     }
 }
 
@@ -629,11 +635,8 @@ fn a_lane_that_needs_a_larger_unit_does_not_change_the_others() {
     // All bits of the replay: a sample is rounded.
     let replay = |lanes: &LaneSet| {
         let line = source.line(&line(&way), lanes).unwrap();
-        let mut all = vec![];
-        let mut out = |_: usize, _: usize, value: Float| all.push(value);
-        let values = line.values(&x).unwrap();
-        line.plan.replay(4, &values, &mut out).unwrap();
-        all
+        let values = lengths::rounded(&line.values(&x).unwrap(), 4);
+        line.plan.table(4, false, &values).values
     };
     let together = replay(&all);
     for lane in [0, 1, 6] {
@@ -819,7 +822,11 @@ fn a_changed_file_is_refused() {
 
 /// The value of the first variable at one of the random points of the record.
 fn recorded(seed: u64, which: u64) -> Rational {
-    let field = Zp64::new(PRIME);
+    recorded_modulo(PRIME, seed, which)
+}
+
+fn recorded_modulo(prime: u64, seed: u64, which: u64) -> Rational {
+    let field = Zp64::new(prime);
     let at = ModularPoint::random(&field, &Random::new(seed), 2, which, which);
     field.from_element(&at.point[0]).into()
 }
@@ -868,10 +875,17 @@ fn an_entry_that_vanishes_at_the_recorded_points_only_is_seen() {
     assert!(matches!(record(&both, 0), Err(Error::Numerical(_))));
     // Other random numbers do.
     assert_eq!(record(&both, 1).unwrap().report().entries, 2);
-    // At all three: the record passes, the control on every line sees it, also
-    // the one on request.
+    // At the third point too, but modulo one of the two primes only.
     let [a, b] = both;
-    let source = record(&[a, b, recorded(0, 2)], 0).unwrap();
+    let third = PRIMES.map(|prime| recorded_modulo(prime, 0, 2));
+    for third in &third {
+        let zeros = [a.clone(), b.clone(), third.clone()];
+        assert!(matches!(record(&zeros, 0), Err(Error::Numerical(_))));
+    }
+    // Modulo both: the record passes, the control on every line sees it, also the
+    // one on request.
+    let [c, d] = third;
+    let source = record(&[a, b, c, d], 0).unwrap();
     assert_eq!(source.report().entries, 1);
     assert!(matches!(
         source.on_line(&line(&way), &lanes),
@@ -1303,12 +1317,11 @@ fn a_fault_of_the_arithmetic_is_seen_by_the_second_one() {
     // Rows that were formed once for the line hold other numbers than they
     // should: all lengths of the limbs agree on wrong values.
     let mut faulty = source.line(&line(&way), &lanes).unwrap();
-    let values = faulty.values(&x).unwrap();
+    let values = lengths::rounded(&faulty.values(&x).unwrap(), lengths::MOST);
     for limbs in 3..=lengths::MOST {
-        faulty
-            .plan
-            .replay(limbs, &values, &mut |_, _, _| {})
-            .unwrap();
+        for disturbed in [false, true] {
+            assert!(faulty.plan.table(limbs, disturbed, &values).usable());
+        }
     }
     for (_, values) in &mut faulty.plan.fixed {
         values
@@ -1320,24 +1333,20 @@ fn a_fault_of_the_arithmetic_is_seen_by_the_second_one() {
 }
 
 #[test]
-fn small_entries_state_what_they_lost() {
+fn small_entries_are_as_good_as_others() {
     // dI_0/dx = I_1 + (x - 3) I_0 with x = 3 at the middle of the line.
     let example = with_zeros(&[3.into()]);
     let source = example.record();
     let way = way([(2, 1), (1, 1), (4, 1), (2, 1)]);
     let mut lanes = lanes(8, 601);
-    let mut lost = vec![];
-    for k in [4, 30, 80, 150] {
+    for k in [4, 30, 80, 150, 1000] {
         let distance = Rational::from((rug::Integer::from(1), rug::Integer::from(7) << k));
         let x = Rational::from((1, 2)) + distance;
         let (report, values) = sample(&source, &way, &lanes, &x, 160).unwrap();
         let good = good_bits(&example, &source, &way, &lanes, &x, &values);
-        assert!(!report.pole, "2^-{k}");
-        assert!(good + report.lost_bits >= 160, "2^-{k}: {good} {report:?}");
-        lost.push(report.lost_bits);
+        assert_eq!(report, SampleReport::default(), "2^-{k}");
+        assert!(good >= 160, "2^-{k}: {good} bits");
     }
-    assert_eq!(lost[..2], [0, 0]);
-    assert!(lost[2] < lost[3] && lost[3] < 150);
     // Exactly at the zero there is nothing to lose.
     let zeros = |values: &[Vec<Float>], lane: usize| {
         values.iter().filter(|row| row[lane].is_zero()).count()
