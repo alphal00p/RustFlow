@@ -303,10 +303,11 @@ pub(super) fn first_points(rate: f64, options: &CollocationOptions) -> usize {
 }
 
 /// The points of a cell in the order of use: free ones, or those the supplier
-/// has.
+/// has, without those that were `left_out`.
 pub(super) fn cell_points(
     cell: &Cell,
     connection: &dyn LineConnection,
+    left_out: &[Rational],
     count: usize,
 ) -> Vec<Rational> {
     match connection.points() {
@@ -314,7 +315,7 @@ pub(super) fn cell_points(
         Some(points) => {
             let mut points = points
                 .iter()
-                .filter(|x| **x > cell.from && **x <= cell.to)
+                .filter(|x| **x > cell.from && **x <= cell.to && !left_out.contains(x))
                 .cloned()
                 .collect::<Vec<_>>();
             points.sort_unstable();

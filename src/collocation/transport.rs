@@ -87,6 +87,8 @@ pub struct CollocationReport {
     /// the source does not know its zeros: a singular point in a gap between two
     /// points would then go unnoticed.
     pub denominator_zeros: Option<usize>,
+    /// Stored points that were left out because the matrix has a pole there.
+    pub left_out: Vec<Rational>,
     /// Largest number of corrections of a coupled block.
     pub corrections: usize,
     /// Coupled blocks that needed a factorisation in long arithmetic, over all
@@ -320,6 +322,8 @@ struct Run<'a> {
     zeros: Option<Vec<(Rational, Rational)>>,
     /// How many of them had a test of their own.
     tested: usize,
+    /// Stored points at which the matrix has a pole.
+    left_out: Vec<Rational>,
     carried: Carried,
 }
 
@@ -449,7 +453,14 @@ impl Run<'_> {
     /// Samples at `points`, or next to those at which the matrix has a pole.
     /// With `apart` also those next to a known zero of a denominator, where the
     /// matrix is so large that nothing is left of the estimates in binary64.
-    fn samples(&self, cell: &Cell, points: &[Rational], apart: bool) -> Result<Vec<Sample>> {
+    /// The places of poles come back if the points are stored, where nothing can be
+    /// taken next to them.
+    fn samples(
+        &self,
+        cell: &Cell,
+        points: &[Rational],
+        apart: bool,
+    ) -> Result<(Vec<Sample>, Vec<Rational>)> {
         let entries = self.connection.pattern().entries().len();
         let lanes = self.plan.lanes.values.len();
         let middle = Rational::from(&cell.from + &cell.to) / 2u32;
@@ -514,8 +525,12 @@ impl Run<'_> {
                 }
             }
             missing = poles;
-            if missing.is_empty() || self.connection.points().is_some() {
+            if missing.is_empty() {
                 break;
+            }
+            if self.connection.points().is_some() {
+                let poles = missing.iter().map(|&index| points[index].clone()).collect();
+                return Ok((samples.into_iter().flatten().collect(), poles));
             }
             for &index in &missing {
                 if points[index] > middle {
@@ -532,7 +547,7 @@ impl Run<'_> {
                 places[index].to_f64()
             )));
         }
-        Ok(samples.into_iter().flatten().collect())
+        Ok((samples.into_iter().flatten().collect(), Vec::new()))
     }
 
     fn quality(&self, solutions: &[Solution], scales: &[Vec<f64>]) -> Quality {
@@ -593,8 +608,9 @@ impl Run<'_> {
     ) -> Result<Outcome> {
         let options = &self.plan.options;
         let (cell, checks) = (&planned.cell, options.check_points);
-        let mut points = cell_points(cell, self.connection, options.max_points + checks);
-        let largest = points.len().saturating_sub(checks);
+        let all = options.max_points + checks;
+        let mut points = cell_points(cell, self.connection, &self.left_out, all);
+        let mut largest = points.len().saturating_sub(checks);
         if largest < 3 {
             return Err(Error::InvalidInput(
                 "too few points of the supplier in a cell of the way".into(),
@@ -616,7 +632,22 @@ impl Run<'_> {
         loop {
             self.context.cancellation.check()?;
             let missing = samples.len()..count + checks;
-            let new = self.samples(cell, &points[missing.clone()], true)?;
+            let (new, poles) = self.samples(cell, &points[missing.clone()], true)?;
+            if !poles.is_empty() {
+                // The others are chosen anew, with the gap that these leave.
+                self.left_out.extend(poles);
+                self.samples -= samples.len();
+                samples.clear();
+                points = cell_points(cell, self.connection, &self.left_out, all);
+                largest = points.len().saturating_sub(checks);
+                if largest < 3 {
+                    return Err(Error::InvalidInput(
+                        "too few stored points without a pole".into(),
+                    ));
+                }
+                count = count.min(largest);
+                continue;
+            }
             for (index, sample) in missing.zip(new) {
                 points[index] = sample.x;
                 samples.push(sample.values);
@@ -778,7 +809,7 @@ impl Run<'_> {
         let first = |&i: &usize| which[i] == i;
         let taken = (0..places.len()).filter(first).collect::<Vec<_>>();
         let places = taken.iter().map(|&i| places[i].clone()).collect::<Vec<_>>();
-        let samples = self.samples(&cell.cell, &places, false)?;
+        let (samples, _) = self.samples(&cell.cell, &places, false)?;
         self.samples += samples.len();
         let grid = Grid::new(&cell.cell, &cell.nodes, self.words);
         let n = cell.nodes.len();
@@ -1140,6 +1171,7 @@ pub(super) fn transport_with(
             None => connection.denominator_zeros(),
         },
         tested: 0,
+        left_out: Vec::new(),
         carried,
     };
     if connection.points().is_none() {
@@ -1232,6 +1264,7 @@ pub(super) fn transport_with(
         lost_digits: f64::from(run.lost_bits) * std::f64::consts::LOG10_2,
         reserve_digits,
         denominator_zeros: run.zeros.as_ref().map(|_| run.tested),
+        left_out: run.left_out.clone(),
         corrections: work.corrections,
         long_blocks: work.long_blocks,
         working_bits: bits,

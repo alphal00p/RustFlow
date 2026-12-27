@@ -1367,6 +1367,25 @@ fn a_growth_beyond_the_bits_has_no_known_error() {
 }
 
 #[test]
+fn stored_points_with_a_pole_are_left_out_and_reported() {
+    // y_1' = (y_1 - y_2)/(x - 1/2) is regular for y_1 = x + 1/2, y_2 = 1.
+    let source = explicit(&[&["1/(x-1/2)", "-1/(x-1/2)"], &["0", "0"]]);
+    let line = Line {
+        from: place(0),
+        to: place(1),
+    };
+    let points = (1..=60).map(|i| q(i, 60)).collect();
+    let table = TabulatedSource::record(&source, &line, &lanes(1), points, 200).unwrap();
+    let start = [q(1, 2), q(1, 1)].map(|value| Float::with_val(BITS, value));
+    let start = real_start(&table, place(0), &start);
+    let result = run(&table, &start, &place(1), &options(8)).unwrap();
+    assert!(result.report.target_met);
+    assert_eq!(result.report.left_out, [q(1, 2)]);
+    let exact = Complex::with_val(BITS, q(3, 2));
+    assert!(difference(&result.boundary.values[0][0], &exact) <= result.boundary.errors[0][0]);
+}
+
+#[test]
 fn a_table_that_does_not_reach_the_end_is_refused() {
     // y' = 20 y. Expected: refused without a sample at x = 1, solved with it.
     let pattern = BlockPattern::new(1, vec![(0, 0)]).unwrap();
