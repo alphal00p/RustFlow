@@ -1123,50 +1123,73 @@ impl<'a> ConnectionLine<'a> {
     ) -> Result<SampleReport> {
         let vanishing = self.vanishing.get_or_init(|| self.vanishing::<N>());
         let mut report = SampleReport::default();
-        let mut store = |lane: usize, value: &Rational, table: &Vec<Vec<Option<[N; 2]>>>| {
-            let value = N::from_rational(value, &Rational::new(), bits);
-            for (entry, orders) in table.iter().enumerate() {
-                // Horner's scheme in the parameter.
-                let mut sum = [N::zero(bits), N::zero(bits)];
-                for coefficient in orders.iter().rev() {
-                    for (index, sum) in sum.iter_mut().enumerate() {
-                        if orders.len() > 1 && sum.size().is_some() {
-                            sum.mul_ref(&value);
-                        }
-                        if let Some(coefficient) = coefficient {
-                            sum.add_ref(&coefficient[index]);
-                        }
-                    }
-                }
-                N::write(&sum[0], &sum[1], out, entry, lane)?;
-            }
-            Ok::<_, Error>(())
-        };
-        if self.inside {
-            for (lane, value) in self.lanes.iter().enumerate() {
-                let (table, one) = resolved(bits, vanishing, |bits, account| {
-                    self.evaluate::<N>(x, value, bits, account)
-                });
-                let Some(table) = table else {
-                    return Ok(one);
-                };
-                report.lost_bits = report.lost_bits.max(one.lost_bits);
-                store(lane, value, &table)?;
-            }
+        // The sum over the powers of the parameter belongs to the evaluation: its
+        // terms can cancel too.
+        let groups = if self.inside {
+            self.lanes.chunks(1).collect::<Vec<_>>()
         } else {
-            let (table, one) = resolved(bits, vanishing, |bits, account| {
-                self.evaluate::<N>(x, &Rational::new(), bits, account)
+            vec![&self.lanes[..]]
+        };
+        let none = Rational::new();
+        let mut lane = 0;
+        for group in groups {
+            let (values, one) = resolved(bits, vanishing, |bits, account| {
+                let inside = if self.inside { &group[0] } else { &none };
+                let table = self.evaluate::<N>(x, inside, bits, account)?;
+                let sums = |value| in_parameter(&table, value, bits, account);
+                Some(group.iter().map(sums).collect::<Vec<_>>())
             });
-            report = one;
-            let Some(table) = table else {
+            report.lost_bits = report.lost_bits.max(one.lost_bits);
+            report.pole |= one.pole;
+            let Some(values) = values else {
                 return Ok(report);
             };
-            for (lane, value) in self.lanes.iter().enumerate() {
-                store(lane, value, &table)?;
+            for entries in values {
+                for (entry, [real, imaginary]) in entries.iter().enumerate() {
+                    N::write(real, imaginary, out, entry, lane)?;
+                }
+                lane += 1;
             }
         }
         Ok(report)
     }
+}
+
+/// The polynomials in the parameter with the coefficients `table[entry][order]`,
+/// real and imaginary part, at `value`, by Horner's scheme.
+fn in_parameter<N: Number>(
+    table: &[Vec<Option<[N; 2]>>],
+    value: &Rational,
+    bits: u32,
+    account: &mut Account<'_>,
+) -> Vec<[N; 2]> {
+    let value = N::from_rational(value, &Rational::new(), bits);
+    let polynomial = |orders: &[Option<[N; 2]>], part: usize| {
+        let mut sum = Watched::<N>::new(bits);
+        for coefficient in orders.iter().rev() {
+            if sum.largest.is_some() {
+                sum.sum.mul_ref(&value);
+                // The terms so far shrink or grow with the sum.
+                let step = value.size();
+                sum.largest = sum
+                    .largest
+                    .and_then(|size| Some(size.saturating_add(step?)));
+            }
+            if let Some(coefficient) = coefficient {
+                sum.add(&coefficient[part]);
+            }
+        }
+        sum
+    };
+    let mut result = Vec::with_capacity(table.len());
+    for orders in table {
+        let sums = [polynomial(orders, 0), polynomial(orders, 1)];
+        result.push(sums.map(|sum| match orders.len() {
+            1 => sum.sum,
+            _ => sum.finish(bits, account),
+        }));
+    }
+    result
 }
 
 impl ConnectionLine<'_> {
