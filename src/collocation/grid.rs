@@ -26,36 +26,165 @@ pub(super) struct Cell {
 
 type Pair = (f64, f64);
 
-/// The gap between two neighbouring nodes.
+/// A part of the way between two neighbouring nodes.
+#[derive(Clone)]
 pub(super) struct Gap {
+    /// Its ends, in the variable `t` and in `x`.
+    ends: [(f64, Rational); 2],
     middle: Rational,
-    /// Logarithm of the product of the distances of the middle from all nodes at
-    /// which the equations hold, in the variable `t`.
+    /// Logarithm of the modulus of `prod_j (t - t_j)` in the middle, over the nodes
+    /// at which the equations hold, and its sign.
     size: f64,
-    /// Widths in `t` and in `x`.
-    step: f64,
-    width: f64,
+    sign: f64,
 }
 
-/// Where to look for the defect that a singular point `zero` of the matrix leaves
-/// between the nodes, and twice the integral of its modulus over the cell for the
-/// value 1 there. The defect of `dy/dt` vanishes at the nodes `t_j` and has a pole
-/// at the zero: it is close to a constant times `prod_j (t - t_j) / (x - zero)`;
-/// the factor 2 is for what is not constant.
-pub(super) fn largest_defect(gaps: &[Gap], zero: Pair) -> (Rational, f64) {
-    let sizes = gaps
+impl Gap {
+    fn step(&self) -> f64 {
+        self.ends[1].0 - self.ends[0].0
+    }
+
+    fn width(&self) -> f64 {
+        Rational::from(&self.ends[1].1 - &self.ends[0].1).to_f64()
+    }
+}
+
+/// The gaps of a cell.
+pub(super) struct Gaps<'a> {
+    cell: &'a Cell,
+    /// Nodes at which the equations hold, in `t`.
+    zeros: Vec<f64>,
+    list: Vec<Gap>,
+}
+
+impl<'a> Gaps<'a> {
+    /// `nodes` in any order after the first one, the start.
+    pub(super) fn new(cell: &'a Cell, nodes: &[Rational]) -> Self {
+        let mut sorted = nodes
+            .iter()
+            .map(|x| (cell.position(x), x.clone()))
+            .collect::<Vec<_>>();
+        let zeros = sorted[1..].iter().map(|node| node.0).collect();
+        sorted.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+        let mut gaps = Self {
+            cell,
+            zeros,
+            list: Vec::new(),
+        };
+        gaps.list = sorted
+            .windows(2)
+            .map(|pair| gaps.gap([pair[0].clone(), pair[1].clone()]))
+            .collect();
+        gaps
+    }
+
+    fn gap(&self, ends: [(f64, Rational); 2]) -> Gap {
+        let middle = Rational::from(&ends[0].1 + &ends[1].1) / 2u32;
+        let t = self.cell.position(&middle);
+        let above = self.zeros.iter().filter(|zero| **zero > t).count();
+        Gap {
+            size: self.zeros.iter().map(|zero| (t - zero).abs().ln()).sum(),
+            sign: if above % 2 == 0 { 1.0 } else { -1.0 },
+            ends,
+            middle,
+        }
+    }
+
+    /// The gaps, divided until none is wider than its distance from `zero`.
+    fn towards(&self, zero: &(Rational, Rational)) -> Vec<Gap> {
+        let imaginary = zero.1.to_f64();
+        let mut waiting = self.list.iter().rev().cloned().collect::<Vec<_>>();
+        let mut result = Vec::with_capacity(waiting.len());
+        while let Some(gap) = waiting.pop() {
+            let along = Rational::from(&gap.middle - &zero.0).to_f64();
+            if gap.width() <= along.hypot(imaginary) || result.len() + waiting.len() > 4000 {
+                result.push(gap);
+                continue;
+            }
+            let middle = (self.cell.position(&gap.middle), gap.middle);
+            let [from, to] = gap.ends;
+            waiting.push(self.gap([middle.clone(), to]));
+            waiting.push(self.gap([from, middle]));
+        }
+        result
+    }
+}
+
+/// The defect that a singular point of the matrix leaves between the nodes.
+pub(super) struct DefectShape {
+    /// Where to look for it: one place, or two for a pair of conjugate zeros.
+    pub(super) places: Vec<Rational>,
+    /// `parts[i][g]`: what the defect 1 of `dy/dx` at the place `i` alone adds to the
+    /// integral of the defect over the part `g` of the way.
+    parts: Vec<Vec<f64>>,
+}
+
+impl DefectShape {
+    /// Integral of the modulus of the defect with the given values at the places.
+    pub(super) fn integral(&self, values: &[Pair]) -> f64 {
+        (0..self.parts[0].len())
+            .map(|gap| {
+                let mut sum = (0.0, 0.0);
+                for (part, value) in self.parts.iter().zip(values) {
+                    sum.0 += part[gap] * value.0;
+                    sum.1 += part[gap] * value.1;
+                }
+                sum.0.hypot(sum.1)
+            })
+            .sum()
+    }
+}
+
+/// See [`DefectShape`]. The defect of `dy/dt` vanishes at the nodes `t_j` and has a pole
+/// at the zero and mostly one at its conjugate: it is close to `prod_j (t - t_j)`
+/// times `a / (x - z) + b / (x - z*)`. The two terms can cancel at one place, so two
+/// places are needed for `a` and `b`. With the angle `w` of `x - z` the value at the
+/// first place alone belongs to `sin(w - w_2) / sin(w_1 - w_2)`.
+pub(super) fn defect_shape(gaps: &Gaps<'_>, zero: &(Rational, Rational)) -> DefectShape {
+    let gaps = gaps.towards(zero);
+    let imaginary = zero.1.to_f64().abs();
+    // Logarithm of the size, and the angle.
+    let shape = gaps
         .iter()
-        .map(|gap| gap.size - (gap.middle.to_f64() - zero.0).hypot(zero.1).ln())
+        .map(|gap| {
+            let along = Rational::from(&gap.middle - &zero.0).to_f64();
+            let size = gap.size - along.hypot(imaginary).ln();
+            (size, imaginary.atan2(along))
+        })
         .collect::<Vec<_>>();
-    let (at, largest) = (sizes.iter().enumerate())
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .expect("a cell has a gap");
-    let gap = &gaps[at];
-    let sum = (gaps.iter().zip(&sizes))
-        .map(|(gap, size)| (size - largest).exp() * gap.step)
-        .sum::<f64>();
-    // A defect of `dy/dx` is `dt/dx` times as large.
-    (gap.middle.clone(), 2.0 * sum * gap.width / gap.step)
+    let best = |score: &dyn Fn(usize) -> f64| {
+        (0..gaps.len())
+            .max_by(|&a, &b| score(a).total_cmp(&score(b)))
+            .expect("a cell has a gap")
+    };
+    let turn = |a: usize, b: usize| (shape[a].1 - shape[b].1).sin();
+    let first = best(&|gap| shape[gap].0);
+    let second = best(&|gap| shape[gap].0 + turn(gap, first).abs().ln());
+    let pair = imaginary > 0.0 && turn(first, second) != 0.0;
+    let part = |at: usize, other: usize| {
+        // A defect of `dy/dx` is `dt/dx` times as large as one of `dy/dt`.
+        let slope = gaps[at].width() / gaps[at].step();
+        (0..gaps.len())
+            .map(|gap| {
+                let angle = if pair {
+                    turn(gap, other) / turn(at, other)
+                } else {
+                    1.0
+                };
+                let size = (shape[gap].0 - shape[at].0).exp() * angle;
+                size * gaps[gap].sign * gaps[at].sign * gaps[gap].step() * slope
+            })
+            .collect::<Vec<_>>()
+    };
+    let (used, parts) = if pair {
+        let parts = vec![part(first, second), part(second, first)];
+        (vec![first, second], parts)
+    } else {
+        (vec![first], vec![part(first, first)])
+    };
+    DefectShape {
+        places: used.iter().map(|&gap| gaps[gap].middle.clone()).collect(),
+        parts,
+    }
 }
 
 fn logarithm(z: Pair) -> Pair {
@@ -84,25 +213,6 @@ impl Cell {
             Map::Right(b) => right(b),
             Map::Both(a, b) => left(a) + right(b),
         }
-    }
-
-    /// The gaps between the sorted `nodes`, the first of which is the start.
-    pub(super) fn gaps(&self, nodes: &[Rational]) -> Vec<Gap> {
-        let position = |x: &Rational| (self.position(x), x.clone());
-        let mut sorted = nodes.iter().map(position).collect::<Vec<_>>();
-        let zeros = sorted[1..].iter().map(|node| node.0).collect::<Vec<_>>();
-        sorted.sort_unstable_by(|a, b| a.1.cmp(&b.1));
-        let gap = |pair: &[(f64, Rational)]| {
-            let middle = Rational::from(&pair[0].1 + &pair[1].1) / 2u32;
-            let t = self.position(&middle);
-            Gap {
-                size: zeros.iter().map(|zero| (t - zero).abs().ln()).sum(),
-                step: pair[1].0 - pair[0].0,
-                width: Rational::from(&pair[1].1 - &pair[0].1).to_f64(),
-                middle,
-            }
-        };
-        sorted.windows(2).map(gap).collect()
     }
 
     fn position(&self, x: &Rational) -> f64 {

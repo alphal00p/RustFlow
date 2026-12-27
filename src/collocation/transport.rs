@@ -1,6 +1,6 @@
 //! The transport over the cells of a plan, its error estimate and its solution.
 use super::arithmetic::{Words, dispatch, words_for};
-use super::grid::{Cell, Grid, largest_defect};
+use super::grid::{Cell, DefectShape, Gaps, Grid, defect_shape};
 use super::planner::{
     CollocationOptions, CollocationPlan, LARGEST_RATE, PlannedCell, StartErrors, cell_points,
     first_points, halves,
@@ -12,6 +12,7 @@ use super::solver::{
 use super::{ConnectionSource, LaneBoundary, LineConnection, SampleValues, parallel};
 use crate::{Error, Result, RunContext};
 use rug::{Complex, Float, Rational};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Distance from a zero of a denominator, over the length of the cell, at which a
 /// point counts as a pole of the matrix.
@@ -335,6 +336,21 @@ struct Quality {
     tail: f64,
     /// Whether the errors of the start values hide the own ones.
     hidden: bool,
+}
+
+/// A zero of a denominator that is tested in a cell.
+struct Near {
+    zero: (Rational, Rational),
+    /// Its distance from the cell.
+    away: Float,
+    /// Whether the points around it are closer to each other than to it.
+    resolved: bool,
+    /// Where the equations are tested.
+    places: Vec<Rational>,
+    /// Shape of the rest, if more than its value next to the zero is needed.
+    shape: Option<DefectShape>,
+    /// Factor on the integral over the shape, or on the distance times the rest.
+    weight: f64,
 }
 
 /// A sample and the point at which it was taken.
@@ -732,18 +748,19 @@ impl Run<'_> {
         }
     }
 
-    /// Take a sample next to every zero of a denominator that is closer to the cell
-    /// than the points around it, and compare both sides of the equations there.
+    /// Take samples next to every zero of a denominator that is closer to the cell than
+    /// the points around it, and compare both sides of the equations there.
     ///
     /// Next to a pole at which the solution is regular the matrix is large, but its
     /// product with the solution is not: what is left is the error of the solution
     /// times the matrix. More than that means a singular point of the solution, which
-    /// changes the solution by about `pi` times the distance times the rest. What is
-    /// far below the target goes into the errors. So does that of farther zeros that
-    /// can limit the rate of the cell: the points resolve them, but the defect is
-    /// largest next to them and not at the points of the check, see
-    /// [`largest_defect`]. Anything else is
-    /// refused, or the cell is divided (`true`) if that can still resolve the place.
+    /// changes the solution by the integral of the rest. For a zero much closer than
+    /// the points are to each other this is `pi` times the distance times the rest
+    /// next to it; otherwise the rest has the known shape of [`defect_shape`]. What is far
+    /// below the target goes into the errors. So does that of farther zeros that can
+    /// limit the rate of the cell: the points resolve them, but the defect is largest
+    /// next to them and not at the points of the check. Anything else is refused, or
+    /// the cell is divided (`true`) if that can still resolve the place.
     fn near_zeros(
         &mut self,
         number: usize,
@@ -751,72 +768,38 @@ impl Run<'_> {
         scales: &[Vec<f64>],
         may_split: bool,
     ) -> Result<bool> {
-        let count = self.carried.count();
         const BITS: u32 = 64;
         let rate = solved.rate;
-        let cell = &mut solved.cell;
-        let (from, to) = (&cell.cell.from, &cell.cell.to);
-        let mut nodes = cell.nodes.iter().collect::<Vec<_>>();
-        nodes.sort_unstable();
-        let mut near = Vec::new();
-        let mut gaps = None;
-        let mut places = Vec::new();
-        for zero in self.zeros.iter().flatten() {
-            let next = (&zero.0).clamp(from, to);
-            let above = nodes.partition_point(|x| *x <= next).min(nodes.len() - 1);
-            let gap = Rational::from(nodes[above] - nodes[above - 1]);
-            let away = distance(next, zero);
-            let resolved = away >= gap;
-            if resolved {
-                // Whether the zero, if it is singular, can be what limits the rate. A
-                // weak one leaves the first coefficients to fall faster.
-                let pair = (zero.0.to_f64(), zero.1.to_f64());
-                if cell.cell.digits_per_point(&[pair]) < 1.5 * rate {
-                    let gaps = gaps.get_or_insert_with(|| cell.cell.gaps(&cell.nodes));
-                    let (place, width) = largest_defect(gaps, pair);
-                    let width = width / distance(&place, zero).to_f64();
-                    near.push((zero.clone(), Some(width)));
-                    places.push(place);
-                }
-                continue;
-            }
-            // On the way the distance does not matter: the rest falls with it.
-            let step = if away < Float::with_val(BITS, &gap) >> 400 {
-                gap / 8u32
-            } else {
-                away.to_rational().expect("a finite distance")
-            };
-            let mut place = next.clone();
-            if zero.1 == 0 && *from <= zero.0 && zero.0 <= *to || nodes.contains(&next) {
-                place += &step;
-                if place > *to {
-                    place = Rational::from(next - step);
-                }
-            }
-            near.push((zero.clone(), None));
-            places.push(place);
-        }
+        let SolvedCell {
+            cell, nodes, lanes, ..
+        } = &mut solved.cell;
+        let near = self.near(cell, nodes, rate);
         if near.is_empty() {
             return Ok(false);
         }
-        self.tested += near.len();
-        // Conjugate zeros share their sample.
-        let which = places.iter().map(|place| {
-            let first = places.iter().position(|other| other == place);
-            first.expect("the place itself")
-        });
-        let which = which.collect::<Vec<_>>();
-        let first = |&i: &usize| which[i] == i;
-        let taken = (0..places.len()).filter(first).collect::<Vec<_>>();
-        let places = taken.iter().map(|&i| places[i].clone()).collect::<Vec<_>>();
-        let (samples, _) = self.samples(&cell.cell, &places, false)?;
+        // Every place once.
+        let mut places = Vec::<Rational>::new();
+        let mut index = BTreeMap::new();
+        for place in near.iter().flat_map(|near| &near.places) {
+            index.entry(place.clone()).or_insert_with(|| {
+                places.push(place.clone());
+                places.len() - 1
+            });
+        }
+        let (samples, _) = self.samples(cell, &places, false)?;
         self.samples += samples.len();
-        let grid = Grid::new(&cell.cell, &cell.nodes, self.words);
-        let n = cell.nodes.len();
+        let grid = Grid::new(cell, nodes, self.words);
+        let n = nodes.len();
         let entries = self.connection.pattern().entries();
         let whole = 10_f64.powi(-(self.plan.options.digits as i32));
         let work = 64 * self.words as u32;
-        for (lane, solution) in cell.lanes.iter_mut().enumerate() {
+        let rows = samples
+            .iter()
+            .map(|sample| grid.between(cell, &sample.x))
+            .collect::<Vec<_>>();
+        let width = Rational::from(&cell.to - &cell.from);
+        let count = self.carried.count();
+        for (lane, solution) in lanes.iter_mut().enumerate() {
             let dimension = solution.tail.len();
             let sizes = solution.scale.iter().zip(&scales[lane]);
             let sizes = judged(
@@ -829,17 +812,15 @@ impl Run<'_> {
                     defect.iter().copied().fold(0.0, worse) + solution.tail[c]
                 })
                 .collect::<Vec<_>>();
-            let mut jumps = vec![0.0_f64; dimension];
-            for ((zero, width), first) in near.iter().zip(&which) {
-                let at = taken.binary_search(first).expect("a place that was taken");
-                let sample = &samples[at];
-                let away = distance(&sample.x, zero);
+            // The rest at every place, and how much of it errors of the solution, the
+            // rounding and the sample explain.
+            let mut rests = Vec::with_capacity(samples.len());
+            for (sample, (weights, slopes)) in samples.iter().zip(&rows) {
                 self.lost_bits = self.lost_bits.max(sample.lost_bits);
                 let relative = super::arithmetic::scaled(
                     1.0,
                     8 + sample.lost_bits.min(4096) as i32 - self.bits as i32,
                 );
-                let (weights, slopes) = grid.between(&cell.cell, &sample.x);
                 let along = |row: &[Float], c: usize| {
                     let mut sum = Complex::new(work);
                     for (j, weight) in row.iter().enumerate() {
@@ -848,49 +829,70 @@ impl Run<'_> {
                     sum
                 };
                 let values = (0..dimension)
-                    .map(|c| along(&weights, c))
+                    .map(|c| along(weights, c))
                     .collect::<Vec<_>>();
-                let mut rest = (0..dimension)
-                    .map(|c| along(&slopes, c))
-                    .collect::<Vec<_>>();
-                // What errors of the solution, the rounding and the sample explain,
-                // times the distance.
-                let mut noise = errors
-                    .iter()
-                    .map(|error| Float::with_val(BITS, *error))
-                    .collect::<Vec<_>>();
+                let mut rest = (0..dimension).map(|c| along(slopes, c)).collect::<Vec<_>>();
+                let mut noise = vec![Float::new(BITS); dimension];
                 for (entry, &(row, column)) in entries.iter().enumerate() {
                     let (row, column) = (row as usize, column as usize);
                     let a = sample.values.get(entry, lane);
                     let error = errors[column] + relative * super::modulus(&values[column]);
-                    let size = Float::with_val(BITS, a.abs_ref());
-                    noise[row] += size * &away * error;
+                    noise[row] += Float::with_val(BITS, a.abs_ref()) * error;
                     rest[row] -= a * &values[column];
                 }
-                for (c, (rest, noise)) in rest.iter().zip(noise).enumerate() {
-                    let rest = Float::with_val(BITS, rest.abs_ref()) * &away;
-                    // What the error of the solution explains can still come from a
-                    // weak singular point, up to the size of that error.
-                    let explained = rest <= noise;
-                    let rest = rest.to_f64();
-                    let rest = if explained {
-                        rest.min(2.0 * errors[c])
-                    } else {
-                        rest
+                rests.push((rest, noise));
+            }
+            let mut jumps = vec![0.0_f64; dimension];
+            for near in &near {
+                let at = near.places.iter().map(|place| index[place]);
+                let at = at.collect::<Vec<_>>();
+                let away = at
+                    .iter()
+                    .map(|&at| distance(&samples[at].x, &near.zero))
+                    .collect::<Vec<_>>();
+                for c in 0..dimension {
+                    let mut explained = true;
+                    let mut parts = Vec::with_capacity(at.len());
+                    for (&at, away) in at.iter().zip(&away) {
+                        let rest = Complex::with_val(BITS, &rests[at].0[c] * away);
+                        let size = Float::with_val(BITS, rest.abs_ref());
+                        let noise = Float::with_val(BITS, &rests[at].1[c] * away) + errors[c];
+                        // What the error of the solution explains can still come from
+                        // a weak singular point, up to the size of that error.
+                        let factor = if size <= noise {
+                            (2.0 * errors[c] / size.to_f64()).min(1.0)
+                        } else {
+                            explained = false;
+                            1.0
+                        };
+                        let (re, im) = (rest.real().to_f64(), rest.imag().to_f64());
+                        parts.push(if size.is_zero() {
+                            (0.0, 0.0)
+                        } else {
+                            (re * factor, im * factor)
+                        });
+                    }
+                    let jump = match &near.shape {
+                        None => near.weight * parts[0].0.hypot(parts[0].1),
+                        Some(shape) => {
+                            for (part, away) in parts.iter_mut().zip(&away) {
+                                let away = away.to_f64();
+                                *part = (part.0 / away, part.1 / away);
+                            }
+                            near.weight * shape.integral(&parts)
+                        }
                     };
-                    let jump = width.unwrap_or(std::f64::consts::PI) * rest;
                     jumps[c] = worse(jumps[c], 0.0) + jump;
-                    if explained || width.is_some() || ratio(jumps[c], sizes[c]) <= 0.1 * whole {
+                    if explained || near.resolved || ratio(jumps[c], sizes[c]) <= 0.1 * whole {
                         continue;
                     }
-                    let width = Rational::from(&cell.cell.to - &cell.cell.from);
-                    if may_split && away > width / 256u32 {
+                    if may_split && near.away > Float::with_val(BITS, &width) / 256u32 {
                         return Ok(true);
                     }
                     return Err(Error::Unsupported(format!(
                         "a zero of a denominator of the matrix at x = {:.6e}, at the distance {:.1e} from the way, is a singular point of the solution of function {c} that is not among the walls",
-                        zero.0.to_f64(),
-                        away.to_f64()
+                        near.zero.0.to_f64(),
+                        near.away.to_f64()
                     )));
                 }
             }
@@ -910,6 +912,77 @@ impl Run<'_> {
             }
         }
         Ok(false)
+    }
+
+    /// The zeros of denominators to be tested in a cell, and where.
+    fn near(&mut self, cell: &Cell, nodes: &[Rational], rate: f64) -> Vec<Near> {
+        const BITS: u32 = 64;
+        let (from, to) = (&cell.from, &cell.to);
+        let mut sorted = nodes.iter().collect::<Vec<_>>();
+        sorted.sort_unstable();
+        let least = Float::with_val(BITS, Rational::from(to - from)) * AT_A_POLE;
+        let mut gaps = None;
+        let mut result = Vec::new();
+        let zeros = self.zeros.iter().flatten().collect::<BTreeSet<_>>();
+        for zero in &zeros {
+            let conjugate = (zero.0.clone(), Rational::from(-&zero.1));
+            let paired = zero.1 != 0 && zeros.contains(&conjugate);
+            let next = (&zero.0).clamp(from, to);
+            let above = sorted.partition_point(|x| *x <= next).min(sorted.len() - 1);
+            let gap = Rational::from(sorted[above] - sorted[above - 1]);
+            let away = distance(next, zero);
+            let resolved = away >= gap;
+            // Whether the zero, if it is singular, can be what limits the rate. A weak
+            // one leaves the first coefficients to fall faster.
+            let pair = (zero.0.to_f64(), zero.1.to_f64());
+            if resolved && cell.digits_per_point(&[pair]) >= 1.5 * rate {
+                continue;
+            }
+            self.tested += 1;
+            if paired && zero.1 < 0 {
+                continue;
+            }
+            let beside = |x: &&Rational| {
+                let along = Float::with_val(BITS, Rational::from(*x - next)).abs();
+                along <= Float::with_val(BITS, &away * 4u32)
+            };
+            let shaped = resolved
+                || zero.1 != 0
+                    && away > least
+                    && (Float::with_val(BITS, &away * 16u32) >= gap
+                        || nodes[1..].iter().any(|x| beside(&x)));
+            let (places, shape, weight) = if shaped {
+                let gaps = gaps.get_or_insert_with(|| Gaps::new(cell, nodes));
+                let shape = defect_shape(gaps, zero);
+                // Twice, for what is not constant next to the pole.
+                (shape.places.clone(), Some(shape), 2.0)
+            } else {
+                // On the way the distance does not matter: the rest falls with it.
+                let step = if away < Float::with_val(BITS, &gap) >> 400 {
+                    gap / 8u32
+                } else {
+                    away.to_rational().expect("a finite distance")
+                };
+                let mut place = next.clone();
+                if zero.1 == 0 && *from <= zero.0 && zero.0 <= *to || nodes.contains(next) {
+                    place += &step;
+                    if place > *to {
+                        place = Rational::from(next - step);
+                    }
+                }
+                let both = if paired { 2.0 } else { 1.0 };
+                (vec![place], None, both * std::f64::consts::PI)
+            };
+            result.push(Near {
+                zero: (*zero).clone(),
+                away,
+                resolved,
+                places,
+                shape,
+                weight,
+            });
+        }
+        result
     }
 
     fn solve(

@@ -1509,6 +1509,8 @@ fn slowly_falling_coefficients_leave_a_larger_rest() {
         (q(24, 1009), q(1, 14), q(1, 100_000_000), 10),
         // The nearest place on the way is next to a point, where the defect vanishes.
         (q(134, 1009), q(2, 35), q(5, 7), 6),
+        // Both poles of the pair cancel where the defect would be largest.
+        (q(505, 1009), q(1, 7000), q(4, 70_000_000), 10),
         (q(2, 5), q(1, 10_000), q(1, 1), 10),
         (q(1, 3), q(1, 5000), q(1, 1), 10),
     ] {
