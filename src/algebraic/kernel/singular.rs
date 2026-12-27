@@ -964,17 +964,86 @@ pub(crate) fn line_zeros(line: Vec<Gaussian>) -> Option<Vec<Gaussian>> {
     if line.len() < 2 {
         return Some(Vec::new());
     }
-    let line = square_free(&line);
     if line.len() == 2 {
         let zero = quotient_of(&line[0], &line[1]);
         return Some(vec![(-zero.0, -zero.1)]);
     }
+    // Good to a small fraction of the distance from the segment, or `None`.
+    if let Some(zeros) = binary64_zeros(&line) {
+        return Some(zeros.into_iter().map(|(zero, _)| zero).collect());
+    }
     let variable = symbol!("symbolica_amflow::canonical_kernel_parameter");
-    [512, 1024, 2048].into_iter().find_map(|bits| {
-        solved(&line, variable, bits)
-            .ok()?
+    let exact = |zeros: Vec<C>| {
+        zeros
             .into_iter()
             .map(|zero| Some((zero.re.try_to_rational()?, zero.im.try_to_rational()?)))
-            .collect()
-    })
+            .collect::<Option<Vec<_>>>()
+    };
+    let far = |zeros: &Vec<C>| {
+        zeros.iter().all(|zero| {
+            let (re, im) = (zero.re.to_f64(), zero.im.to_f64());
+            (re - re.clamp(0.0, 1.0)).hypot(im) > 1e-6
+        })
+    };
+    // A zero next to the segment: the exact factors have simple zeros, and most of
+    // them are far away again.
+    let mut result = Vec::new();
+    for factor in rational_factors(&line, variable) {
+        if factor.len() == 2 {
+            let zero = quotient_of(&factor[0], &factor[1]);
+            result.push((-zero.0, -zero.1));
+        } else if let Some(zeros) = binary64_zeros(&factor) {
+            result.extend(zeros.into_iter().map(|(zero, _)| zero));
+        } else {
+            // Two zeros close to each other next to the segment need many bits.
+            let zeros = solved(&factor, variable, 128)
+                .ok()
+                .filter(far)
+                .or_else(|| {
+                    [512, 1024, 2048]
+                        .into_iter()
+                        .find_map(|bits| solved(&factor, variable, bits).ok())
+                })?;
+            result.extend(exact(zeros)?);
+        }
+    }
+    Some(result)
+}
+
+/// Polynomials with simple zeros that together are those of `line`: its irreducible
+/// factors over the rationals if it is real, otherwise its square-free part.
+#[cfg(feature = "native")]
+fn rational_factors(line: &[Gaussian], variable: Symbol) -> Vec<Vec<Gaussian>> {
+    use symbolica::poly::factor::Factorize;
+    let real = line.iter().all(|c| c.1.is_zero());
+    let polynomial = real.then(|| {
+        let sum = line
+            .iter()
+            .enumerate()
+            .fold(Atom::new(), |sum, (power, c)| {
+                sum + Atom::num(c.0.clone()) * Atom::var(variable).pow(power as i64)
+            });
+        sum.try_to_rational_polynomial::<_, _, u16>(
+            &Q,
+            &Z,
+            None::<std::sync::Arc<Vec<PolyVariable>>>,
+        )
+    });
+    let Some(Ok(polynomial)) = polynomial else {
+        return vec![square_free(line)];
+    };
+    polynomial
+        .numerator
+        .factor()
+        .into_iter()
+        .filter(|(factor, _)| !factor.is_constant())
+        .map(|(factor, _)| {
+            let mut coefficients = vec![(Rational::zero(), Rational::zero()); line.len()];
+            for term in &factor {
+                coefficients[term.exponents[0] as usize].0 =
+                    Rational::from(term.coefficient.clone());
+            }
+            trim(coefficients)
+        })
+        .collect()
 }
