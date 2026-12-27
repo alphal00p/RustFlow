@@ -1502,3 +1502,23 @@ fn values_whose_errors_have_no_binary64_number_are_refused() {
     let result = run(&source, &start, &point(1), &options(10));
     assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
 }
+
+#[test]
+fn numbers_of_points_cells_and_threads_have_a_limit() {
+    let source = explicit(&[&["1"]]);
+    let start = real_start(&source, place(0), &[Float::with_val(BITS, 1)]);
+    let huge = 1_000_000_000_000;
+    for change in [
+        |o: &mut CollocationOptions, n| o.max_points = n,
+        |o: &mut CollocationOptions, n| o.check_points = n,
+        |o: &mut CollocationOptions, n| o.max_cells = n,
+        |o: &mut CollocationOptions, n| o.threads = n,
+    ] {
+        for value in [huge, usize::MAX] {
+            let mut options = options(20);
+            change(&mut options, value);
+            let result = run(&source, &start, &place(1), &options);
+            assert!(matches!(result, Err(Error::Limit(_))), "{result:?}");
+        }
+    }
+}

@@ -25,6 +25,8 @@ const PROBE_FACTOR: f64 = 12.0;
 /// Bits that every correction must gain.
 const LEAST_GAIN: i32 = 3;
 const MAX_CORRECTIONS: usize = 400;
+/// Largest number of equations of a block, 8 GiB for real factors.
+const MAX_UNKNOWNS: usize = 32_768;
 /// Words of a long factorisation beyond those of the values.
 const LONG_WORDS: usize = 2;
 
@@ -902,6 +904,12 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
                 "the collocation equations are singular at the working precision".into(),
             )
         };
+        let unknowns = (self.problem.grid.len() - 1) * block.components.len();
+        if unknowns > MAX_UNKNOWNS {
+            return Err(Error::Limit(format!(
+                "a coupled block has {unknowns} unknowns in one cell, more than {MAX_UNKNOWNS}"
+            )));
+        }
         let mut long = self.problem.long;
         loop {
             let factorisation = Factorisation::new(

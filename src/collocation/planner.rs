@@ -16,6 +16,12 @@ const LEAST_RATE: f64 = 0.4;
 /// Digits per point that are assumed where no wall is known.
 pub(super) const LARGEST_RATE: f64 = 1.2;
 
+/// Largest accepted numbers; the memory of a cell grows with the square of its
+/// points.
+const MAX_POINTS: usize = 1000;
+const MAX_CELLS: usize = 10_000;
+const MAX_THREADS: usize = 1024;
+
 /// Request of a transport.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CollocationOptions {
@@ -33,13 +39,13 @@ pub struct CollocationOptions {
     /// The need belongs to the system, from 2 to 27 digits in tests; the report
     /// of one transport states it for the next.
     pub reserve_digits: u32,
-    /// Largest number of points of one cell.
+    /// Largest number of points of one cell, up to 1000.
     pub max_points: usize,
-    /// Points of every cell at which the equations are tested only.
+    /// Points of every cell at which the equations are tested only, up to 1000.
     pub check_points: usize,
-    /// Largest number of cells of the way.
+    /// Largest number of cells of the way, up to 10000.
     pub max_cells: usize,
-    /// Worker threads. The result does not depend on them, bit by bit.
+    /// Worker threads, up to 1024. The result does not depend on them, bit by bit.
     pub threads: usize,
 }
 
@@ -78,6 +84,18 @@ impl CollocationOptions {
                 "collocation needs at least 4 points, one check point, one cell and one thread"
                     .into(),
             ));
+        }
+        for (name, value, largest) in [
+            ("max_points", self.max_points, MAX_POINTS),
+            ("check_points", self.check_points, MAX_POINTS),
+            ("max_cells", self.max_cells, MAX_CELLS),
+            ("threads", self.threads, MAX_THREADS),
+        ] {
+            if value > largest {
+                return Err(Error::Limit(format!(
+                    "collocation takes {name} up to {largest}, not {value}"
+                )));
+            }
         }
         Ok(())
     }
