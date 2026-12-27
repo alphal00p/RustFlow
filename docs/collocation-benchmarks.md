@@ -14,9 +14,10 @@ does not count, or as stated.
 lack of precision. The error estimates differ in kind: `AlgebraicKernel` propagates bounds,
 the collocation estimates.
 
-**The tables below are from before the test of the zeros of denominators, the eight
-probes with random weights and the factorisation in panels.** Measured again with
-these, one value of epsilon, 20 digits for the first six rows and 16 for the others:
+**The tables below are from before the test of the zeros of denominators, the weighted
+error solutions and the factorisation in panels.** Measured again with an intermediate
+version that had these, with eight error solutions, one value of epsilon, 20 digits for
+the first six rows and 16 for the others:
 
 | System | Samples before | now | Time before | now |
 |---|---:|---:|---:|---:|
@@ -30,10 +31,23 @@ these, one value of epsilon, 20 digits for the first six rows and 16 for the oth
 | 447 integrals, top, corner | 28 | 57 | 3.19 s | 6.1 s |
 | 447 integrals, bottom, corner | 92 | 95 | 19.7 s | 10.9 s |
 
-So for the systems of 12 and 27 integrals the collocation is no longer faster than
-`AlgebraicKernel`. With 36 and 52 false poles the time goes into the zeros of one
-irreducible denominator of that degree. In the top corner the first pass just misses the
-target and is repeated.
+So for the systems of 12 and 27 integrals that version was no longer faster than
+`AlgebraicKernel`. With 36 and 52 false poles its time went into the zeros of one
+irreducible denominator of that degree. In the top corner its first pass just missed the
+target and was repeated.
+
+**The present version has not been measured in full.** It has twelve error solutions, evaluates
+every place of the test of zeros once, solves shared factors of denominators once and has a
+faster method for close zeros. Of these only the first two were in the one measurement that
+exists, next to the version of the tables below at the same load:
+
+| System | Version of the tables below | with twelve error solutions |
+|---|---:|---:|
+| 12 integrals | 0.058 s | 0.19 s |
+| 27 integrals | 0.082 s | 0.156 s |
+
+The difference is the price of the test of zeros, which finds singular points between the
+samples, and of the error solutions, which keep errors from cancelling in the estimate.
 
 ## Systems in one variable
 
@@ -41,18 +55,21 @@ Loaded machine, one core, 20 digits, one value of epsilon:
 
 | System | Samples | Collocation | `AlgebraicKernel` (10 guard digits) | `DifferentialSystem` |
 |---|---:|---:|---:|---:|
-| synthetic, 6 functions, no false pole | 34 | 0.009 s | 0.023 s (a) | 0.25 s (a) |
+| synthetic, 6 functions, no false pole (a) | 34 | 0.017 s | 0.023 s | 0.20 s |
 | synthetic, 6 functions, 12 false poles | 34 | 0.011 s | refused | failed after 57 s (b) |
 | synthetic, 6 functions, 36 false poles | 41 | 0.025 s | refused | failed after 115 s (b) |
 | synthetic, 4 functions, 52 false poles | 69 | 0.032 s | refused | failed after 129 s (b) |
 | 12 integrals of [performance.md](performance.md) | 47 | 0.030 s | 0.12 s | 3.8 s |
 | 27 integrals of [performance.md](performance.md) | 43 | 0.043 s | 0.11 s | 4.4 s |
 
-(a) Another process at another time; the collocation then took 0.017 s. (b) The same,
-median of one.
+(a) Alone the collocation took 0.009 s in another run. With 10 guard digits
+`DifferentialSystem` takes 0.082 s here. (b) Another process, one run.
+
+In other runs `DifferentialSystem` took 4.2 and 6.0 s for the 12 integrals and 5.8 and 6.7 s
+for the 27, where the collocation took 0.036 s (both) and 0.068 and 0.072 s in the same process.
 
 For the 27 integrals the gain over the fastest engine that existed, `AlgebraicKernel`, was
-a factor of 2.5 in this version. In twelve runs (one core each, medians of 5 or 15) the collocation
+a factor of 2.5 in the version of this table. In twelve runs (one core each, medians of 5 or 15) the collocation
 took 0.040 to 0.080 s; it stayed below 0.06 s in nine of them.
 
 The synthetic solutions are products of powers, mixed by polynomials, and known in
@@ -115,7 +132,11 @@ wall, together with the surfaces of the corner, it makes the planner divide the 
 into three cells, and the transport takes 138 samples and 16.2 s (one run on another core
 than the 19.7 s above, so the times do not compare).
 
-With 24 digits the same way takes 246 samples in two cells and 24.4 s (one run).
+With 24 digits the same way takes 246 samples in two cells and 24.4 s (one run). With 16
+digits at `epsilon = 1/100000` it takes 137 samples and 20 s (one run).
+
+The memory for the matrix of a coupled block is about (points times functions of the
+block)^2 times 8 bytes for each thread, and twice that for complex numbers.
 
 ## Commands
 
