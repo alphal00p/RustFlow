@@ -98,12 +98,12 @@ pub struct CollocationReport {
     pub long_blocks: usize,
     /// Bits of the arithmetic.
     pub working_bits: u32,
-    /// Seed of the random weights of the error estimate, the same in every
-    /// transport.
+    /// Seed of the pseudo-random weights of the error estimate. It is fixed: every
+    /// transport uses the same weights.
     pub probe_seed: u64,
     /// Whether the sum of the three errors of every function is below the
-    /// target. An error of the start values that is larger than stated and that
-    /// the equations allow stays invisible.
+    /// target. They are estimates, so this is no proof. An error of the start values
+    /// that is larger than stated and that the equations allow stays invisible.
     pub target_met: bool,
     /// What helps if the target was missed.
     pub shortfall: Option<Shortfall>,
@@ -112,7 +112,7 @@ pub struct CollocationReport {
 /// The result of [`transport`].
 #[derive(Clone, Debug)]
 pub struct LaneTransport {
-    /// The values at the target, with their absolute errors.
+    /// The values at the target, with estimates of their absolute errors.
     pub boundary: LaneBoundary,
     /// The solution on the whole way.
     pub solution: LineSolution,
@@ -260,8 +260,8 @@ impl SolvedCell {
 }
 
 impl LineSolution {
-    /// Values and errors at any point `0 <= x <= 1` of the line, without another
-    /// sample of the matrix.
+    /// Values and estimates of their errors, no bounds, at any point `0 <= x <= 1` of
+    /// the line, without another sample of the matrix.
     pub fn at(&self, x: &Rational) -> Result<LaneBoundary> {
         if *x < 0 || *x > 1 {
             return Err(Error::InvalidInput(format!(
@@ -560,7 +560,7 @@ impl Run<'_> {
         }
         if let Some(&index) = missing.first() {
             return Err(Error::Numerical(format!(
-                "the connection has a pole at the point x = {} of the line",
+                "the supplier reports a pole at x = {} and at every place tried next to it",
                 places[index].to_f64()
             )));
         }
@@ -629,9 +629,7 @@ impl Run<'_> {
         let mut points = cell_points(cell, self.connection, &self.left_out, all);
         let mut largest = points.len().saturating_sub(checks);
         if largest < 3 {
-            return Err(Error::InvalidInput(
-                "too few points of the supplier in a cell of the way".into(),
-            ));
+            return Err(Error::InvalidInput("too few points for a cell".into()));
         }
         if self.connection.points().is_some() && points[0] != cell.to {
             return Err(Error::InvalidInput(

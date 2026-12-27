@@ -41,35 +41,57 @@ sum_j D_ij y(x_j) - A(x_i) y(x_i) = 0,   i = 1 ... N,   y(x_0) given.
 
 ## Errors
 
-The report gives three relative errors for every function, over its largest modulus
-on the way, and `target_met` is true only if their sum is below the target:
+The report gives three estimates of relative errors for every function, over its largest
+modulus on the way, and `target_met` is true only if their sum is below the target. A
+function smaller than the resolution of the arithmetic next to the largest one is judged on
+that resolution instead: its error is then not relative to itself.
 
 * `last_coefficients`: the last three Chebyshev coefficients of the polynomial;
 * `defect`: `|y' - A y|` at points that the solution did not use, with the rounding
   and the errors of the samples, carried to the end;
 * `inherited`: the errors of the start values, carried to the end.
 
-"Carried" means: eight solutions with errors that have random weights, a sign times a
-number between 1/2 and 3/2, go through the whole way and take up the errors of every cell;
-the largest of them times 12 is stated. The seed of the weights is fixed and part of the
-report. These are estimates and no bounds. How often the estimate is below the largest sum
-that errors of the stated sizes can have was measured on 168000 values of random systems with
-2 to 30 functions, and on sums of 100 equal errors:
+"Carried" means: twelve solutions with errors that have weights go through the whole way
+and take up the errors of every cell; the largest of them times 8 is stated. A weight is a
+sign times a number between 1/2 and 3/2. The weights are pseudo-random but fixed: the seed
+is part of the report, and the same transport gives the same numbers. **These are estimates
+and no bounds.** The number of solutions decides how often an estimate is below the
+largest error that errors of the stated sizes can cause. Two measurements, on random
+systems with known propagation:
+
+| Solutions, weights | 813120 values from 600 systems | two equal errors |
+|---|---|---|
+| 4, signs (first version) | 0.39 % [8e10] | 3.2 % [no limit] |
+| 4, 1/2 to 3/2 | 0.16 % [2.7] | 0.96 % [7.5] |
+| 6, 1/2 to 3/2 | 0.016 % [1.8] | 0.13 % [4.0] |
+| 8, 1/2 to 3/2 | 0.0023 % [1.2] | 0.022 % [1.6] |
+| 12, 1/2 to 3/2 (now) | none [0.50] | none [0.84] |
+| sum of moduli | none [1.0] | none |
+
+In brackets the largest ratio of the error to its estimate. The other one had 168000 values
+of systems with 2 to 30 functions, and sums of 100 equal errors:
 
 | Solutions, weights, factor | random systems | 100 equal errors |
 |---|---|---|
-| 4, signs, 8 (first version) | 0.7 % | 42 % |
-| 4, 1/2 to 3/2, 12 | 0.07 % | 11 % |
-| 6, 1/2 to 3/2, 12 | 0.002 % | 4 % |
-| 8, 1/2 to 3/2, 12 (now) | 0.0006 % | 1 % |
+| 4, signs, 8 (first version) | 0.7 % | 43 % |
+| 4, 1/2 to 3/2, 12 | 0.08 % | 11 % |
+| 8, 1/2 to 3/2, 12 | 0 to 0.0006 % | 1.3 % |
+| 12, 1/2 to 3/2, 8 (now) | none | 4.3 % |
 
-With errors whose signs are random too the last three rows gave 0.004 %, 0 and 0. A bound
-instead of an estimate needs one solution for every function. If the target is missed at the end although every cell was good
-by itself, the transport is repeated, at most twice, with more digits everywhere: as many
-as the errors of the cells grew by on the rest of the way, or as were missing if these are
-more. The second repetition is made only if some cell still reached its own target in the
-first. The samples of an earlier run are not used again, since they were asked for with
-fewer bits.
+So many errors of the same size that all add up can still exceed the estimate; with random
+signs they never did. `StartErrors::SumOfModuli` in the options carries the errors of the start
+with one solution for every function instead and adds the moduli. Within one cell this is
+the largest error that the start values can cause; the other errors stay estimates.
+
+The estimates are of first order. If the errors of a cell reach a tenth of the solution, or
+if the coefficients do not fall, **no error is known**: the transport then divides the way or
+takes more digits, and if this does not help it is refused and gives no number.
+
+If the target is missed at the end although every cell was good by itself, the transport
+is repeated, at most twice, with more digits everywhere: as many as the errors of the cells
+grew by on the rest of the way, or as were missing if these are more. The second
+repetition is made only if some cell still reached its own target in the first. The
+samples of an earlier run are not used again, since they were asked for with fewer bits.
 
 `growth` states how much the equations enlarge relative errors of the start, function by
 function; for small functions next to large ones factors of `1e8` and more occur.
@@ -88,7 +110,8 @@ gives up. `shortfall` in the report then says what is left to do:
 | `Samples` | noise of the samples or rounding | raise `guard_digits`; if the supplier does not follow the requested bits, better samples |
 
 A way on which the polynomials do not converge at all is refused with an error that names
-the place: most often a singular point is missing among the walls.
+the place: a singular point is missing among the walls, the samples are worse than asked
+for, or the options allow too few points or cells.
 
 ## What it cannot see
 
@@ -108,15 +131,13 @@ the place: most often a singular point is missing among the walls.
   a singular point is refused with its place, a false pole is no obstacle, and a singular
   point too weak to be told from the error of the solution enters the errors. Farther
   zeros that can limit the rate of the cell are tested too, for the errors only: one
-  sample each where the defect is largest, times the integral of its shape. A zero at
+  sample where the defect is largest, a second one for a pair of conjugate zeros, whose
+  parts can cancel at one place, and the integral of the shape through them. A zero at
   the distance `1e-12` of an end or less counts as a pole there. For a function, stored
   samples and suppliers that do not give their zeros `denominator_zeros` in the report
   is `None`: then all singular points must be declared as walls. Essential singularities
   whose residue is hidden under the error of the solution times the matrix are not found
-  either. A weak singular pair about as far from the way as the points are from each other
-  can be underestimated if its place on the way lies next to a point: among 28850 random
-  cases there was one, with a target reported as missed, a true error of `3.6e-7` and a
-  stated one of `6.4e-8`.
+  either.
 
 ## When to use it
 
@@ -181,6 +202,10 @@ fn example(source: &ExplicitSource, eps: Symbol, x: Symbol) -> Result<()> {
 ```
 
 `ExplicitSource` takes exact rational and algebraic systems, `SampleSource` a function,
-`TabulatedSource` stored samples, one of them at the end of the way; other suppliers implement `ConnectionSource`.
+`TabulatedSource` stored samples, one of them at the end of the way; other suppliers
+implement `ConnectionSource`. A supplier sets every entry of the pattern in every lane, zeros
+too (`SampleValues::set_zero` sets all at once); a sample with entries that were never set, or
+of another shape, is refused. Stored points at which the matrix has a pole are left out, and
+`left_out` in the report names them.
 [Measured times](collocation-benchmarks.md) include cases where the other engines are
 faster.

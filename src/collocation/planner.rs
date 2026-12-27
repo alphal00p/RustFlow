@@ -25,7 +25,7 @@ const MAX_THREADS: usize = 1024;
 /// How the errors of the start values are carried to the end.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StartErrors {
-    /// From twelve solutions with random weights: cheap, and an estimate.
+    /// From twelve solutions with pseudo-random weights: cheap, and an estimate.
     #[default]
     Estimated,
     /// The sum of the moduli, from one solution for every function: the largest
@@ -242,7 +242,16 @@ fn wall_zeros(walls: &[Wall], line: &Line) -> Result<Vec<(f64, f64)>> {
             &format!("wall {}", wall.name),
             restricted,
             &RunContext::default(),
-        )?);
+        )
+        .map_err(|error| match error {
+            Error::Unsupported(why) if why.contains("meets a singular point") => {
+                Error::Unsupported(format!(
+                    "the way meets the wall {}: end it before, or go around with several lines through complex points",
+                    wall.name
+                ))
+            }
+            other => other,
+        })?);
     }
     Ok(zeros)
 }

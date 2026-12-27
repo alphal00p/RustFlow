@@ -5,10 +5,10 @@
 //! solution is regular (false poles, which a change of basis would remove). A
 //! polynomial on the whole way is limited only by the singular points of the
 //! solution itself. [`transport`] therefore needs no series and no closed form
-//! of the matrix: it takes `A` at 30 to 80 points and solves one linear system
-//! for every coupled block. `docs/collocation.md` describes the method, its
-//! error estimate and its limits; the other engines stay as they are, and this
-//! one is chosen by name.
+//! of the matrix: it takes `A` at some points, 23 to 279 in the measured cases, and
+//! solves one linear system for every coupled block. `docs/collocation.md`
+//! describes the method, its error estimate and its limits; the other engines stay as
+//! they are, and this one is chosen by name.
 //!
 //! * A [`ConnectionSource`] supplies the matrix: [`ExplicitSource`] from exact
 //!   rational or algebraic systems, [`SampleSource`] from a function,
@@ -137,7 +137,8 @@ pub struct LaneBoundary {
     pub lanes: LaneSet,
     /// `values[lane][component]`.
     pub values: Vec<Vec<Complex>>,
-    /// Absolute errors of the values.
+    /// Absolute errors of the values: those of the start as supplied, those of a
+    /// transport estimates and no bounds.
     pub errors: Vec<Vec<f64>>,
 }
 

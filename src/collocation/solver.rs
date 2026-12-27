@@ -14,7 +14,7 @@ use crate::{Error, Result, RunContext};
 use rug::{Complex, ops::CompleteRound};
 use std::ops::Range;
 
-/// Solves with random weights that measure the propagation of errors.
+/// Solves with pseudo-random weights that measure the propagation of errors.
 pub(super) const PROBES: usize = 12;
 /// Factor on the largest of them, for errors that add up; `docs/collocation.md` has
 /// the measured shares of estimates that are too small.
@@ -853,7 +853,7 @@ pub(super) struct Solution {
 }
 
 /// Real and imaginary parts of solutions of the equations for errors with
-/// random weights, `[component * count + probe]`: first those for the errors of the
+/// weights, `[component * count + probe]`: first those for the errors of the
 /// boundary, then [`PROBES`] for all others; see [`Carried`].
 pub(super) type Probes = [Vec<f64>; 2];
 
@@ -888,9 +888,9 @@ pub(super) enum Origin {
     Zero,
 }
 
-/// Weight of one error in one probe: a random sign times a random number between
-/// 1/2 and 3/2. With signs alone two equal errors would cancel exactly in every
-/// probe for one pair of functions in `2^PROBES`.
+/// Weight of one error in one probe: a sign times a number between 1/2 and 3/2, both
+/// from a hash of the place and a fixed seed. With signs alone two equal errors would cancel
+/// exactly in every probe for one pair of functions in `2^PROBES`.
 pub(super) fn weight(
     origin: Origin,
     cell: usize,
@@ -1311,7 +1311,7 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
         self.propagate(block, factorisation, &defects);
     }
 
-    /// Carry errors with random weights through a block: those of the boundary, and
+    /// Carry errors with weights through a block: those of the boundary, and
     /// those of earlier cells, defects, samples and rounding. The probes go
     /// through all cells as solutions of the equations; the factor for errors
     /// that add up enters the stated errors only, once and not in every cell.
