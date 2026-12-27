@@ -1408,16 +1408,18 @@ fn a_weak_singular_pair_below_the_target_enters_the_errors() {
 fn slowly_falling_coefficients_leave_a_larger_rest() {
     // A singular pair next to the way that many short cells resolve with less than
     // 0.1 digits per point. Expected: the true error stays below the stated one.
-    for (place, d) in [
-        (q(611, 1009), q(8, 70_000)),
-        (q(2, 5), q(1, 10_000)),
-        (q(1, 3), q(1, 5000)),
+    for (place, d, w, digits) in [
+        (q(611, 1009), q(8, 70_000), q(1, 1), 10),
+        // At a moderate distance, where the points gain 0.27 digits each.
+        (q(-22, 1009), q(1, 7), q(4, 7000), 20),
+        (q(2, 5), q(1, 10_000), q(1, 1), 10),
+        (q(1, 3), q(1, 5000), q(1, 1), 10),
     ] {
-        let source = explicit(&[&[&format!("({d})/((x-{place})^2+({d})^2)")]]);
+        let source = explicit(&[&[&format!("{w}*({d})/((x-({place}))^2+({d})^2)")]]);
         let atan = |x: Rational| Float::with_val(BITS, x / &d).atan();
         let sum = atan(Rational::from(1 - &place)) + atan(place.clone());
-        let exact = Complex::with_val(BITS, sum.exp());
-        match carried(&source, &[1.0], 10) {
+        let exact = Complex::with_val(BITS, (sum * Float::with_val(BITS, &w)).exp());
+        match carried(&source, &[1.0], digits) {
             Ok(result) => {
                 let error = difference(&result.boundary.values[0][0], &exact);
                 let stated = result.boundary.errors[0][0];

@@ -17,8 +17,9 @@ use rug::{Complex, Float, Rational};
 /// point counts as a pole of the matrix.
 const AT_A_POLE: f64 = 1e-12;
 
-/// Digits per point below which a singular point next to the cell is suspected.
-const SLOW_RATE: f64 = 0.25;
+/// Digits per point below which a singular point next to the cell is suspected; the
+/// planner divides cells below it.
+const SLOW_RATE: f64 = 0.4;
 
 /// Repetitions of a transport that misses its target.
 const REPETITIONS: usize = 2;
@@ -661,10 +662,11 @@ impl Run<'_> {
     /// product with the solution is not: what is left is the error of the solution
     /// times the matrix. More than that means a singular point of the solution, which
     /// changes the solution by about `pi` times the distance times the rest. What is
-    /// far below the target goes into the errors. So does that of zeros a few gaps
-    /// away in a cell that converges slowly: the points resolve them, but the
-    /// defect is largest next to them and not at the points of the check. Anything else is refused, or the
-    /// cell is divided (`true`) if that can still resolve the place.
+    /// far below the target goes into the errors. So does that of farther zeros that
+    /// can limit the rate of a cell that converges slowly: the points resolve them, but
+    /// the defect is largest next to them and not at the points of the check. Anything
+    /// else is refused, or the cell is divided (`true`) if that can still resolve the
+    /// place.
     fn near_zeros(
         &mut self,
         number: usize,
@@ -674,7 +676,7 @@ impl Run<'_> {
     ) -> Result<bool> {
         const COUNT: usize = 2 * PROBES;
         const BITS: u32 = 64;
-        let reach = if solved.rate < SLOW_RATE { 16 } else { 1 };
+        let rate = solved.rate;
         let cell = &mut solved.cell;
         let (from, to) = (&cell.cell.from, &cell.cell.to);
         let mut nodes = cell.nodes.iter().collect::<Vec<_>>();
@@ -686,12 +688,17 @@ impl Run<'_> {
             let above = nodes.partition_point(|x| *x <= next).min(nodes.len() - 1);
             let gap = Rational::from(nodes[above] - nodes[above - 1]);
             let away = distance(next, zero);
-            if away >= Float::with_val(BITS, &gap) * reach {
+            let resolved = away >= gap;
+            // Whether the zero, if it is singular, can be what limits the rate.
+            let limits = || {
+                let zero = (zero.0.to_f64(), zero.1.to_f64());
+                rate < SLOW_RATE && cell.cell.digits_per_point(&[zero]) < 1.5 * rate
+            };
+            if resolved && !limits() {
                 continue;
             }
-            let resolved = away >= gap;
             // On the way the distance does not matter: the rest falls with it.
-            let step = if away < Float::with_val(BITS, &gap) >> 400 {
+            let step = if resolved || away < Float::with_val(BITS, &gap) >> 400 {
                 gap / 8u32
             } else {
                 away.to_rational().expect("a finite distance")
