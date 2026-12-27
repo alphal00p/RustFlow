@@ -106,7 +106,8 @@ the place: most often a singular point is missing among the walls.
   and leaves no trace at the points. `ExplicitSource` therefore gives the zeros of its
   denominators, and the transport takes a sample next to each one that is so close:
   a singular point is refused with its place, a false pole is no obstacle, and a singular
-  point too weak to be told from the error of the solution enters the errors. A zero at the
+  point too weak to be told from the error of the solution enters the errors. In cells with less than 0.25 digits per point zeros up to 16 gaps
+  away are tested too, for the errors only. A zero at the
   distance `1e-12` of an end or less counts as a pole there. For a function,
   stored samples and suppliers that do not give their zeros `denominator_zeros` in the
   report is `None`: then all singular points must be declared as walls. Essential

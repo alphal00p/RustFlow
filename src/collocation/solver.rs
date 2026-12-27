@@ -840,6 +840,18 @@ pub(super) fn weight(
     if state & 1 == 0 { size } else { -size }
 }
 
+/// Factor from the last three of `n` coefficients, `tail` in sum, to the rest of the
+/// series behind them. Coefficients that fall by `q` leave `q / (1 - q)` times the
+/// last one, which matters below 0.3 digits per point.
+fn remainder(tail: f64, scale: f64, n: usize) -> f64 {
+    let q = (tail / scale).powf(1.0 / n as f64);
+    if q < 1.0 {
+        (0.5 / (1.0 - q)).clamp(1.0, n as f64)
+    } else {
+        1.0
+    }
+}
+
 /// Solve one cell in one lane. `K` words, `W = K + 2`.
 pub(super) fn solve<const K: usize, const W: usize>(problem: &Problem<'_>) -> Result<Solution> {
     let n = problem.grid.len();
@@ -1179,6 +1191,7 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
                     re.to_f64().hypot(im.to_f64())
                 })
                 .sum();
+            self.tail[component] *= remainder(self.tail[component], self.scale[component], n);
             for (check, values) in problem.checks.iter().zip(&mut self.checked) {
                 let real = along(&check.values, 0, &self.values.real, component);
                 values.real.set(component, &real);

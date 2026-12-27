@@ -17,6 +17,9 @@ use rug::{Complex, Float, Rational};
 /// point counts as a pole of the matrix.
 const AT_A_POLE: f64 = 1e-12;
 
+/// Digits per point below which a singular point next to the cell is suspected.
+const SLOW_RATE: f64 = 0.25;
+
 /// Repetitions of a transport that misses its target.
 const REPETITIONS: usize = 2;
 
@@ -658,17 +661,21 @@ impl Run<'_> {
     /// product with the solution is not: what is left is the error of the solution
     /// times the matrix. More than that means a singular point of the solution, which
     /// changes the solution by about `pi` times the distance times the rest. What is
-    /// far below the target goes into the errors. Anything else is refused, or the
+    /// far below the target goes into the errors. So does that of zeros a few gaps
+    /// away in a cell that converges slowly: the points resolve them, but the
+    /// defect is largest next to them and not at the points of the check. Anything else is refused, or the
     /// cell is divided (`true`) if that can still resolve the place.
     fn near_zeros(
         &mut self,
         number: usize,
-        cell: &mut SolvedCell,
+        solved: &mut Solved,
         scales: &[Vec<f64>],
         may_split: bool,
     ) -> Result<bool> {
         const COUNT: usize = 2 * PROBES;
         const BITS: u32 = 64;
+        let reach = if solved.rate < SLOW_RATE { 16 } else { 1 };
+        let cell = &mut solved.cell;
         let (from, to) = (&cell.cell.from, &cell.cell.to);
         let mut nodes = cell.nodes.iter().collect::<Vec<_>>();
         nodes.sort_unstable();
@@ -679,9 +686,10 @@ impl Run<'_> {
             let above = nodes.partition_point(|x| *x <= next).min(nodes.len() - 1);
             let gap = Rational::from(nodes[above] - nodes[above - 1]);
             let away = distance(next, zero);
-            if away >= gap {
+            if away >= Float::with_val(BITS, &gap) * reach {
                 continue;
             }
+            let resolved = away >= gap;
             // On the way the distance does not matter: the rest falls with it.
             let step = if away < Float::with_val(BITS, &gap) >> 400 {
                 gap / 8u32
@@ -695,7 +703,7 @@ impl Run<'_> {
                     place = Rational::from(next - step);
                 }
             }
-            near.push(zero.clone());
+            near.push((zero.clone(), resolved));
             places.push(place);
         }
         if near.is_empty() {
@@ -723,7 +731,7 @@ impl Run<'_> {
                 })
                 .collect::<Vec<_>>();
             let mut jumps = vec![0.0_f64; dimension];
-            for (zero, sample) in near.iter().zip(&samples) {
+            for ((zero, resolved), sample) in near.iter().zip(&samples) {
                 let away = distance(&sample.x, zero);
                 self.lost_bits = self.lost_bits.max(sample.lost_bits);
                 let relative = super::arithmetic::scaled(
@@ -771,7 +779,7 @@ impl Run<'_> {
                     };
                     let jump = std::f64::consts::PI * rest;
                     jumps[c] = worse(jumps[c], 0.0) + jump;
-                    if explained || ratio(jumps[c], sizes[c]) <= 0.1 * whole {
+                    if explained || *resolved || ratio(jumps[c], sizes[c]) <= 0.1 * whole {
                         continue;
                     }
                     let width = Rational::from(&cell.cell.to - &cell.cell.from);
@@ -1092,7 +1100,7 @@ pub(super) fn transport_with(
         match run.cell(cells.len(), &planned, &state, &scales, may_split)? {
             Outcome::Split => waiting.extend(split(&planned.cell)),
             Outcome::Solved(mut solved) => {
-                if run.near_zeros(cells.len(), &mut solved.cell, &scales, may_split)? {
+                if run.near_zeros(cells.len(), &mut solved, &scales, may_split)? {
                     waiting.extend(split(&planned.cell));
                     continue;
                 }

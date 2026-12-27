@@ -1405,6 +1405,31 @@ fn a_weak_singular_pair_below_the_target_enters_the_errors() {
 }
 
 #[test]
+fn slowly_falling_coefficients_leave_a_larger_rest() {
+    // A singular pair next to the way that many short cells resolve with less than
+    // 0.1 digits per point. Expected: the true error stays below the stated one.
+    for (place, d) in [
+        (q(611, 1009), q(8, 70_000)),
+        (q(2, 5), q(1, 10_000)),
+        (q(1, 3), q(1, 5000)),
+    ] {
+        let source = explicit(&[&[&format!("({d})/((x-{place})^2+({d})^2)")]]);
+        let atan = |x: Rational| Float::with_val(BITS, x / &d).atan();
+        let sum = atan(Rational::from(1 - &place)) + atan(place.clone());
+        let exact = Complex::with_val(BITS, sum.exp());
+        match carried(&source, &[1.0], 10) {
+            Ok(result) => {
+                let error = difference(&result.boundary.values[0][0], &exact);
+                let stated = result.boundary.errors[0][0];
+                println!("{place} {d}: {error:.1e} {stated:.1e} {:?}", result.report);
+                assert!(error <= stated, "{place} {d}: {error:.1e} {stated:.1e}");
+            }
+            Err(error) => println!("{place} {d}: {error}"),
+        }
+    }
+}
+
+#[test]
 fn a_narrow_false_pair_is_no_obstacle() {
     // y = (x - 2/5)^2 + d^2 is regular although its matrix has poles at the
     // distance d. Expected: solved, also with a second function that mixes in.
