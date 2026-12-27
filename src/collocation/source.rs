@@ -552,6 +552,8 @@ impl<'a> RationalLine<'a> {
         let Some(values) = values else {
             return Ok(report);
         };
+        // An entry can be missing in the system of one lane only.
+        out.set_zero();
         for (lane, (values, places)) in values.iter().zip(&self.places).enumerate() {
             for (value, &place) in values.iter().zip(places) {
                 out.set(place, lane, &value.to_state())?;

@@ -214,7 +214,7 @@ pub trait LineConnection: Sync {
         None
     }
 
-    /// Write every entry of the pattern in every lane at `x`, accurate to
+    /// Set every entry of the pattern in every lane at `x`, zeros too, accurate to
     /// `bits` bits relative to its own size as far as the supplier can. The
     /// result must depend on `x` and `bits` only. The transport also asks for
     /// `x = 0`, unless [`Self::denominator_zeros`] shows that it is regular. A pole at `x`, which a false
@@ -229,8 +229,8 @@ pub trait LineConnection: Sync {
     /// method and divides them as it likes, on up to `threads` threads. The
     /// values must not depend on the division: they are those of
     /// [`Self::sample`], bit by bit. An error should name its point, as the one of
-    /// this default does. `out` holds zeros at the call. The supplier
-    /// should check `context.cancellation` between its groups.
+    /// this default does. Every entry of `out` has to be set, zeros too. The
+    /// supplier should check `context.cancellation` between its groups.
     fn sample_many(
         &self,
         points: &[Rational],
@@ -284,11 +284,14 @@ pub struct SampleValues {
     real: Words,
     /// Allocated with the first entry that is not real.
     imaginary: Option<Words>,
+    /// Which entries were set.
+    written: Vec<bool>,
 }
 
 impl SampleValues {
-    /// Zeros for `entries` entries and `lanes` lanes that hold at least `bits`
-    /// bits; an error beyond the largest supported precision.
+    /// Space for `entries` entries and `lanes` lanes that hold at least `bits`
+    /// bits; an error beyond the largest supported precision. Every entry has to be
+    /// set, also one that is zero: a transport refuses a sample with others.
     pub fn new(entries: usize, lanes: usize, bits: u32) -> Result<Self> {
         let words = arithmetic::words_for(bits).ok_or_else(|| {
             Error::Limit(format!("collocation holds at most 1024 bits, not {bits}"))
@@ -297,11 +300,23 @@ impl SampleValues {
             lanes,
             real: Words::new(words, entries * lanes),
             imaginary: None,
+            written: vec![false; entries * lanes],
         })
     }
 
+    /// Set every entry in every lane to zero, for suppliers that then set only the
+    /// others.
+    pub fn set_zero(&mut self) {
+        self.imaginary = None;
+        for index in 0..self.real.len() {
+            self.real.clear(index);
+        }
+        self.written.fill(true);
+    }
+
     /// Refuse a sample of another shape or with fewer bits than asked for, which a
-    /// supplier can have put in the place of its own.
+    /// supplier can have put in the place of its own, and one with entries that were
+    /// never set.
     fn check(&self, entries: usize, lanes: usize, bits: u32) -> Result<()> {
         let words = arithmetic::words_for(bits).unwrap_or(usize::MAX);
         let length = self.real.len();
@@ -315,6 +330,13 @@ impl SampleValues {
             return Err(Error::InvalidInput(format!(
                 "the supplier gave numbers of {} bits instead of {bits}",
                 64 * self.real.words()
+            )));
+        }
+        if let Some(index) = self.written.iter().position(|written| !written) {
+            return Err(Error::InvalidInput(format!(
+                "the supplier did not set entry {} in lane {}: a zero has to be set too",
+                index / lanes,
+                index % lanes
             )));
         }
         Ok(())
@@ -352,6 +374,7 @@ impl SampleValues {
                 )));
             }
         }
+        self.written[index] = true;
         self.real.set(index, real);
         match (imaginary, &mut self.imaginary) {
             (Some(value), parts) => {
@@ -382,6 +405,7 @@ impl SampleValues {
             lanes: self.lanes,
             real: resize(self.real),
             imaginary: self.imaginary.map(resize),
+            written: self.written,
         }
     }
 
