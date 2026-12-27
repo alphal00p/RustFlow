@@ -105,7 +105,9 @@ the place: most often a singular point is missing among the walls.
   other. A pair of poles at the distance `1e-12` changes the solution by a finite factor
   and leaves no trace at the points. `ExplicitSource` therefore gives the zeros of its
   denominators, and the transport takes a sample next to each one that is so close:
-  a singular point is refused with its place, a false pole is no obstacle. For a function,
+  a singular point is refused with its place, a false pole is no obstacle, and a singular
+  point too weak to be told from the error of the solution enters the errors. A zero at the
+  distance `1e-12` of an end or less counts as a pole there. For a function,
   stored samples and suppliers that do not give their zeros `denominator_zeros` in the
   report is `None`: then all singular points must be declared as walls. Essential
   singularities whose residue is hidden under the error of the solution times the matrix

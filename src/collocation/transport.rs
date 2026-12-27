@@ -13,6 +13,10 @@ use super::{ConnectionSource, LaneBoundary, LineConnection, SampleValues, parall
 use crate::{Error, Result, RunContext};
 use rug::{Complex, Float, Rational};
 
+/// Distance from a zero of a denominator, over the length of the cell, at which a
+/// point counts as a pole of the matrix.
+const AT_A_POLE: f64 = 1e-12;
+
 /// Repetitions of a transport that misses its target.
 const REPETITIONS: usize = 2;
 
@@ -404,9 +408,17 @@ impl Run<'_> {
     fn regular_start(&mut self) -> Result<()> {
         let start = Rational::new();
         if let Some(zeros) = &self.zeros
-            && zeros.iter().all(|zero| distance(&start, zero) > 1e-30)
+            && zeros.iter().all(|zero| distance(&start, zero) > AT_A_POLE)
         {
             return Ok(());
+        }
+        let refused = || {
+            Err(Error::Unsupported(
+                "the matrix has a pole, a zero of a denominator, at the start of the way, x = 0: the start values do not determine the solution".into(),
+            ))
+        };
+        if self.zeros.is_some() {
+            return refused();
         }
         let entries = self.connection.pattern().entries().len();
         let lanes = self.plan.lanes.values.len();
@@ -418,15 +430,15 @@ impl Run<'_> {
             &mut [SampleValues::new(entries, lanes, self.bits)?],
         )?;
         if reports.iter().any(|report| report.pole) {
-            return Err(Error::Unsupported(
-                "the matrix has a pole at the start of the way, x = 0: the start values do not determine the solution".into(),
-            ));
+            return refused();
         }
         Ok(())
     }
 
     /// Samples at `points`, or next to those at which the matrix has a pole.
-    fn samples(&self, cell: &Cell, points: &[Rational]) -> Result<Vec<Sample>> {
+    /// With `apart` also those next to a known zero of a denominator, where the
+    /// matrix is so large that nothing is left of the estimates in binary64.
+    fn samples(&self, cell: &Cell, points: &[Rational], apart: bool) -> Result<Vec<Sample>> {
         let entries = self.connection.pattern().entries().len();
         let lanes = self.plan.lanes.values.len();
         let middle = Rational::from(&cell.from + &cell.to) / 2u32;
@@ -460,10 +472,21 @@ impl Run<'_> {
                 )));
             }
             let mut poles = Vec::new();
-            for ((index, values), report) in missing.into_iter().zip(values).zip(reports) {
+            let width = Rational::from(&cell.to - &cell.from);
+            let limit = Float::with_val(64, &width) * AT_A_POLE;
+            let on_zero = |x: &Rational| {
+                apart
+                    && self
+                        .zeros
+                        .iter()
+                        .flatten()
+                        .any(|zero| distance(x, zero) <= limit)
+            };
+            for ((index, values), mut report) in missing.into_iter().zip(values).zip(reports) {
+                report.pole |= on_zero(&places[index]);
                 if report.pole && points[index] == 1 {
                     return Err(Error::Unsupported(
-                        "the matrix has a pole at the end of the way, x = 1: the solution can be singular there".into(),
+                        "the matrix has a pole, a zero of a denominator, at the end of the way, x = 1: the solution can be singular there".into(),
                     ));
                 }
                 if report.pole {
@@ -554,7 +577,7 @@ impl Run<'_> {
         loop {
             self.context.cancellation.check()?;
             let missing = samples.len()..count + checks;
-            let new = self.samples(cell, &points[missing.clone()])?;
+            let new = self.samples(cell, &points[missing.clone()], true)?;
             for (index, sample) in missing.zip(new) {
                 points[index] = sample.x;
                 samples.push(sample.values);
@@ -679,7 +702,7 @@ impl Run<'_> {
             return Ok(false);
         }
         self.tested += near.len();
-        let samples = self.samples(&cell.cell, &places)?;
+        let samples = self.samples(&cell.cell, &places, false)?;
         self.samples += samples.len();
         let grid = Grid::new(&cell.cell, &cell.nodes, self.words);
         let n = cell.nodes.len();
@@ -737,13 +760,18 @@ impl Run<'_> {
                 }
                 for (c, (rest, noise)) in rest.iter().zip(noise).enumerate() {
                     let rest = Float::with_val(BITS, rest.abs_ref()) * &away;
-                    // Also if one of them is not a number.
-                    if rest <= noise {
-                        continue;
-                    }
-                    let jump = std::f64::consts::PI * rest.to_f64();
+                    // What the error of the solution explains can still come from a
+                    // weak singular point, up to the size of that error.
+                    let explained = rest <= noise;
+                    let rest = rest.to_f64();
+                    let rest = if explained {
+                        rest.min(2.0 * errors[c])
+                    } else {
+                        rest
+                    };
+                    let jump = std::f64::consts::PI * rest;
                     jumps[c] = worse(jumps[c], 0.0) + jump;
-                    if ratio(jumps[c], sizes[c]) <= 0.1 * whole {
+                    if explained || ratio(jumps[c], sizes[c]) <= 0.1 * whole {
                         continue;
                     }
                     let width = Rational::from(&cell.cell.to - &cell.cell.from);

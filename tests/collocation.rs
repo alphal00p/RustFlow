@@ -1379,6 +1379,32 @@ fn a_narrow_singular_pair_that_is_no_wall_is_refused_by_place() {
 }
 
 #[test]
+fn a_weak_singular_pair_below_the_target_enters_the_errors() {
+    // y' = w d / ((x - 2/5)^2 + d^2) y with y(1) = exp(w (atan + atan)). Expected: no
+    // true error above the stated one, whether the target is met or not.
+    for (w, d, digits) in [
+        (1e-9, 1e-4, 6),
+        (5.7e-9, 1e-5, 6),
+        (1.4e-12, 1e-6, 10),
+        (1.4e-11, 1e-3, 10),
+        (8.6e-4, 1e-5, 6),
+        (1e-9, 1e-30, 6),
+    ] {
+        let exact = |x: f64| Rational::from_f64(x).unwrap();
+        let (w, d) = (exact(w), exact(d));
+        let source = explicit(&[&[&format!("({w})*({d})/((x-2/5)^2+({d})^2)")]]);
+        let atan = |x: Rational| Float::with_val(BITS, x / &d).atan();
+        let sum = (atan(q(3, 5)) + atan(q(2, 5))) * Float::with_val(BITS, &w);
+        let exact = Complex::with_val(BITS, sum.exp());
+        if let Ok(result) = carried(&source, &[1.0], digits) {
+            let error = difference(&result.boundary.values[0][0], &exact);
+            let stated = result.boundary.errors[0][0];
+            assert!(error <= stated, "{w} {d}: {error:.1e} {stated:.1e}");
+        }
+    }
+}
+
+#[test]
 fn a_narrow_false_pair_is_no_obstacle() {
     // y = (x - 2/5)^2 + d^2 is regular although its matrix has poles at the
     // distance d. Expected: solved, also with a second function that mixes in.
