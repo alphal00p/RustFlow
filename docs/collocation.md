@@ -54,7 +54,8 @@ and take up the errors of every cell; the largest of them times 8 is stated. The
 estimates and no bounds. If the target is missed at the end although every cell was good
 by itself, the transport is repeated, at most twice, with more digits everywhere: as many
 as the errors of the cells grew by on the rest of the way, or as were missing if these are
-more. The samples of an earlier run are not used again, since they are asked for with
+more. The second repetition is made only if some cell still reached its own target in the
+first. The samples of an earlier run are not used again, since they were asked for with
 fewer bits.
 
 `growth` states how much the equations enlarge relative errors of the start, function by

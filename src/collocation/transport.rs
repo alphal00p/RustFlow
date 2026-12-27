@@ -685,12 +685,15 @@ pub fn transport(
         };
         let reserve = growth.max(missing).clamp(0.0, 100.0) + 1.0;
         match transport_with(source, start, &plan, context, false, reserve) {
-            Ok((mut next, errors)) => {
-                next.report.samples += best.report.samples;
-                if largest(&next.report.defect) < defect {
+            Ok((next, errors)) => {
+                let samples = best.report.samples + next.report.samples;
+                let better = largest(&next.report.defect) < defect;
+                if better {
                     (best, own) = (next, errors);
-                } else {
-                    best.report.samples = next.report.samples;
+                }
+                best.report.samples = samples;
+                // If every cell ended in noise, none can give more digits.
+                if !better || own == 0.0 {
                     break;
                 }
             }
