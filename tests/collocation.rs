@@ -1216,9 +1216,37 @@ fn a_regular_segment_agrees_with_the_patch_kernel_to_thirty_digits() {
     }
 }
 
+/// `dy/dx = A(x) y` in the parameter of the line, from expressions.
+fn explicit(rows: &[&[&str]]) -> ExplicitSource {
+    let rows = rows
+        .iter()
+        .map(|row| row.iter().map(|entry| atom(entry)).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let system = RationalSystem::from_matrix_atoms(&rows, symbol("x")).unwrap();
+    ExplicitSource::from_rational(symbol("x"), lanes(1), vec![system], vec![]).unwrap()
+}
+
+fn place(x: i64) -> ExactPoint {
+    ExactPoint::real([(symbol("x"), Rational::from(x))])
+}
+
 fn real_start(source: &dyn ConnectionSource, from: ExactPoint, values: &[Float]) -> LaneBoundary {
     let values = values.iter().map(|v| Complex::with_val(BITS, v)).collect();
     LaneBoundary::supplied(source, from, lanes(1), vec![values], 60)
+}
+
+/// Carry `values` from 0 to 1.
+fn carried(
+    source: &ExplicitSource,
+    values: &[f64],
+    digits: u32,
+) -> symbolica_amflow::Result<LaneTransport> {
+    let values = values
+        .iter()
+        .map(|v| Float::with_val(BITS, v))
+        .collect::<Vec<_>>();
+    let start = real_start(source, place(0), &values);
+    run(source, &start, &place(1), &options(digits))
 }
 
 #[test]
@@ -1300,5 +1328,78 @@ fn a_table_that_does_not_reach_the_end_is_refused() {
                 result.report
             );
         }
+    }
+}
+
+#[test]
+fn a_narrow_singular_pair_that_is_no_wall_is_refused_by_place() {
+    // The solution rises by exp(pi) within a distance d of x = 2/5, where no
+    // point lies. Expected: refused, with the place, or resolved.
+    for (denominator, d) in [
+        ("(x-2/5)^2+1/10^24", "1/10^12"),
+        ("(x-2/5)^2+1/10^60", "1/10^30"),
+        ("(x-2/5)^2+1/10^10", "1/10^5"),
+        // A weak one, that changes the eleventh digit only.
+        ("(x-2/5)^2+1/10^24", "1/10^23"),
+        // Next to the end of the way, and next to its start.
+        ("1+1/10^30-x", "1/10^9"),
+        ("1/10^30+x", "1/10^9"),
+    ] {
+        let source = explicit(&[&[&format!("{d}/({denominator})")]]);
+        for digits in [8, 20] {
+            // At eight digits the weak one is below the target.
+            let weak = d == "1/10^23" && digits == 8;
+            match carried(&source, &[1.0], digits) {
+                Err(Error::Unsupported(why) | Error::Accuracy(why)) if !weak => {
+                    println!("{digits} digits: {why}");
+                    assert!(why.contains("denominator"), "{why}");
+                }
+                Ok(result) if weak => {
+                    let exact = Float::with_val(BITS, 1e-11 * std::f64::consts::PI).exp();
+                    let exact = Complex::with_val(BITS, exact);
+                    let error = difference(&result.boundary.values[0][0], &exact);
+                    assert!(error <= result.boundary.errors[0][0], "{error:.1e}");
+                    assert!(result.report.target_met);
+                }
+                Ok(result) if d == "1/10^5" => {
+                    // Wide enough to be resolved by a division of the way.
+                    let atan = |x: f64| Float::with_val(BITS, x * 1e5).atan();
+                    let exact = Complex::with_val(BITS, (atan(0.6) + atan(0.4)).exp());
+                    let error = difference(&result.boundary.values[0][0], &exact);
+                    assert!(error <= result.boundary.errors[0][0], "{error:.1e}");
+                    assert!(result.report.target_met);
+                }
+                other => panic!("{denominator}, {digits} digits: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_narrow_false_pair_is_no_obstacle() {
+    // y = (x - 2/5)^2 + d^2 is regular although its matrix has poles at the
+    // distance d. Expected: solved, also with a second function that mixes in.
+    for d in ["10^12", "10^5", "10^2"] {
+        let f = format!("((x-2/5)^2+1/({d})^2)");
+        // y_2 = exp(x), y_1 = f y_2 + f
+        let source = explicit(&[&[&format!("2*(x-2/5)/{f}"), &f], &["0", "1"]]);
+        let distance = match d {
+            "10^12" => 12,
+            "10^5" => 5,
+            _ => 2,
+        };
+        let square = Float::with_val(BITS, 10).pow(-2 * distance);
+        let f0 = Float::with_val(BITS, q(4, 25)) + &square;
+        let f1 = Float::with_val(BITS, q(9, 25)) + &square;
+        let start = [Float::with_val(BITS, &f0 * 2u32), Float::with_val(BITS, 1)];
+        let start = real_start(&source, place(0), &start);
+        let result = run(&source, &start, &place(1), &options(20)).unwrap();
+        let exact = Complex::with_val(BITS, f1 * (Float::with_val(BITS, 1).exp() + 1u32));
+        let error = difference(&result.boundary.values[0][0], &exact);
+        assert!(result.report.target_met, "{d}: {:?}", result.report);
+        assert!(
+            error <= result.boundary.errors[0][0] && error < 1e-20,
+            "{d}"
+        );
     }
 }

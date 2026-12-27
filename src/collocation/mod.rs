@@ -203,6 +203,17 @@ pub trait LineConnection: Sync {
         None
     }
 
+    /// The zeros of all denominators of the matrix in the parameter `x`, real and
+    /// imaginary part, for all lanes. The transport takes a sample next to each one
+    /// that lies closer to the way than the points around it, since a narrow
+    /// singular point between two points leaves no other trace. Zeros at which the
+    /// solution is regular may be given; all others must be, unless they are
+    /// farther from the way than its length. `None` if the supplier does not know
+    /// them, which the report states.
+    fn denominator_zeros(&self) -> Option<Vec<(Rational, Rational)>> {
+        None
+    }
+
     /// Write every entry of the pattern in every lane at `x`, accurate to
     /// `bits` bits relative to its own size as far as the supplier can. The
     /// result must depend on `x` and `bits` only. A pole at `x`, which a false

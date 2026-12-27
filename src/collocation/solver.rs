@@ -794,6 +794,7 @@ pub(super) enum Origin {
     Defect,
     Sample,
     Tail,
+    Zero,
 }
 
 /// Weight of one error in one probe: a random sign times a random number between
@@ -1404,6 +1405,7 @@ mod tests {
             Origin::Defect,
             Origin::Sample,
             Origin::Tail,
+            Origin::Zero,
         ] {
             for a in 0..40 {
                 for b in 0..a {

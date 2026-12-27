@@ -38,13 +38,13 @@ use crate::{
 };
 pub use canonical::CanonicalAlgebraicSystem;
 pub(crate) use connection::check_orders;
-#[cfg(feature = "native")]
-pub(crate) use kernel::segment_zeros;
 pub(crate) use kernel::{ALGEBRAIC_KERNEL_PROVENANCE, KERNEL_PROVENANCE};
 pub use kernel::{
     AlgebraicKernel, CanonicalKernel, ImaginaryDirection, KernelDiagnostics, KernelRequest,
     KernelSolution, PathPrescription, PlannedCrossing, PlannedPath, SideRule,
 };
+#[cfg(feature = "native")]
+pub(crate) use kernel::{line_zeros, segment_zeros};
 use std::collections::{BTreeMap, BTreeSet};
 use symbolica::prelude::*;
 

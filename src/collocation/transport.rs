@@ -10,7 +10,7 @@ use super::solver::{
 };
 use super::{ConnectionSource, LaneBoundary, LineConnection, SampleValues, parallel};
 use crate::{Error, Result, RunContext};
-use rug::{Complex, Rational};
+use rug::{Complex, Float, Rational};
 
 /// Repetitions of a transport that misses its target.
 const REPETITIONS: usize = 2;
@@ -67,6 +67,11 @@ pub struct CollocationReport {
     /// unevenness. Too large, by up to nine digits in tests, where noise or
     /// rounding stopped the gain.
     pub reserve_digits: f64,
+    /// Zeros of denominators of the matrix that lie closer to the way than the
+    /// points around them and were tested with a sample of their own. `None` if
+    /// the source does not know its zeros: a singular point in a gap between two
+    /// points would then go unnoticed.
+    pub denominator_zeros: Option<usize>,
     /// Largest number of corrections of a coupled block.
     pub corrections: usize,
     /// Coupled blocks that needed a factorisation in long arithmetic, over all
@@ -295,6 +300,10 @@ struct Run<'a> {
     reserve: f64,
     samples: usize,
     lost_bits: u32,
+    /// Zeros of the denominators, if the source knows them.
+    zeros: Option<Vec<(Rational, Rational)>>,
+    /// How many of them had a test of their own.
+    tested: usize,
 }
 
 /// Relative errors of the worst function and lane.
@@ -340,6 +349,12 @@ fn judged(scales: &[f64], resolution: f64) -> Vec<f64> {
 /// `error / scale`, zero for an exact zero.
 fn ratio(error: f64, scale: f64) -> f64 {
     if error == 0.0 { 0.0 } else { error / scale }
+}
+
+/// Distance of a point of the line from a complex number, with its own exponent.
+fn distance(x: &Rational, zero: &(Rational, Rational)) -> Float {
+    let real = Float::with_val(64, Rational::from(x - &zero.0));
+    real.hypot(&Float::with_val(64, &zero.1))
 }
 
 /// Maximum that keeps a failure visible.
@@ -532,14 +547,173 @@ impl Run<'_> {
                 if quality.tail <= whole {
                     return solved(solutions, 0.0, true);
                 }
+                let middle = Rational::from(&cell.from + &cell.to) / 2u32;
+                let nearest = self.zeros.iter().flatten().min_by(|a, b| {
+                    let [a, b] = [a, b].map(|zero| distance(&middle, zero));
+                    a.total_cmp(&b)
+                });
+                let nearest = nearest.map_or(String::new(), |zero| {
+                    format!(
+                        "; the nearest zero of a denominator is x = {:.6e} + {:.1e} i",
+                        zero.0.to_f64(),
+                        zero.1.to_f64()
+                    )
+                });
                 return Err(Error::Accuracy(format!(
-                    "no convergence for x between {:.6e} and {:.6e} with {count} points ({rate:.2} digits per point): a singular point of the solution that is not among the walls lies on or next to the way",
+                    "no convergence for x between {:.6e} and {:.6e} with {count} points ({rate:.2} digits per point): a singular point of the solution that is not among the walls lies on or next to the way{nearest}",
                     cell.from.to_f64(),
                     cell.to.to_f64()
                 )));
             }
             count = (count + extra.clamp(3, 40)).min(largest);
         }
+    }
+
+    /// Take a sample next to every zero of a denominator that is closer to the cell
+    /// than the points around it, and compare both sides of the equations there.
+    ///
+    /// Next to a pole at which the solution is regular the matrix is large, but its
+    /// product with the solution is not: what is left is the error of the solution
+    /// times the matrix. More than that means a singular point of the solution, which
+    /// changes the solution by about `pi` times the distance times the rest. What is
+    /// far below the target goes into the errors. Anything else is refused, or the
+    /// cell is divided (`true`) if that can still resolve the place.
+    fn near_zeros(
+        &mut self,
+        number: usize,
+        cell: &mut SolvedCell,
+        scales: &[Vec<f64>],
+        may_split: bool,
+    ) -> Result<bool> {
+        const COUNT: usize = 2 * PROBES;
+        const BITS: u32 = 64;
+        let (from, to) = (&cell.cell.from, &cell.cell.to);
+        let mut nodes = cell.nodes.iter().collect::<Vec<_>>();
+        nodes.sort_unstable();
+        let mut near = Vec::new();
+        let mut places = Vec::new();
+        for zero in self.zeros.iter().flatten() {
+            let next = (&zero.0).clamp(from, to);
+            let above = nodes.partition_point(|x| *x <= next).min(nodes.len() - 1);
+            let gap = Rational::from(nodes[above] - nodes[above - 1]);
+            let away = distance(next, zero);
+            if away >= gap {
+                continue;
+            }
+            // On the way the distance does not matter: the rest falls with it.
+            let step = if away < Float::with_val(BITS, &gap) >> 400 {
+                gap / 8u32
+            } else {
+                away.to_rational().expect("a finite distance")
+            };
+            let mut place = next.clone();
+            if zero.1 == 0 && *from <= zero.0 && zero.0 <= *to || nodes.contains(&next) {
+                place += &step;
+                if place > *to {
+                    place = Rational::from(next - step);
+                }
+            }
+            near.push(zero.clone());
+            places.push(place);
+        }
+        if near.is_empty() {
+            return Ok(false);
+        }
+        self.tested += near.len();
+        let samples = self.samples(&cell.cell, &places)?;
+        self.samples += samples.len();
+        let grid = Grid::new(&cell.cell, &cell.nodes, self.words);
+        let n = cell.nodes.len();
+        let entries = self.connection.pattern().entries();
+        let whole = 10_f64.powi(-(self.plan.options.digits as i32));
+        let work = 64 * self.words as u32;
+        for (lane, solution) in cell.lanes.iter_mut().enumerate() {
+            let dimension = solution.tail.len();
+            let sizes = solution.scale.iter().zip(&scales[lane]);
+            let sizes = judged(
+                &sizes.map(|(a, b)| a.max(*b)).collect::<Vec<_>>(),
+                super::arithmetic::scaled(1.0, -(self.bits as i32)),
+            );
+            let errors = (0..dimension)
+                .map(|c| {
+                    let defect = &solution.defect[c * n..(c + 1) * n];
+                    defect.iter().copied().fold(0.0, worse) + solution.tail[c]
+                })
+                .collect::<Vec<_>>();
+            let mut jumps = vec![0.0_f64; dimension];
+            for (zero, sample) in near.iter().zip(&samples) {
+                let away = distance(&sample.x, zero);
+                self.lost_bits = self.lost_bits.max(sample.lost_bits);
+                let relative = super::arithmetic::scaled(
+                    1.0,
+                    8 + sample.lost_bits.min(4096) as i32 - self.bits as i32,
+                );
+                let (weights, slopes) = grid.between(&cell.cell, &sample.x);
+                let along = |row: &[Float], c: usize| {
+                    let mut sum = Complex::new(work);
+                    for (j, weight) in row.iter().enumerate() {
+                        sum += solution.values.get(c * n + j) * weight;
+                    }
+                    sum
+                };
+                let values = (0..dimension)
+                    .map(|c| along(&weights, c))
+                    .collect::<Vec<_>>();
+                let mut rest = (0..dimension)
+                    .map(|c| along(&slopes, c))
+                    .collect::<Vec<_>>();
+                // What errors of the solution, the rounding and the sample explain,
+                // times the distance.
+                let mut noise = errors
+                    .iter()
+                    .map(|error| Float::with_val(BITS, *error))
+                    .collect::<Vec<_>>();
+                for (entry, &(row, column)) in entries.iter().enumerate() {
+                    let (row, column) = (row as usize, column as usize);
+                    let a = sample.values.get(entry, lane);
+                    let error = errors[column] + relative * super::modulus(&values[column]);
+                    let size = Float::with_val(BITS, a.abs_ref());
+                    noise[row] += size * &away * error;
+                    rest[row] -= a * &values[column];
+                }
+                for (c, (rest, noise)) in rest.iter().zip(noise).enumerate() {
+                    let rest = Float::with_val(BITS, rest.abs_ref()) * &away;
+                    // Also if one of them is not a number.
+                    if rest <= noise {
+                        continue;
+                    }
+                    let jump = std::f64::consts::PI * rest.to_f64();
+                    jumps[c] = worse(jumps[c], 0.0) + jump;
+                    if ratio(jumps[c], sizes[c]) <= 0.1 * whole {
+                        continue;
+                    }
+                    let width = Rational::from(&cell.cell.to - &cell.cell.from);
+                    if may_split && away > width / 256u32 {
+                        return Ok(true);
+                    }
+                    return Err(Error::Unsupported(format!(
+                        "a zero of a denominator of the matrix at x = {:.6e}, at the distance {:.1e} from the way, is a singular point of the solution of function {c} that is not among the walls",
+                        zero.0.to_f64(),
+                        away.to_f64()
+                    )));
+                }
+            }
+            for (c, jump) in jumps
+                .into_iter()
+                .enumerate()
+                .filter(|(_, jump)| *jump > 0.0)
+            {
+                for node in 0..n {
+                    let place = c * n + node;
+                    solution.defect[place] += jump;
+                    for probe in PROBES..COUNT {
+                        solution.probes[0][place * COUNT + probe] +=
+                            jump * weight(Origin::Zero, number, c, 0, probe);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn solve(
@@ -776,6 +950,11 @@ pub(super) fn transport_with(
         reserve,
         samples: 0,
         lost_bits: 0,
+        zeros: match connection.points() {
+            Some(_) => None,
+            None => connection.denominator_zeros(),
+        },
+        tested: 0,
     };
     let mut state = start
         .values
@@ -802,18 +981,24 @@ pub(super) fn transport_with(
     let mut short = false;
     let mut largest_own = 0.0;
     let mut work = Work::default();
+    // The halves of a cell, the first one last.
+    let split = |cell: &Cell| {
+        let [first, second] = halves(cell, &plan.zeros).map(|(cell, rate)| {
+            let points = first_points(rate, options);
+            let rate = rate.min(LARGEST_RATE);
+            PlannedCell { cell, rate, points }
+        });
+        [second, first]
+    };
     while let Some(planned) = waiting.pop() {
         let may_split = cells.len() + waiting.len() + 2 <= options.max_cells;
         match run.cell(cells.len(), &planned, &state, &scales, may_split)? {
-            Outcome::Split => {
-                let [first, second] = halves(&planned.cell, &plan.zeros).map(|(cell, rate)| {
-                    let points = first_points(rate, options);
-                    let rate = rate.min(LARGEST_RATE);
-                    PlannedCell { cell, rate, points }
-                });
-                waiting.extend([second, first]);
-            }
-            Outcome::Solved(solved) => {
+            Outcome::Split => waiting.extend(split(&planned.cell)),
+            Outcome::Solved(mut solved) => {
+                if run.near_zeros(cells.len(), &mut solved.cell, &scales, may_split)? {
+                    waiting.extend(split(&planned.cell));
+                    continue;
+                }
                 let Solved {
                     mut cell,
                     own,
@@ -850,6 +1035,7 @@ pub(super) fn transport_with(
         start_digits: None,
         lost_digits: f64::from(run.lost_bits) * std::f64::consts::LOG10_2,
         reserve_digits,
+        denominator_zeros: run.zeros.as_ref().map(|_| run.tested),
         corrections: work.corrections,
         long_blocks: work.long_blocks,
         working_bits: bits,

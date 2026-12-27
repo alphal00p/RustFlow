@@ -954,3 +954,27 @@ pub(crate) fn segment_zeros(
 ) -> Result<Vec<(f64, f64)>> {
     Ok(Singularities::of_lines(surface, std::iter::once(line), true, context)?.points)
 }
+
+/// The zeros of one polynomial from its exact coefficients of ascending powers,
+/// every zero once, those near the segment `[0, 1]` to several hundred bits; zeros
+/// on the segment are allowed. `None` if the root finder does not resolve them.
+#[cfg(feature = "native")]
+pub(crate) fn line_zeros(line: Vec<Gaussian>) -> Option<Vec<Gaussian>> {
+    let line = trim(line);
+    if line.len() < 2 {
+        return Some(Vec::new());
+    }
+    let line = square_free(&line);
+    if line.len() == 2 {
+        let zero = quotient_of(&line[0], &line[1]);
+        return Some(vec![(-zero.0, -zero.1)]);
+    }
+    let variable = symbol!("symbolica_amflow::canonical_kernel_parameter");
+    [512, 1024, 2048].into_iter().find_map(|bits| {
+        solved(&line, variable, bits)
+            .ok()?
+            .into_iter()
+            .map(|zero| Some((zero.re.try_to_rational()?, zero.im.try_to_rational()?)))
+            .collect()
+    })
+}

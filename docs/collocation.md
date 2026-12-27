@@ -99,9 +99,17 @@ the place: most often a singular point is missing among the walls.
   Exchanged in all samples, or in the start values together with their labels, they
   do not. Every boundary therefore carries its lane values and the identity of its
   equations, and others are refused.
-* **Singular points smaller than the target.** A true branch point that is no wall
-  shows itself as missing convergence, and the way is refused. If its part of the
-  solution is below the target, it is not noticed.
+* **Singular points in a gap between two points, if the source does not know its
+  denominators.** A true branch point that is no wall shows itself as missing
+  convergence only if it is farther from the way than the points around it are from each
+  other. A pair of poles at the distance `1e-12` changes the solution by a finite factor
+  and leaves no trace at the points. `ExplicitSource` therefore gives the zeros of its
+  denominators, and the transport takes a sample next to each one that is so close:
+  a singular point is refused with its place, a false pole is no obstacle. For a function,
+  stored samples and suppliers that do not give their zeros `denominator_zeros` in the
+  report is `None`: then all singular points must be declared as walls. Essential
+  singularities whose residue is hidden under the error of the solution times the matrix
+  are not found either.
 
 ## When to use it
 
