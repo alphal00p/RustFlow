@@ -100,6 +100,13 @@
   `PluginFamilyKind::mathematical_fingerprint`; `PluginFamilyKind::registered_roots`, `HiggsJetIntegralSystem::roots` and a public
   `gg_hg::data::get`; a public `BoundaryIdentity::validate_point`; `HiggsJetFormFactors::from_systems` (no second load of both
   systems) and `evaluate` with the three nonplanar boundaries that carry weight (`uses_first_nonplanar_crossing`).
+- Differential equations from an unreduced linear system (`linear_source::{LinearSystem, SystemSource}`): a source of `A(x)`
+  for transport by collocation that replays one elimination of sparse equations, recorded modulo a 62-bit prime, in
+  fixed-point numbers of 3 to 12 limbs of 52 bits for eight values of the parameter at once (AVX-512 IFMA if the processor
+  has it, the same bits without it); beyond that length in MPFR. Exact control of the record on every line, digits measured
+  and not bounded, files with a digest, `reduce_words` for linear combinations at one point, also for those that reduce only
+  as a whole. Functions that the equations express by others are taken out of the matrix; their relations test the start
+  values (`start`) and give them at the end (`all_values`). Real points only. See `docs/linear-system-source.md`.
 - Stage timing (`stage_timing::collect`): opt-in exclusive wall-clock accounting of the stages of a transport on the calling
   thread, with one record per precision/order profile.
 - `examples/gg_hg_transport_benchmark.rs` and `scripts/gg_hg_transport_table.py`: times and accuracy of the checked call, one
