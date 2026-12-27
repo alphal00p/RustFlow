@@ -52,9 +52,9 @@ pub struct AllValues {
     pub errors: Vec<Vec<f64>>,
 }
 
-/// Modulus in binary64.
-fn modulus(value: &Complex) -> f64 {
-    Float::with_val(53, value.abs_ref()).to_f64()
+/// Modulus, also of a number beyond the range of binary64.
+fn modulus(value: &Complex) -> Float {
+    Float::with_val(53, value.abs_ref())
 }
 
 /// The dependent function in one lane from the independent `values`, and the sum
@@ -62,13 +62,13 @@ fn modulus(value: &Complex) -> f64 {
 fn sum<'a>(
     row: &LaneRow,
     lane: usize,
-    values: impl Iterator<Item = (&'a Complex, f64)>,
+    values: impl Iterator<Item = (&'a Complex, Float)>,
     bits: u32,
-) -> (Complex, f64) {
-    let (mut sum, mut size) = (Complex::new(bits), 0.0);
+) -> (Complex, Float) {
+    let (mut sum, mut size) = (Complex::new(bits), Float::new(53));
     for (factors, (value, weight)) in row.values.iter().zip(values) {
         let term = Complex::with_val(bits, value * &factors[lane]);
-        size += Float::with_val(53, factors[lane].abs_ref()).to_f64() * weight;
+        size += Float::with_val(53, factors[lane].abs_ref()) * weight;
         sum += term;
     }
     (sum, size)
@@ -104,12 +104,21 @@ impl SystemSource {
                 functions.len()
             )));
         }
+        let finite = |value: &Complex| value.real().is_finite() && value.imag().is_finite();
+        for (lane, values) in values.iter().enumerate() {
+            if let Some(function) = values.iter().position(|value| !finite(value)) {
+                return Err(Error::InvalidInput(format!(
+                    "the start value of unknown {} in lane {lane} is not finite",
+                    functions[function]
+                )));
+            }
+        }
         let place = |unknown: &u32| functions.iter().position(|u| u == unknown);
         let place =
             |unknowns: &[u32]| -> Vec<usize> { unknowns.iter().filter_map(place).collect() };
         let independent = place(self.functions());
         let dependent = place(&self.stored.report.dependent_free);
-        let bits = (f64::from(digits) * std::f64::consts::LOG2_10) as u32 + 32;
+        let bits = ((f64::from(digits) * std::f64::consts::LOG2_10) as u32).saturating_add(32);
         let rows = self.dependent_rows(point, lanes, bits)?;
         let mut violations = vec![];
         for (row, &function) in rows.iter().zip(&dependent) {
@@ -121,8 +130,9 @@ impl SystemSource {
                 let bits = bits.max(values[function].prec().0) + 32;
                 let (expected, size) = sum(row, lane, known, bits);
                 let missing = modulus(&(expected - &values[function]));
-                if missing > 0.0 {
-                    worst = worst.max(missing / (size + modulus(&values[function])));
+                if !missing.is_zero() {
+                    let share = missing / (size + modulus(&values[function]));
+                    worst = worst.max(share.to_f64());
                 }
             }
             violations.push(worst);
@@ -139,7 +149,7 @@ impl SystemSource {
             LaneBoundary::supplied(self, point.clone(), lanes.clone(), chosen, digits);
         for (errors, values) in boundary.errors.iter_mut().zip(&boundary.values) {
             for (error, value) in errors.iter_mut().zip(values) {
-                *error = relative * modulus(value);
+                *error = relative * modulus(value).to_f64();
             }
         }
         let report = StartReport {
@@ -184,15 +194,12 @@ impl SystemSource {
                     (Some(f), _) => (values[f].clone(), errors[f]),
                     (None, Some(d)) => {
                         // The factors have rounding errors of this size.
-                        let rounding = 0.5_f64.powi(bits as i32 - 4);
-                        let error = |(value, error): (_, &f64)| error + modulus(value) * rounding;
-                        let known = values.iter().zip(errors);
-                        sum(
-                            &rows[d],
-                            lane,
-                            known.map(|term| (term.0, error(term))),
-                            bits,
-                        )
+                        let known = values.iter().zip(errors).map(|(value, error)| {
+                            let rounding = modulus(value) >> (bits - 4);
+                            (value, rounding + error)
+                        });
+                        let (value, error) = sum(&rows[d], lane, known, bits);
+                        (value, error.to_f64())
                     }
                     (None, None) => return refuse("a function that the record does not know"),
                 };

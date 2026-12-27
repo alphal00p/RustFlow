@@ -25,6 +25,12 @@ struct Term {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct Coefficient(Vec<Term>);
 
+impl Coefficient {
+    pub(crate) fn is_zero(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// Exact numbers in files, as text.
 mod exact {
     use rug::Rational;

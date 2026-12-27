@@ -154,7 +154,7 @@ mod ifma {
     /// found the instructions, which makes every call below sound.
     ///
     /// The methods become single instructions only inside a function that is
-    /// compiled for these features; `limbs::with_vector` is that function.
+    /// compiled for these features, like the one that runs a replay.
     #[derive(Clone, Copy, Debug)]
     pub(crate) struct Ifma(());
 

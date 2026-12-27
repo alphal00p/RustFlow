@@ -23,7 +23,8 @@
 //! out only if it vanishes at all four combinations; if the elimination in the
 //! given order needs other rows at the second point than at the first, the
 //! record is refused. An exact control at a third independent point follows,
-//! with all unknowns of the equations. An entry that is not zero and has the
+//! with all unknowns of the equations; it uses `2^61 - 1` as a second prime, since a
+//! number that `2^62 - 57` divides is zero at every point. An entry that is not zero and has the
 //! total degree `d` as a polynomial vanishes at one random point with a
 //! probability of at most `d / 2^62`, and by accident at all of them with the
 //! product of these probabilities. [`SystemSource::on_line`] repeats the control
@@ -38,6 +39,8 @@
 //! * *Other rows at two random points*, or *a denominator vanishes at a random
 //!   number*: an accident of the random numbers, which another
 //!   [`RecordOptions::seed`] removes.
+//! * *The elimination divides by a number that vanishes*, at a point, on a line or for
+//!   one value of the lane parameter: the record is good, but not there.
 //! * *The record does not reproduce its equations*: something was left out that
 //!   does not vanish. No sample of this record may be used; record once more with
 //!   another seed. The same error with a second seed is an error of this module.
@@ -224,6 +227,16 @@ impl SystemSource {
             .iter()
             .map(|c| Coefficient::new(c, &system.variables, system.parameter))
             .collect::<Result<Vec<_>>>()?;
+        let terms = system.derivatives.rows.iter().flatten();
+        for variable in terms.map(|term| term.variable as usize) {
+            let denominator = system.derivatives.denominators[variable] as usize;
+            if coefficients[denominator].is_zero() {
+                return Err(Error::InvalidInput(format!(
+                    "linear system: the denominator of the derivatives by {} is zero",
+                    system.variables[variable]
+                )));
+            }
+        }
         let field = Zp64::new(PRIME);
         let random = Random::new(options.seed);
         let points = [0, 1, 2, 3]
@@ -491,9 +504,7 @@ impl SystemSource {
         if blake3::hash(payload).as_bytes() != digest {
             return Err(refuse("the digest does not match the content"));
         }
-        let (stored, length): (Stored, usize) =
-            bincode::serde::decode_from_slice(payload, bincode::config::standard())
-                .map_err(|error| refuse(&error.to_string()))?;
+        let (stored, length) = decode(payload).map_err(|error| refuse(&error.to_string()))?;
         if length != payload.len() {
             return Err(refuse("bytes after the end"));
         }
@@ -633,6 +644,28 @@ fn derivatives(
     (derived, targets)
 }
 
+/// Decode a source, with a limit on the memory that lengths in the bytes can ask for: at
+/// least 64 times their number, which is more than any stored number needs.
+fn decode(bytes: &[u8]) -> std::result::Result<(Stored, usize), bincode::error::DecodeError> {
+    const fn power(bits: u32) -> usize {
+        if bits < usize::BITS {
+            1 << bits
+        } else {
+            usize::MAX
+        }
+    }
+    macro_rules! with_limit {
+        ($($bits:literal),*) => {
+            $(if bytes.len() <= const { power($bits) / 64 } {
+                let config = bincode::config::standard().with_limit::<{ power($bits) }>();
+                return bincode::serde::decode_from_slice(bytes, config);
+            })*
+        };
+    }
+    with_limit!(24, 28, 32, 36, 40);
+    bincode::serde::decode_from_slice(bytes, bincode::config::standard())
+}
+
 fn unlucky() -> Error {
     Error::Numerical("a denominator vanishes at a random number; take another seed".into())
 }
@@ -696,6 +729,11 @@ fn validate(system: &LinearSystem, options: &RecordOptions) -> Result<()> {
     }
     if system.variables.contains(&system.parameter) {
         return refuse("the lane parameter is also a variable".into());
+    }
+    for (index, variable) in system.variables.iter().enumerate() {
+        if system.variables[..index].contains(variable) {
+            return refuse(format!("the variable {variable} is given twice"));
+        }
     }
     let coefficients = system.coefficients.len() as u32;
     for (index, row) in system.rows.iter().enumerate() {

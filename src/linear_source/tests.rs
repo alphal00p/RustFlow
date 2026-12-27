@@ -1334,7 +1334,11 @@ fn a_fault_of_the_arithmetic_is_seen_by_the_second_one() {
 
 #[test]
 fn small_entries_are_as_good_as_others() {
-    // dI_0/dx = I_1 + (x - 3) I_0 with x = 3 at the middle of the line.
+    // dI_0/dx = I_1 + (x - 3) I_0 with x = 3 at the middle of the line. Expected: all
+    // requested bits at any distance 2^-k from the zero. (When the lengths followed from
+    // three points only, this test asked for less, as
+    // `small_entries_state_what_they_lost`: good bits plus `lost_bits` at least the
+    // requested ones, no loss at k = 4 and 30, and one that grows from 80 to 150.)
     let example = with_zeros(&[3.into()]);
     let source = example.record();
     let way = way([(2, 1), (1, 1), (4, 1), (2, 1)]);
