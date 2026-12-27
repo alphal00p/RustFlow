@@ -1412,6 +1412,10 @@ fn slowly_falling_coefficients_leave_a_larger_rest() {
         (q(611, 1009), q(8, 70_000), q(1, 1), 10),
         // At a moderate distance, where the points gain 0.27 digits each.
         (q(-22, 1009), q(1, 7), q(4, 7000), 20),
+        // So weak that the coefficients fall fast at first: 0.43 digits instead of 0.14.
+        (q(24, 1009), q(1, 14), q(1, 100_000_000), 10),
+        // The nearest place on the way is next to a point, where the defect vanishes.
+        (q(134, 1009), q(2, 35), q(5, 7), 6),
         (q(2, 5), q(1, 10_000), q(1, 1), 10),
         (q(1, 3), q(1, 5000), q(1, 1), 10),
     ] {

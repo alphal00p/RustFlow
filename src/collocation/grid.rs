@@ -26,6 +26,38 @@ pub(super) struct Cell {
 
 type Pair = (f64, f64);
 
+/// The gap between two neighbouring nodes.
+pub(super) struct Gap {
+    middle: Rational,
+    /// Logarithm of the product of the distances of the middle from all nodes at
+    /// which the equations hold, in the variable `t`.
+    size: f64,
+    /// Widths in `t` and in `x`.
+    step: f64,
+    width: f64,
+}
+
+/// Where to look for the defect that a singular point `zero` of the matrix leaves
+/// between the nodes, and twice the integral of its modulus over the cell for the
+/// value 1 there. The defect of `dy/dt` vanishes at the nodes `t_j` and has a pole
+/// at the zero: it is close to a constant times `prod_j (t - t_j) / (x - zero)`;
+/// the factor 2 is for what is not constant.
+pub(super) fn largest_defect(gaps: &[Gap], zero: Pair) -> (Rational, f64) {
+    let sizes = gaps
+        .iter()
+        .map(|gap| gap.size - (gap.middle.to_f64() - zero.0).hypot(zero.1).ln())
+        .collect::<Vec<_>>();
+    let (at, largest) = (sizes.iter().enumerate())
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .expect("a cell has a gap");
+    let gap = &gaps[at];
+    let sum = (gaps.iter().zip(&sizes))
+        .map(|(gap, size)| (size - largest).exp() * gap.step)
+        .sum::<f64>();
+    // A defect of `dy/dx` is `dt/dx` times as large.
+    (gap.middle.clone(), 2.0 * sum * gap.width / gap.step)
+}
+
 fn logarithm(z: Pair) -> Pair {
     (z.0.hypot(z.1).ln(), z.1.atan2(z.0))
 }
@@ -52,6 +84,25 @@ impl Cell {
             Map::Right(b) => right(b),
             Map::Both(a, b) => left(a) + right(b),
         }
+    }
+
+    /// The gaps between the sorted `nodes`, the first of which is the start.
+    pub(super) fn gaps(&self, nodes: &[Rational]) -> Vec<Gap> {
+        let position = |x: &Rational| (self.position(x), x.clone());
+        let mut sorted = nodes.iter().map(position).collect::<Vec<_>>();
+        let zeros = sorted[1..].iter().map(|node| node.0).collect::<Vec<_>>();
+        sorted.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+        let gap = |pair: &[(f64, Rational)]| {
+            let middle = Rational::from(&pair[0].1 + &pair[1].1) / 2u32;
+            let t = self.position(&middle);
+            Gap {
+                size: zeros.iter().map(|zero| (t - zero).abs().ln()).sum(),
+                step: pair[1].0 - pair[0].0,
+                width: Rational::from(&pair[1].1 - &pair[0].1).to_f64(),
+                middle,
+            }
+        };
+        sorted.windows(2).map(gap).collect()
     }
 
     fn position(&self, x: &Rational) -> f64 {
