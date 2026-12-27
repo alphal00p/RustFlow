@@ -12,6 +12,7 @@ use super::grid::Grid;
 use super::{BlockPattern, SampleValues};
 use crate::{Error, Result};
 use rug::{Complex, ops::CompleteRound};
+use std::ops::Range;
 
 /// Solves with random signs that measure the propagation of errors.
 pub(super) const PROBES: usize = 4;
@@ -331,8 +332,8 @@ impl Factorisation {
             turned: turned.unwrap_or_default(),
         };
         let regular = match &mut result.factors {
-            Factors::Real(a) => factorise_real(a, &mut result.order),
-            Factors::Complex(a, b) => factorise_complex(a, b, &mut result.order),
+            Factors::Real(a) => factorise([a], &mut result.order),
+            Factors::Complex(a, b) => factorise([a, b], &mut result.order),
             Factors::Long(a) => factorise_long(a, &mut result.order),
         };
         regular.then_some(result)
@@ -395,8 +396,12 @@ impl Factorisation {
         let (mut a, mut b) = (permuted(real), permuted(imaginary));
         match &self.factors {
             Factors::Real(matrix) => {
-                substitute_real(matrix, self.size, &mut a, count);
-                substitute_real(matrix, self.size, &mut b, count);
+                for part in [&mut a, &mut b] {
+                    // Real systems have no imaginary part.
+                    if part.iter().any(|&x| x != 0.0) {
+                        substitute_real(matrix, self.size, part, count);
+                    }
+                }
             }
             Factors::Complex(re, im) => {
                 substitute_complex(re, im, self.size, &mut a, &mut b, count);
@@ -423,80 +428,148 @@ impl Factorisation {
     }
 }
 
-fn factorise_real(a: &mut [f64], order: &mut [usize]) -> bool {
-    let n = order.len();
-    for c in 0..n {
-        let mut pivot = c;
-        for i in c + 1..n {
-            if a[i * n + c].abs() > a[pivot * n + c].abs() {
-                pivot = i;
+/// Columns that a factorisation finishes before it changes those to their right.
+const PANEL: usize = 32;
+/// Size up to which a matrix is one panel, because it stays in the cache.
+const SMALL: usize = 256;
+/// Columns to the right that are changed together, so that they stay there too.
+const STRIP: usize = 256;
+
+/// `a[row][j] -= sum_k a[row][k] a[k][j]` for `k` in `pivots`, all above `row`,
+/// and `j` in `columns`, for real numbers (`P = 1`) or real and imaginary parts.
+/// The products are subtracted one after the other in the order of `k`.
+fn reduce<const P: usize>(
+    a: &mut [&mut [f64]; P],
+    n: usize,
+    row: usize,
+    pivots: Range<usize>,
+    columns: Range<usize>,
+) {
+    let length = columns.len();
+    let factor = |a: &[&mut [f64]; P], k: usize| a.each_ref().map(|part| part[row * n + k]);
+    let mut k = pivots.start;
+    while k + 4 <= pivots.end {
+        let factors: [[f64; P]; 4] = std::array::from_fn(|m| factor(a, k + m));
+        let mut parts = a.each_mut().map(|part| {
+            let (above, below) = part.split_at_mut(row * n);
+            let pivot = |m: usize| &above[(k + m) * n + columns.start..][..length];
+            let rows = [pivot(0), pivot(1), pivot(2), pivot(3)];
+            (&mut below[columns.clone()], rows)
+        });
+        match &mut parts[..] {
+            [(x, [u, v, w, z])] => {
+                let [f, g, h, l] = factors.map(|factor| factor[0]);
+                let rows = u.iter().zip(*v).zip(w.iter().zip(*z));
+                for (x, ((u, v), (w, z))) in x.iter_mut().zip(rows) {
+                    *x = *x - f * u - g * v - h * w - l * z;
+                }
             }
-        }
-        if pivot != c {
-            order.swap(c, pivot);
-            let (above, below) = a.split_at_mut(pivot * n);
-            above[c * n..(c + 1) * n].swap_with_slice(&mut below[..n]);
-        }
-        let inverse = a[c * n + c].recip();
-        if !inverse.is_finite() {
-            return false;
-        }
-        let (above, below) = a.split_at_mut((c + 1) * n);
-        let row = &above[c * n + c + 1..(c + 1) * n];
-        for other in below.chunks_exact_mut(n) {
-            if other[c] == 0.0 {
-                continue;
+            [(x, re), (y, im)] => {
+                let row = |m: usize| re[m].iter().zip(im[m]);
+                let rows = row(0).zip(row(1)).zip(row(2).zip(row(3)));
+                let [f, g] = [0, 1].map(|part| factors.map(|factor| factor[part]));
+                for ((x, y), ((a, b), (c, d))) in x.iter_mut().zip(y.iter_mut()).zip(rows) {
+                    *x = *x
+                        - (f[0] * a.0 - g[0] * a.1)
+                        - (f[1] * b.0 - g[1] * b.1)
+                        - (f[2] * c.0 - g[2] * c.1)
+                        - (f[3] * d.0 - g[3] * d.1);
+                    *y = *y
+                        - (f[0] * a.1 + g[0] * a.0)
+                        - (f[1] * b.1 + g[1] * b.0)
+                        - (f[2] * c.1 + g[2] * c.0)
+                        - (f[3] * d.1 + g[3] * d.0);
+                }
             }
-            let factor = other[c] * inverse;
-            other[c] = factor;
-            for (x, y) in other[c + 1..].iter_mut().zip(row) {
-                *x -= factor * y;
+            _ => unreachable!("one or two parts"),
+        }
+        k += 4;
+    }
+    for k in k..pivots.end {
+        let factor = factor(a, k);
+        if factor.iter().all(|&f| f == 0.0) {
+            continue;
+        }
+        let mut parts = a.each_mut().map(|part| {
+            let (above, below) = part.split_at_mut(row * n);
+            (
+                &mut below[columns.clone()],
+                &above[k * n + columns.start..][..length],
+            )
+        });
+        match (&mut parts[..], &factor[..]) {
+            ([(x, u)], [f]) => {
+                for (x, u) in x.iter_mut().zip(*u) {
+                    *x -= f * u;
+                }
             }
+            ([(x, u), (y, v)], [f, g]) => {
+                for ((x, y), (u, v)) in x.iter_mut().zip(y.iter_mut()).zip(u.iter().zip(*v)) {
+                    *x -= f * u - g * v;
+                    *y -= f * v + g * u;
+                }
+            }
+            _ => unreachable!("one or two parts"),
         }
     }
-    true
 }
 
-fn factorise_complex(a: &mut [f64], b: &mut [f64], order: &mut [usize]) -> bool {
+/// Factorise in place with row exchanges; `false` for a vanishing pivot. The
+/// panels change the order of the work only, not the bits of the result.
+fn factorise<const P: usize>(mut a: [&mut [f64]; P], order: &mut [usize]) -> bool {
     let n = order.len();
-    for c in 0..n {
-        let size = |a: &[f64], b: &[f64], i: usize| {
-            let (x, y) = (a[i * n + c], b[i * n + c]);
-            x * x + y * y
-        };
-        let mut pivot = c;
-        for i in c + 1..n {
-            if size(a, b, i) > size(a, b, pivot) {
-                pivot = i;
+    let panel = if n <= SMALL { SMALL } else { PANEL };
+    for first in (0..n).step_by(panel) {
+        let last = (first + panel).min(n);
+        for c in first..last {
+            let entry = |a: &[&mut [f64]; P], i: usize| a.each_ref().map(|part| part[i * n + c]);
+            let size = |a: &[&mut [f64]; P], i: usize| {
+                let value = entry(a, i);
+                if P == 1 {
+                    value[0].abs()
+                } else {
+                    value.iter().map(|x| x * x).sum()
+                }
+            };
+            let mut pivot = (c, size(&a, c));
+            for i in c + 1..n {
+                let size = size(&a, i);
+                if size > pivot.1 {
+                    pivot = (i, size);
+                }
+            }
+            if pivot.0 != c {
+                order.swap(c, pivot.0);
+                for part in &mut a {
+                    let (above, below) = part.split_at_mut(pivot.0 * n);
+                    above[c * n..(c + 1) * n].swap_with_slice(&mut below[..n]);
+                }
+            }
+            let value = entry(&a, c);
+            let inverse = if P == 1 { value[0] } else { pivot.1 }.recip();
+            if !inverse.is_finite() {
+                return false;
+            }
+            for i in c + 1..n {
+                let other = entry(&a, i);
+                if other.iter().all(|&x| x == 0.0) {
+                    continue;
+                }
+                if P == 1 {
+                    a[0][i * n + c] = other[0] * inverse;
+                } else {
+                    let (p, q) = (value[0] * inverse, -value[1] * inverse);
+                    let (x, y) = (other[0], other[1]);
+                    a[0][i * n + c] = x * p - y * q;
+                    a[1][i * n + c] = x * q + y * p;
+                }
+                reduce(&mut a, n, i, c..c + 1, c + 1..last);
             }
         }
-        if pivot != c {
-            order.swap(c, pivot);
-            for part in [&mut *a, &mut *b] {
-                let (above, below) = part.split_at_mut(pivot * n);
-                above[c * n..(c + 1) * n].swap_with_slice(&mut below[..n]);
-            }
-        }
-        let inverse = size(a, b, c).recip();
-        if !inverse.is_finite() {
-            return false;
-        }
-        let (p, q) = (a[c * n + c] * inverse, -b[c * n + c] * inverse);
-        let (above, below) = a.split_at_mut((c + 1) * n);
-        let (above_b, below_b) = b.split_at_mut((c + 1) * n);
-        let row = &above[c * n + c + 1..(c + 1) * n];
-        let row_b = &above_b[c * n + c + 1..(c + 1) * n];
-        for (other, other_b) in below.chunks_exact_mut(n).zip(below_b.chunks_exact_mut(n)) {
-            let (x, y) = (other[c], other_b[c]);
-            if x == 0.0 && y == 0.0 {
-                continue;
-            }
-            let (f, g) = (x * p - y * q, x * q + y * p);
-            (other[c], other_b[c]) = (f, g);
-            let targets = other[c + 1..].iter_mut().zip(&mut other_b[c + 1..]);
-            for ((x, y), (u, v)) in targets.zip(row.iter().zip(row_b)) {
-                *x -= f * u - g * v;
-                *y -= f * v + g * u;
+        for start in (last..n).step_by(STRIP) {
+            let columns = start..(start + STRIP).min(n);
+            for row in first + 1..n {
+                reduce(&mut a, n, row, first..row.min(last), columns.clone());
             }
         }
     }
@@ -1208,6 +1281,76 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
                 }
                 self.inherited[place] = PROBE_FACTOR * largest[0];
                 self.defect[place] = PROBE_FACTOR * largest[1];
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Column after column over the whole matrix, without panels.
+    fn plain(a: &mut [f64], b: &mut [f64], order: &mut [usize], complex: bool) {
+        let n = order.len();
+        let size = |x: f64, y: f64| if complex { x * x + y * y } else { x.abs() };
+        for c in 0..n {
+            let mut pivot = c;
+            for i in c + 1..n {
+                let value = |row: usize| size(a[row * n + c], b[row * n + c]);
+                if value(i) > value(pivot) {
+                    pivot = i;
+                }
+            }
+            order.swap(c, pivot);
+            if pivot != c {
+                for j in 0..n {
+                    a.swap(c * n + j, pivot * n + j);
+                    b.swap(c * n + j, pivot * n + j);
+                }
+            }
+            let (x, y) = (a[c * n + c], b[c * n + c]);
+            let inverse = if complex { size(x, y) } else { x }.recip();
+            for i in c + 1..n {
+                let (u, v) = (a[i * n + c], b[i * n + c]);
+                let (f, g) = if complex {
+                    let (p, q) = (x * inverse, -y * inverse);
+                    (u * p - v * q, u * q + v * p)
+                } else {
+                    (u * inverse, 0.0)
+                };
+                (a[i * n + c], b[i * n + c]) = (f, g);
+                for j in c + 1..n {
+                    let (u, v) = (a[c * n + j], b[c * n + j]);
+                    a[i * n + j] -= if complex { f * u - g * v } else { f * u };
+                    b[i * n + j] -= f * v + g * u;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn panels_do_not_change_the_bits_of_the_factors() {
+        // Sizes with one panel, and with several and a rest.
+        for n in [1, 37, SMALL, SMALL + 9, SMALL + 2 * PANEL + STRIP] {
+            for complex in [false, true] {
+                let entry = |k: usize, part: u64| {
+                    let seed = 2 * k as u64 + part;
+                    sign(seed) * (1.0 + (seed.wrapping_mul(2_654_435_761) % 1000) as f64)
+                };
+                let mut a = (0..n * n).map(|k| entry(k, 0)).collect::<Vec<_>>();
+                let mut b = (0..n * n)
+                    .map(|k| if complex { entry(k, 1) } else { 0.0 })
+                    .collect::<Vec<_>>();
+                let (mut x, mut y) = (a.clone(), b.clone());
+                let (mut order, mut expected) = ([0, 1].map(|_| (0..n).collect::<Vec<_>>())).into();
+                assert!(if complex {
+                    factorise([&mut a, &mut b], &mut order)
+                } else {
+                    factorise([&mut a], &mut order)
+                });
+                plain(&mut x, &mut y, &mut expected, complex);
+                assert!(order == expected && a == x && (!complex || b == y), "{n}");
             }
         }
     }
