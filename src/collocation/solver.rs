@@ -657,15 +657,61 @@ fn factorise_long(a: &mut [Complex], order: &mut [usize]) -> bool {
 }
 
 /// `x[row] -= factor x[other]` for rows of `count` numbers.
+#[inline(always)]
 fn eliminate(x: &mut [f64], row: usize, other: usize, count: usize, factor: f64) {
-    if factor != 0.0 {
-        for k in 0..count {
-            x[row * count + k] -= factor * x[other * count + k];
-        }
+    if factor == 0.0 {
+        return;
+    }
+    let (low, high) = x.split_at_mut(row.max(other) * count);
+    let low = &mut low[row.min(other) * count..][..count];
+    let high = &mut high[..count];
+    let (target, from) = if row > other { (high, low) } else { (low, high) };
+    for (value, other) in target.iter_mut().zip(from) {
+        *value -= factor * *other;
     }
 }
 
+/// `x[row] -= (f + i g) x[other]` for rows of `count` complex numbers.
+#[inline(always)]
+fn eliminate_complex(
+    [x, y]: [&mut [f64]; 2],
+    row: usize,
+    other: usize,
+    count: usize,
+    (f, g): (f64, f64),
+) {
+    if f == 0.0 && g == 0.0 {
+        return;
+    }
+    let (start, first, last) = (row * count, row.min(other), row.max(other));
+    let (x_low, x_high) = x.split_at_mut(last * count);
+    let (y_low, y_high) = y.split_at_mut(last * count);
+    let (x_low, y_low) = (&mut x_low[first * count..], &mut y_low[first * count..]);
+    let (target, from) = if start == last * count {
+        ((x_high, y_high), (x_low, y_low))
+    } else {
+        ((x_low, y_low), (x_high, y_high))
+    };
+    let (x, y) = (&mut target.0[..count], &mut target.1[..count]);
+    let (u, v) = (&from.0[..count], &from.1[..count]);
+    for k in 0..count {
+        x[k] -= f * u[k] - g * v[k];
+        y[k] -= f * v[k] + g * u[k];
+    }
+}
+
+/// Rows of a length known to the compiler are several times faster: the errors
+/// have always the same number of columns.
 fn substitute_real(a: &[f64], n: usize, x: &mut [f64], count: usize) {
+    if count == 2 * PROBES {
+        substitute_real_rows(a, n, x, 2 * PROBES);
+    } else {
+        substitute_real_rows(a, n, x, count);
+    }
+}
+
+#[inline(always)]
+fn substitute_real_rows(a: &[f64], n: usize, x: &mut [f64], count: usize) {
     for i in 0..n {
         for j in 0..i {
             eliminate(x, i, j, count, a[i * n + j]);
@@ -681,28 +727,34 @@ fn substitute_real(a: &[f64], n: usize, x: &mut [f64], count: usize) {
     }
 }
 
+/// See [`substitute_real`].
 fn substitute_complex(a: &[f64], b: &[f64], n: usize, x: &mut [f64], y: &mut [f64], count: usize) {
-    let subtract = |x: &mut [f64], y: &mut [f64], i: usize, j: usize| {
-        let (f, g) = (a[i * n + j], b[i * n + j]);
-        if f == 0.0 && g == 0.0 {
-            return;
-        }
-        for k in 0..count {
-            let (u, v) = (x[j * count + k], y[j * count + k]);
-            x[i * count + k] -= f * u - g * v;
-            y[i * count + k] -= f * v + g * u;
-        }
-    };
+    if count == 2 * PROBES {
+        substitute_complex_rows([a, b], n, x, y, 2 * PROBES);
+    } else {
+        substitute_complex_rows([a, b], n, x, y, count);
+    }
+}
+
+#[inline(always)]
+fn substitute_complex_rows(
+    [a, b]: [&[f64]; 2],
+    n: usize,
+    x: &mut [f64],
+    y: &mut [f64],
+    count: usize,
+) {
+    let entry = |i: usize, j: usize| (a[i * n + j], b[i * n + j]);
     for i in 0..n {
         for j in 0..i {
-            subtract(x, y, i, j);
+            eliminate_complex([&mut *x, &mut *y], i, j, count, entry(i, j));
         }
     }
     for i in (0..n).rev() {
         for j in i + 1..n {
-            subtract(x, y, i, j);
+            eliminate_complex([&mut *x, &mut *y], i, j, count, entry(i, j));
         }
-        let (p, q) = (a[i * n + i], b[i * n + i]);
+        let (p, q) = entry(i, i);
         let norm = p * p + q * q;
         let (p, q) = (p / norm, -q / norm);
         for k in i * count..(i + 1) * count {

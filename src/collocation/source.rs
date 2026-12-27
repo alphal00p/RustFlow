@@ -588,6 +588,7 @@ fn zeros(polynomials: impl IntoIterator<Item = OnLine>) -> Option<Vec<(Rational,
         symbolica::prelude::Rational::from((whole(numerator), whole(denominator)))
     };
     let mut result = Vec::new();
+    let mut known = crate::algebraic::KnownZeros::default();
     for polynomial in polynomials {
         let line = polynomial
             .into_iter()
@@ -596,7 +597,7 @@ fn zeros(polynomials: impl IntoIterator<Item = OnLine>) -> Option<Vec<(Rational,
         if line.iter().all(|c| c.0.is_zero() && c.1.is_zero()) {
             continue;
         }
-        let zeros = crate::algebraic::line_zeros(line)?;
+        let zeros = crate::algebraic::line_zeros(line, &mut known)?;
         result.extend(zeros.iter().map(|z| (rational(&z.0), rational(&z.1))));
     }
     Some(result)

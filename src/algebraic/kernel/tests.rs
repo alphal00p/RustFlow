@@ -2657,3 +2657,43 @@ fn approximate_zeros_keep_their_distances_from_the_segment() {
     ];
     check(&near, rational(1, 1), false, "near");
 }
+
+#[cfg(feature = "native")]
+#[test]
+fn close_zeros_of_an_irreducible_polynomial_rebuild_it() {
+    use super::singular::{KnownZeros, line_zeros};
+    // (x^3 + x - 1/3)^2 + (x + 1)/10^k: pairs of zeros at about 10^(-k/2).
+    for k in [20_u32, 60, 200] {
+        let small = &Rational::one() / &Rational::from(10_i64).pow(u64::from(k));
+        let cube = [(-1, 3), (1, 1), (0, 1), (1, 1)].map(Rational::from);
+        let mut line = vec![(Rational::zero(), Rational::zero()); 7];
+        for (i, a) in cube.iter().enumerate() {
+            for (j, b) in cube.iter().enumerate() {
+                line[i + j].0 = &line[i + j].0 + &(a * b);
+            }
+        }
+        for coefficient in &mut line[..2] {
+            coefficient.0 = &coefficient.0 + &small;
+        }
+        let mut known = KnownZeros::default();
+        let zeros = line_zeros(line.clone(), &mut known).unwrap();
+        assert_eq!(line_zeros(line.clone(), &mut known).unwrap(), zeros);
+        assert_eq!((zeros.len(), known.len()), (6, 1), "{k}");
+        let p = Precision { bits: 1200 };
+        let value = |x: &(Rational, Rational)| Ring::rational(p, &x.0, &x.1);
+        let mut product = vec![p.i(1)];
+        for zero in &zeros {
+            let zero = value(zero);
+            let mut next = vec![p.zero(); product.len() + 1];
+            for (i, c) in product.iter().enumerate() {
+                next[i + 1] = p.add(&next[i + 1], c);
+                next[i] = p.sub(&next[i], &p.mul(c, &zero));
+            }
+            product = next;
+        }
+        let bound = p.tolerance(k + 15);
+        for (found, wanted) in product.iter().zip(&line) {
+            assert!(p.norm(&p.sub(found, &value(wanted))) < bound, "{k}");
+        }
+    }
+}

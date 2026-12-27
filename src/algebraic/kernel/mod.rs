@@ -65,7 +65,7 @@ pub use general::{
 use series::*;
 use singular::*;
 #[cfg(feature = "native")]
-pub(crate) use singular::{line_zeros, segment_zeros};
+pub(crate) use singular::{KnownZeros, line_zeros, segment_zeros};
 
 /// Largest fraction of the distance to the nearest singular point covered by
 /// one chart. Smaller steps need fewer Taylor orders; one quarter is close to

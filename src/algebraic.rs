@@ -44,7 +44,7 @@ pub use kernel::{
     KernelSolution, PathPrescription, PlannedCrossing, PlannedPath, SideRule,
 };
 #[cfg(feature = "native")]
-pub(crate) use kernel::{line_zeros, segment_zeros};
+pub(crate) use kernel::{KnownZeros, line_zeros, segment_zeros};
 use std::collections::{BTreeMap, BTreeSet};
 use symbolica::prelude::*;
 

@@ -678,6 +678,35 @@ fn binary64_zeros(line: &[Gaussian]) -> Option<Vec<(Gaussian, f64)>> {
 /// The zeros of [`approximate_zeros`]; with `isolated` those whose disks are small
 /// next to their distances from each other instead of from the segment.
 fn aberth_zeros(line: &[Gaussian], isolated: bool) -> Option<Vec<(Gaussian, f64)>> {
+    // Also when any of them is not a number.
+    let small = |zero: &Approximation| {
+        zero.radius
+            <= if isolated {
+                1e-3 * zero.nearest
+            } else {
+                DISTANCE_ACCURACY * zero.distance
+            }
+    };
+    let zeros = binary64_iteration(line)?;
+    zeros
+        .iter()
+        .all(small)
+        .then(|| zeros.into_iter().map(|z| (z.zero, z.radius)).collect())
+}
+
+/// A number next to a zero of a polynomial.
+struct Approximation {
+    zero: Gaussian,
+    /// Radius of its disk, see [`approximate_zeros`].
+    radius: f64,
+    /// Its distance from the closest other one.
+    nearest: f64,
+    /// Its distance from the segment `[0, 1]`.
+    distance: f64,
+}
+
+/// Aberth's iteration in binary64 arithmetic, whatever its disks are.
+fn binary64_iteration(line: &[Gaussian]) -> Option<Vec<Approximation>> {
     type Pair = (f64, f64);
     let add = |a: Pair, b: Pair| (a.0 + b.0, a.1 + b.1);
     let sub = |a: Pair, b: Pair| (a.0 - b.0, a.1 - b.1);
@@ -794,24 +823,84 @@ fn aberth_zeros(line: &[Gaussian], isolated: bool) -> Option<Vec<(Gaussian, f64)
         let zero = p.round(&zero);
         let (re, im) = (zero.re.to_f64(), zero.im.to_f64());
         let distance = (re - re.clamp(0.0, 1.0)).hypot(im);
-        // Also when any of them is not a number.
-        #[allow(clippy::neg_cmp_op_on_partial_ord)]
-        let small = if isolated {
-            let nearest = (0..degree)
-                .filter(|&j| j != i)
-                .map(|j| modulus(sub(zeros[i], zeros[j])))
-                .fold(f64::INFINITY, f64::min);
-            radius <= 1e-3 * nearest * unit
-        } else {
-            radius <= DISTANCE_ACCURACY * distance
-        };
-        if !small {
-            return None;
-        }
+        let nearest = (0..degree)
+            .filter(|&j| j != i)
+            .map(|j| modulus(sub(zeros[i], zeros[j])))
+            .fold(f64::INFINITY, f64::min);
+        let nearest = nearest * unit;
         let zero = (zero.re.try_to_rational()?, zero.im.try_to_rational()?);
-        result.push((zero, radius));
+        result.push(Approximation {
+            zero,
+            radius,
+            nearest,
+            distance,
+        });
     }
     Some(result)
+}
+
+/// The zeros of a polynomial without repeated ones by Aberth's iteration at `bits`
+/// from the numbers that binary64 arithmetic reaches, `None` unless the disks of
+/// [`approximate_zeros`] prove every zero to a third of the bits of its distance from
+/// the closest other one.
+#[cfg(feature = "native")]
+fn long_zeros(line: &[Gaussian], bits: u32) -> Option<Vec<C>> {
+    let p = Precision { bits };
+    let a = to_complex(p, line);
+    let degree = a.len() - 1;
+    let mut zeros = binary64_iteration(line)?
+        .iter()
+        .map(|z| Ring::rational(p, &z.zero.0, &z.zero.1))
+        .collect::<Vec<C>>();
+    let one = p.i(1);
+    let power = |n: u32| p.powi(&p.i(2), -i64::from(n)).re;
+    let (unit, small) = (power(bits), power(bits / 3));
+    for _ in 0..60 {
+        let mut proved = true;
+        for i in 0..degree {
+            let z = zeros[i].clone();
+            let distances = (0..degree)
+                .filter(|&j| j != i)
+                .map(|j| p.sub(&z, &zeros[j]))
+                .collect::<Vec<_>>();
+            if distances.iter().any(|d| *d == p.zero()) {
+                return None;
+            }
+            let length = p.norm(&z);
+            let (mut value, mut slope, mut size) = (p.zero(), p.zero(), p.real(0));
+            for coefficient in a.iter().rev() {
+                slope = p.add(&p.mul(&slope, &z), &value);
+                value = p.add(&p.mul(&value, &z), coefficient);
+                size = size * &length + p.norm(coefficient);
+            }
+            let moduli = distances.iter().map(|d| p.norm(d)).collect::<Vec<_>>();
+            let mut radius = p.norm(&value) + size * &unit * p.real(16 * degree as i64);
+            radius = radius * p.real(degree as i64) / p.norm(&a[degree]);
+            for modulus in &moduli {
+                radius /= modulus;
+            }
+            let nearest = moduli
+                .into_iter()
+                .reduce(|a, b| if a < b { a } else { b })?;
+            if radius <= nearest * &small {
+                continue;
+            }
+            proved = false;
+            let attraction = distances
+                .iter()
+                .fold(p.zero(), |sum, d| p.add(&sum, &p.div(&one, d)));
+            // p / (p' - p sum 1 / (z - z_j))
+            let below = p.sub(&slope, &p.mul(&value, &attraction));
+            if below == p.zero() {
+                return None;
+            }
+            zeros[i] = p.sub(&z, &p.div(&value, &below));
+        }
+        if proved {
+            return Some(zeros);
+        }
+    }
+    None
 }
 
 impl Singularities {
@@ -970,11 +1059,16 @@ pub(crate) fn segment_zeros(
     Ok(Singularities::of_lines(surface, std::iter::once(line), true, context)?.points)
 }
 
+/// Zeros of irreducible factors by their coefficients.
+#[cfg(feature = "native")]
+pub(crate) type KnownZeros = std::collections::HashMap<Vec<Gaussian>, Vec<Gaussian>>;
+
 /// The zeros of one polynomial from its exact coefficients of ascending powers,
 /// every zero once, those near the segment `[0, 1]` to several hundred bits; zeros
 /// on the segment are allowed. `None` if the root finder does not resolve them.
+/// Factors that several polynomials share are solved once: `known` keeps them.
 #[cfg(feature = "native")]
-pub(crate) fn line_zeros(line: Vec<Gaussian>) -> Option<Vec<Gaussian>> {
+pub(crate) fn line_zeros(line: Vec<Gaussian>, known: &mut KnownZeros) -> Option<Vec<Gaussian>> {
     let line = trim(line);
     if line.len() < 2 {
         return Some(Vec::new());
@@ -993,12 +1087,6 @@ pub(crate) fn line_zeros(line: Vec<Gaussian>) -> Option<Vec<Gaussian>> {
             .into_iter()
             .map(|zero| Some((zero.re.try_to_rational()?, zero.im.try_to_rational()?)))
             .collect::<Option<Vec<_>>>()
-    };
-    let far = |zeros: &Vec<C>| {
-        zeros.iter().all(|zero| {
-            let (re, im) = (zero.re.to_f64(), zero.im.to_f64());
-            (re - re.clamp(0.0, 1.0)).hypot(im) > 1e-6
-        })
     };
     // Simple zeros far enough from each other: Newton's iteration does the rest.
     let refined = |line: &[Gaussian]| {
@@ -1019,22 +1107,30 @@ pub(crate) fn line_zeros(line: Vec<Gaussian>) -> Option<Vec<Gaussian>> {
         if factor.len() == 2 {
             let zero = quotient_of(&factor[0], &factor[1]);
             result.push((-zero.0, -zero.1));
-        } else if let Some(zeros) = binary64_zeros(&factor) {
-            result.extend(zeros.into_iter().map(|(zero, _)| zero));
+            continue;
+        }
+        if let Some(zeros) = known.get(&factor) {
+            result.extend_from_slice(zeros);
+            continue;
+        }
+        let zeros = if let Some(zeros) = binary64_zeros(&factor) {
+            zeros.into_iter().map(|(zero, _)| zero).collect()
         } else if let Some(zeros) = refined(&factor) {
-            result.extend(zeros);
+            zeros
         } else {
             // Two zeros close to each other next to the segment need many bits.
-            let zeros = solved(&factor, variable, 128)
-                .ok()
-                .filter(far)
+            let zeros = [512, 1024, 2048]
+                .into_iter()
+                .find_map(|bits| long_zeros(&factor, bits))
                 .or_else(|| {
                     [512, 1024, 2048]
                         .into_iter()
                         .find_map(|bits| solved(&factor, variable, bits).ok())
                 })?;
-            result.extend(exact(zeros)?);
-        }
+            exact(zeros)?
+        };
+        result.extend_from_slice(&zeros);
+        known.insert(factor, zeros);
     }
     Some(result)
 }
