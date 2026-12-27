@@ -37,7 +37,8 @@ pub enum Shortfall {
 /// the arithmetic next to the largest one is judged on that resolution instead.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CollocationReport {
-    /// Samples of the matrix that were taken.
+    /// Samples of the matrix that were taken, without the test of the start for a
+    /// pole.
     pub samples: usize,
     /// Cells of the way.
     pub cells: usize,
@@ -369,6 +370,33 @@ fn worse(a: f64, b: f64) -> f64 {
 impl Run<'_> {
     fn resolution(&self) -> f64 {
         super::arithmetic::scaled(1.0, -(self.bits as i32))
+    }
+
+    /// Refuse a pole of the matrix at the start of the way: start values cannot
+    /// tell the solutions there apart. Costs a sample unless the source knows
+    /// that there is none.
+    fn regular_start(&mut self) -> Result<()> {
+        let start = Rational::new();
+        if let Some(zeros) = &self.zeros
+            && zeros.iter().all(|zero| distance(&start, zero) > 1e-30)
+        {
+            return Ok(());
+        }
+        let entries = self.connection.pattern().entries().len();
+        let lanes = self.plan.lanes.values.len();
+        let reports = self.connection.sample_many(
+            std::slice::from_ref(&start),
+            self.bits,
+            1,
+            self.context,
+            &mut [SampleValues::new(entries, lanes, self.bits)?],
+        )?;
+        if reports.iter().any(|report| report.pole) {
+            return Err(Error::Unsupported(
+                "the matrix has a pole at the start of the way, x = 0: the start values do not determine the solution".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Samples at `points`, or next to those at which the matrix has a pole.
@@ -961,6 +989,9 @@ pub(super) fn transport_with(
         },
         tested: 0,
     };
+    if connection.points().is_none() {
+        run.regular_start()?;
+    }
     let mut state = start
         .values
         .iter()

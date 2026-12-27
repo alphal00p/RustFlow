@@ -216,7 +216,8 @@ pub trait LineConnection: Sync {
 
     /// Write every entry of the pattern in every lane at `x`, accurate to
     /// `bits` bits relative to its own size as far as the supplier can. The
-    /// result must depend on `x` and `bits` only. A pole at `x`, which a false
+    /// result must depend on `x` and `bits` only. The transport also asks for
+    /// `x = 0`, unless [`Self::denominator_zeros`] shows that it is regular. A pole at `x`, which a false
     /// pole can have anywhere, is reported and not an error.
     fn sample(&self, x: &Rational, bits: u32, out: &mut SampleValues) -> Result<SampleReport>;
 

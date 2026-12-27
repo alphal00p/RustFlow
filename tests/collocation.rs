@@ -898,7 +898,8 @@ impl LineConnection for GroupedLine<'_> {
 #[test]
 fn every_division_of_the_points_gives_the_same_bits() {
     // Expected: the same bits for groups of 1, 3 and 8 as from single samples,
-    // one call for the first level, and one of one point for a pole at a node.
+    // one call for the start, one for the first level, and one of one point for a
+    // pole at a node.
     let system = &systems()[3];
     let lanes = lanes(3);
     let good = system.source(system.walls());
@@ -923,8 +924,10 @@ fn every_division_of_the_points_gives_the_same_bits() {
             assert_eq!(result.boundary.errors, single.boundary.errors);
             assert_eq!(result.report, single.report);
             let calls = grouped.calls.into_inner().unwrap();
-            assert_eq!(calls[0], first.len());
-            assert_eq!(calls.get(1) == Some(&1), pole.is_some());
+            // The test of the start for a pole comes first.
+            assert_eq!(calls[0], 1);
+            assert_eq!(calls[1], first.len());
+            assert_eq!(calls.get(2) == Some(&1), pole.is_some());
         }
     }
 }
@@ -1441,4 +1444,10 @@ fn refused_at(pole: i64, equation: &str, value: f64) {
 fn a_pole_at_the_end_of_the_way_is_refused() {
     // The solution vanishes at x = 1, however small the residue is.
     refused_at(1, "-1/10^9/(1-x)", 1.0);
+}
+
+#[test]
+fn a_pole_at_the_start_of_the_way_is_refused() {
+    // All solutions C x start with 0.
+    refused_at(0, "1/x", 0.0);
 }

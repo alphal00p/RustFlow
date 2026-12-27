@@ -130,7 +130,7 @@ value on two segments; on the third the difference was within the variation of t
 A wall *on* the way must be declared; one next to it can cost more samples declared than
 not, because the way is divided there.
 
-A way on which the matrix has a pole at its end is refused, also where the solution is
+A way on which the matrix has a pole at its start or end is refused, also where the solution is
 regular there. Do not use it to start or end at a singular point, to go around a branch point (choose
 complex points and one call for every line), for Laurent coefficients in epsilon (take
 several values as lanes), where a proof of the error is needed, or beyond 1024 bits.

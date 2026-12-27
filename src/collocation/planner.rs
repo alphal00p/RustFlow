@@ -116,8 +116,9 @@ impl CollocationPlan {
 
     /// The points of the line at which the transport takes its first samples,
     /// for suppliers that compute them in advance. `extra` more for every cell
-    /// are those that it adds next if the first are not enough. A supplier with
-    /// stored points uses its own.
+    /// are those that it adds next if the first are not enough. The start `x = 0`,
+    /// which is tested for a pole, is not among them. A supplier with stored points
+    /// uses its own.
     pub fn points(&self, extra: usize) -> Vec<Rational> {
         self.cells
             .iter()
