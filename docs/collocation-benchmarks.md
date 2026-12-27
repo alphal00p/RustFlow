@@ -14,6 +14,27 @@ does not count, or as stated.
 lack of precision. The error estimates differ in kind: `AlgebraicKernel` propagates bounds,
 the collocation estimates.
 
+**The tables below are from before the test of the zeros of denominators, the eight
+probes with random weights and the factorisation in panels.** Measured again with
+these, one value of epsilon, 20 digits for the first six rows and 16 for the others:
+
+| System | Samples before | now | Time before | now |
+|---|---:|---:|---:|---:|
+| synthetic, no false pole | 34 | 35 | 0.009 s | 0.011 s |
+| synthetic, 12 false poles | 34 | 36 | 0.011 s | 0.016 s |
+| synthetic, 36 false poles | 41 | 44 | 0.025 s | 3.1 s |
+| synthetic, 52 false poles | 69 | 87 | 0.032 s | 5.5 s |
+| 12 integrals | 47 | 43 | 0.030 s | 0.21 s |
+| 27 integrals | 43 | 45 | 0.043 s | 0.45 s |
+| 447 integrals, top, 999 to 1002 GeV | 23 | 23 | 1.42 s | 1.23 s |
+| 447 integrals, top, corner | 28 | 57 | 3.19 s | 6.1 s |
+| 447 integrals, bottom, corner | 92 | 95 | 19.7 s | 10.9 s |
+
+So for the systems of 12 and 27 integrals the collocation is no longer faster than
+`AlgebraicKernel`. With 36 and 52 false poles the time goes into the zeros of one
+irreducible denominator of that degree. In the top corner the first pass just misses the
+target and is repeated.
+
 ## Systems in one variable
 
 Loaded machine, one core, 20 digits, one value of epsilon:
@@ -30,8 +51,8 @@ Loaded machine, one core, 20 digits, one value of epsilon:
 (a) Another process at another time; the collocation then took 0.017 s. (b) The same,
 median of one.
 
-For the 27 integrals the gain over the fastest engine that existed, `AlgebraicKernel`, is
-a factor of 2.5. In twelve runs (one core each, medians of 5 or 15) the collocation
+For the 27 integrals the gain over the fastest engine that existed, `AlgebraicKernel`, was
+a factor of 2.5 in this version. In twelve runs (one core each, medians of 5 or 15) the collocation
 took 0.040 to 0.080 s; it stayed below 0.06 s in nine of them.
 
 The synthetic solutions are products of powers, mixed by polynomials, and known in

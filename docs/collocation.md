@@ -113,7 +113,10 @@ the place: most often a singular point is missing among the walls.
   samples and suppliers that do not give their zeros `denominator_zeros` in the report
   is `None`: then all singular points must be declared as walls. Essential singularities
   whose residue is hidden under the error of the solution times the matrix are not found
-  either.
+  either. A weak singular pair about as far from the way as the points are from each other
+  can be underestimated if its place on the way lies next to a point: among 28850 random
+  cases there was one, with a target reported as missed, a true error of `3.6e-7` and a
+  stated one of `6.4e-8`.
 
 ## When to use it
 
