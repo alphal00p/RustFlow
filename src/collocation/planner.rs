@@ -151,12 +151,18 @@ impl CollocationPlan {
     /// The points of the line at which the transport takes its first samples,
     /// for suppliers that compute them in advance. `extra` more for every cell
     /// are those that it adds next if the first are not enough. The start `x = 0`,
-    /// which is tested for a pole, is not among them. A supplier with stored points
-    /// uses its own.
+    /// which is tested for a pole, is not among them, and neither are those next to
+    /// zeros of denominators. A cell never takes more than `max_points` and
+    /// `check_points` together, so a larger `extra` gives no more. A supplier with
+    /// stored points uses its own.
     pub fn points(&self, extra: usize) -> Vec<Rational> {
+        let options = &self.options;
         self.cells
             .iter()
-            .flat_map(|c| free_points(&c.cell, c.points + self.options.check_points + extra))
+            .flat_map(|c| {
+                let count = c.points.saturating_add(extra).min(options.max_points);
+                free_points(&c.cell, count + options.check_points)
+            })
             .collect()
     }
 
