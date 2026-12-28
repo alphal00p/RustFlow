@@ -136,7 +136,7 @@ which all solutions are regular, see below.
 This costs samples only where the solution is smoother than its neighbours, mostly next to
 poles of the matrix that are not declared. A cell whose points do not show the growth is divided
 early, and a way on which this does not help is refused. The test is an estimate; what lies so
-close to the way that no point sees it is left to the test of the zeros below.
+close to the way that no point sees it is left to the rule for the zeros below.
 
 `value_test` in the report belongs to the written values only. With the option `repeat` the
 transport is solved a second time, with at least 60 % more points in every cell. This takes the
@@ -151,7 +151,8 @@ are always those of the first transport:
 | `TooFewPoints` | the source has stored points, and too few of them for a repeat; `target_met` is the same as without the option |
 | `NotTested` | no repeat was asked for, which is the default |
 
-A repeat says nothing about the growth of errors.
+A repeat says nothing about the growth of errors, and nothing about singular points that the
+points of both transports miss: both make the same mistake there.
 
 If the target is missed at the end although every cell was good by itself, the transport
 is repeated, at most twice, with more digits everywhere: as many as the errors of the cells
@@ -213,12 +214,17 @@ for, or the options allow too few points or cells.
   two cases.
 
 `ExplicitSource` gives the zeros of its denominators with their orders. A zero that is farther
-from the way than the points around it are from each other needs no test: the points show it.
-Next to every other one the transport takes 16 samples or more, at places in an interval of
-six times its distance from the way, and asks two questions.
+from the way than the points around it are from each other needs no such test: the points show it.
+Every other one is **refused with its place, with one exception**. What it changes can be small
+next to it and grow behind it, where a solution is small at the zero and large later, by any
+factor; neither the points nor a repeat with more points show that. So nothing is accepted
+because it is small: not a weak pole, and not a logarithm in the solutions next to a false pole.
+The cell is divided first if this can help.
 
-**Are all solutions regular there?** Then the points lose nothing, however large the matrix is
-and however it mixes the functions, and the pole is a false one.
+The exception is a false pole by itself: **all solutions are regular there, and no other zero
+that needs this test lies in the same cell.** Then the points lose nothing, however large the
+matrix is and however it mixes the functions. The transport takes 16 samples or more next to the
+zero, at places in an interval of six times its distance from the way.
 
 * The matrix without its small denominator is a polynomial through 14 of the places. The
   others test it: two, or more if the denominators vanish there with a higher order. Next to
@@ -226,41 +232,27 @@ and however it mixes the functions, and the pole is a false one.
   regular solution `y_0 + y_1 s + ...` obeys `(k - B_0) y_k = B_1 y_(k-1) + ... + B_k y_0`. If
   these equations have as many solutions as there are functions, all of them are regular. The
   test goes up to `k = 4`.
-* The numbers have errors, so that conditions hold up to a rest only. The change that the rest
-  can make behind the zero has to be below a hundredth of what a cell may add to the errors,
-  together for all zeros. It enters the errors, and is carried to the functions that follow and
-  to the next cells: there it can grow.
-* Another zero in the same gap between two points, or next to it, is taken into account with its
-  own factor, if it is known.
+* The numbers have errors, so that the conditions hold up to a rest only. **This is shown
+  numerically and not proved.** The rest is carried to the end of the way by itself, with all that
+  the equations make of it, and has to stay below `2^-40` of its share of the target there and
+  before. If it grows too much, the transport starts again with a lower limit, up to twice: the
+  samples get more bits, or the cell is divided. If this does not help, the way is refused with
+  the place, and the error says so if more cells could help: eight false poles at the distance
+  `1/1000` need 32 cells, and the default is 16. The rest enters the stated errors too.
 * Regular solutions next to a matrix with a pole of second or higher order are not recognised.
-  Six of twelve systems made for this were refused; other functions help, for which the
-  pole of the matrix is simple. The same holds for powers above the fourth.
+  The same holds for powers above the fourth. Other functions help, for which the pole of the
+  matrix is simple.
 
-**If not, what does it change?** To first order this is an integral over the pole, which
-follows from the same samples.
+If two or more such zeros lie in one cell, the cell is divided between them, and if this is not
+possible the way is refused with the places of all of them. A larger `max_cells` can help, and so
+can a way through complex points that stays farther from the zeros.
 
-* A pole whose change is below the same hundredth is treated in the same way, and nothing else is
-  asked about it.
-* A singular point that the errors of the solution do not explain is refused with its place.
-* What the equations leave next to a zero can also come from the errors of the solution, its
-  start values included, times the large matrix. Then the two cannot be told apart, and
-  the change that a singular point of this strength would make enters the errors, of this
-  function and of those that follow from it. More digits or better start values make them
-  smaller. The errors that come into a cell excite the same poles, and this is carried too.
-* If the matrix next to the zero is `M d / ((x - a)^2 + d^2)`, `y` is multiplied by `exp(pi M)` on
-  the way past it, and so are its errors. What is beyond first order is estimated by a sum of
-  moduli, without cancellations. It enters the errors if it is at most a tenth of what is
-  known already or of the target; for one function this is `pi |M|` below 0.1 to 0.2.
-  **Otherwise the errors are not known**: the cell is divided if this can help, and if not
-  the way is refused with the place of the zero.
-* Only one such zero is allowed in a cell, and none that is not regular next to it.
-* A pole that is not simple is refused, unless the cell can be divided until the points
-  show it.
+**Stored samples** cannot be asked for others next to a zero. `TabulatedSource::record` keeps the
+zeros of its source, if that knows them, and the transport refuses every one that is closer to
+the way than the stored points to each other.
 
 All this is an estimate and no proof. What stays hidden: a pole of higher order than its
-denominator shows, if its numerator vanishes at all places of the test; a singular point whose
-rest is cancelled by the error of the solution to many digits; essential singularities whose
-residue is below the error of the solution times the matrix.
+denominator shows, if its numerator vanishes at all places of the test.
 
 Farther zeros that can limit the rate of the cell are tested too, for the errors only: one
 sample where the defect is largest, a second one for a pair of conjugate zeros, whose
@@ -274,7 +266,7 @@ the distances, and the errors contain this.
 | Case | Mode |
 |---|---|
 | many values of epsilon at once | collocation |
-| many false poles, or false poles on the way | collocation |
+| many false poles, or false poles on the way that are not too close to each other | collocation |
 | the matrix is known only at points | collocation |
 | one value of epsilon, some hundred functions, a system that `AlgebraicKernel` accepts | `AlgebraicKernel`, 2.5 to 3.3 times as fast |
 | the same with some ten functions | either; the [measured times](collocation-benchmarks.md) differ in both directions |

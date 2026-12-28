@@ -212,7 +212,8 @@ fn resolved<T>(
 
 /// The matrix from exact equations: rational functions in one variable, or
 /// rational and algebraic functions in several variables and the parameter of
-/// the lanes. Its false poles need no declaration.
+/// the lanes. Its false poles need no declaration; a way close to several of them can be
+/// refused, see `docs/collocation.md`.
 #[derive(Clone, Debug)]
 pub struct ExplicitSource {
     identity: String,

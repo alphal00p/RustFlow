@@ -61,11 +61,11 @@
   whole way, from some tens of samples of the matrix. False poles of the matrix may lie on the way; true singular surfaces are
   given as walls and tested exactly. Several values of one parameter side by side; suppliers from exact rational and
   algebraic systems, functions and stored samples (`ConnectionSource`); error estimates, no bounds, from last coefficients,
-  defects and start values. Next to a zero of a denominator that the points do not resolve, samples of the matrix decide
-  whether all solutions are regular there; if not, what a singular point could change enters the errors, also if errors of
-  the solution or of the start values explain what is seen, and where these errors are not known the way is refused with the
-  place of the zero. `close_poles` in the report says whether this was tested, and no target counts as met if the zeros of the
-  denominators were not found. The errors of the start values of up to 64 functions are carried one by one. The stated error
+  defects and start values. A zero of a denominator that the points do not resolve is refused with its place, however small
+  the change next to it is, since the change can grow behind it. The exception is a false pole by itself in a cell, if samples
+  of the matrix next to it show (numerically, this is no proof) that all solutions are regular there. `close_poles` in the
+  report says whether the zeros were known and tested, and no target counts as met if the zeros of the denominators were not
+  found. The errors of the start values of up to 64 functions are carried one by one. The stated error
   belongs to the written value, provided the points resolve the true solution: `error_growth` says whether the growth of the
   equations between the points was tested, which needs a source with known denominators, and `require_tested_growth` refuses
   otherwise. `value_test` says whether the values were tested by a `repeat` with at least 60 % more points, an option that is

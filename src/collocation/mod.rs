@@ -226,9 +226,10 @@ pub trait LineConnection: Sync {
     }
 
     /// The zeros of all denominators of the matrix in the parameter `x`, real and
-    /// imaginary part, for all lanes. The transport takes samples next to each one
-    /// that lies closer to the way than the points around it, since a narrow
-    /// singular point between two points leaves no other trace. A zero at which an
+    /// imaginary part, for all lanes. The transport refuses each one that lies closer
+    /// to the way than the points around it, since a narrow singular point between two
+    /// points leaves no other trace, unless samples next to it show that all solutions
+    /// are regular there. A zero at which an
     /// entry can have a pole of order `m` has to be there `m` times, half an order from
     /// a root counted as one, and to many more digits than its distance from the way:
     /// both decide whether the samples show what the zero does. Zeros at which the
