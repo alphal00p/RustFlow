@@ -23,7 +23,7 @@
 //! **No check on one line can see a start value that is wrong in a way the
 //! equations allow.** Only a second start or a relation outside the equations can.
 use crate::{Error, Result, RunContext};
-use rug::{Complex, Float, Rational};
+use rug::{Complex, Float, Rational, ops::Pow};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 use symbolica::prelude::{Atom, Symbol};
@@ -151,11 +151,10 @@ impl LaneBoundary {
         values: Vec<Vec<Complex>>,
         digits: u32,
     ) -> Self {
-        let tolerance = 10_f64.powi(-(digits as i32));
-        let errors = values
-            .iter()
-            .map(|lane| lane.iter().map(|v| tolerance * modulus(v)).collect())
-            .collect();
+        let tolerance = Float::with_val(53, 10).pow(-(digits as i32));
+        let error = |value: &Complex| error_number(&(&tolerance * long_modulus(value)));
+        let errors = values.iter().map(|lane| lane.iter().map(error).collect());
+        let errors = errors.collect();
         Self {
             identity: source.identity().to_owned(),
             point,
@@ -168,7 +167,23 @@ impl LaneBoundary {
 
 /// Modulus of a complex number in binary64.
 fn modulus(value: &Complex) -> f64 {
-    Float::with_val(53, value.abs_ref()).to_f64()
+    long_modulus(value).to_f64()
+}
+
+/// Modulus of a complex number, also of one beyond the range of binary64.
+pub(crate) fn long_modulus(value: &Complex) -> Float {
+    Float::with_val(53, value.abs_ref())
+}
+
+/// An absolute error in binary64. One that is too small for these numbers becomes the
+/// smallest normal one, because zero would mean that the value is exact.
+pub(crate) fn error_number(error: &Float) -> f64 {
+    let number = error.to_f64();
+    if number < f64::MIN_POSITIVE && !error.is_zero() {
+        f64::MIN_POSITIVE
+    } else {
+        number
+    }
 }
 
 /// The equations of one basis of functions.

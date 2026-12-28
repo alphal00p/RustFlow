@@ -1530,7 +1530,7 @@ pub fn required_start_digits(
     let mut start = start.clone();
     for (values, errors) in start.values.iter().zip(&mut start.errors) {
         for (value, error) in values.iter().zip(errors) {
-            *error = 1e-20 * super::modulus(value);
+            *error = super::error_number(&(super::long_modulus(value) * 1e-20));
         }
     }
     let mut options = plan.options.clone();

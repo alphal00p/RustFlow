@@ -9,7 +9,9 @@ use super::program::Target;
 use super::record::Residue;
 use super::sample::{LaneRow, Word};
 use super::{ModularPoint, Random, SystemSource};
-use crate::collocation::{ConnectionSource, ExactPoint, LaneBoundary, LaneSet};
+use crate::collocation::{
+    ConnectionSource, ExactPoint, LaneBoundary, LaneSet, error_number, long_modulus as modulus,
+};
 use crate::{Error, Result};
 use rug::{Complex, Float};
 use symbolica::domains::{Ring, finite_field::Zp64};
@@ -48,13 +50,9 @@ impl StartReport {
 pub struct AllValues {
     /// `values[lane][function]`.
     pub values: Vec<Vec<Complex>>,
-    /// Absolute errors.
+    /// Absolute errors. Zero means exact: an error below the range of these numbers is
+    /// the smallest normal one.
     pub errors: Vec<Vec<f64>>,
-}
-
-/// Modulus, also of a number beyond the range of binary64.
-fn modulus(value: &Complex) -> Float {
-    Float::with_val(53, value.abs_ref())
 }
 
 /// The dependent function in one lane from the independent `values`, and the sum
@@ -140,7 +138,7 @@ impl SystemSource {
         let largest = violations.iter().copied().reduce(f64::max);
         let measured = largest.map(|error| -error.log10());
         let used = measured.map_or(f64::from(digits), |measured| measured.min(digits.into()));
-        let relative = 10_f64.powf(-used);
+        let relative = Float::with_val(53, -used).exp10();
         let chosen: Vec<Vec<Complex>> = values
             .iter()
             .map(|lane| independent.iter().map(|&f| lane[f].clone()).collect())
@@ -149,7 +147,7 @@ impl SystemSource {
             LaneBoundary::supplied(self, point.clone(), lanes.clone(), chosen, digits);
         for (errors, values) in boundary.errors.iter_mut().zip(&boundary.values) {
             for (error, value) in errors.iter_mut().zip(values) {
-                *error = relative * modulus(value).to_f64();
+                *error = error_number(&(&relative * modulus(value)));
             }
         }
         let report = StartReport {
@@ -199,7 +197,7 @@ impl SystemSource {
                             (value, rounding + error)
                         });
                         let (value, error) = sum(&rows[d], lane, known, bits);
-                        (value, error.to_f64())
+                        (value, error_number(&error))
                     }
                     (None, None) => return refuse("a function that the record does not know"),
                 };
