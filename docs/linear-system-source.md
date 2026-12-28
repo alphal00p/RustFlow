@@ -194,6 +194,15 @@ size. **What it finds out about its errors is an estimate and not a bound.**
   arithmetic modulo two primes says so; otherwise longer numbers are taken
   until 32 leading bits agree. If the longest do not suffice, the point is
   reported as a pole.
+* **The pivots of the two replays agree in 8 leading bits**, or longer numbers are
+  taken. If the numbers are so short that a pivot is nothing but noise, an entry can
+  come close to a limit that does not depend on the noise, and two replays agree in a
+  wrong number. Without this test `reduce_words` gave wrong numbers for single words
+  with 10 to 36 bits at a point of size `10^16`. Random systems at points of size `10^10` to
+  `10^19`: 936 of 51159 entries were wrong like this, and in all of them a pivot of the two
+  replays had no bit in common. In the 2276 lanes whose entries all agreed every
+  pivot agreed in 32 bits or more. Asked for alone, 2 % of the right entries are
+  computed once more than needed.
 * At the first of the three points one lane is compared with a replay in
   ordinary multi-precision numbers, which shares no arithmetic with the limbs.
 

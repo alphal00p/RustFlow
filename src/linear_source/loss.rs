@@ -15,12 +15,15 @@
 //! than the roundings of the row together, so that no accident of the digits hides
 //! anything. How far it lies from the value is the loss.
 //!
-//! There are three rules, and all entries, words and relations use them here:
+//! There are four rules, and all entries, words and relations use them here:
 //!
 //! * Agreement means 32 leading bits of a number that is not zero. Two zeros agree
 //!   in nothing.
 //! * An entry without this agreement is unknown. Either exact arithmetic with
 //!   residues shows that it is zero, or longer numbers are taken until it agrees.
+//! * The pivots of the two replays agree in 8 leading bits, or longer numbers are
+//!   taken. Where a pivot is nothing but noise the numbers can come close to a limit
+//!   that does not depend on the noise. Then both replays agree in a wrong entry.
 //! * What was found at other points serves to guess the lengths only.
 //!
 //! The loss is an estimate and no bound: a random number can be small by accident.
@@ -36,6 +39,8 @@ use std::collections::HashMap;
 
 /// Leading bits that have to agree before a difference tells the loss.
 const CONCLUSIVE: u32 = 32;
+/// Leading bits in which every pivot has to agree.
+const FIRM: u32 = 8;
 /// Bits kept beyond the loss, for a random number that is small by accident.
 const MARGIN: u32 = 20;
 /// Bits by which the loss may exceed the guess before the disturbed replay is
@@ -153,7 +158,8 @@ impl Plan<'_> {
                 (value, self.table(lengths.disturbed, true, &at))
             });
             let mut why = Unknown::Pivot(None);
-            if value.usable() && disturbed.usable() {
+            let usable = value.usable() && disturbed.usable();
+            if usable && value.has_pivots_of(&disturbed, FIRM) {
                 match self.loss(&value, &disturbed, &mut zeros) {
                     Err(entry) => why = entry,
                     Ok((loss, zero)) => {
@@ -168,7 +174,8 @@ impl Plan<'_> {
             if lengths.disturbed >= LONGEST {
                 return Err(why);
             }
-            lengths = lengths.longer(value.pivot.max(disturbed.pivot).min(bits_of(LONGEST)));
+            let pivot = value.pivots.lost.max(disturbed.pivots.lost);
+            lengths = lengths.longer(pivot.min(bits_of(LONGEST)));
         }
     }
 
@@ -238,7 +245,7 @@ impl Plan<'_> {
             limbs: table.limbs,
             loss,
             good: good(&table),
-            guess: loss.0.max(table.pivot),
+            guess: loss.0.max(table.pivots.lost),
             values: values.map(or_zero).collect(),
         })
     }

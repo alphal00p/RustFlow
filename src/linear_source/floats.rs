@@ -17,7 +17,7 @@ struct FloatEngine<'a> {
     largest: Option<i32>,
     /// State of the random numbers of a disturbed replay.
     random: Option<u64>,
-    kept: &'a mut dyn FnMut(usize, i32, Option<i32>),
+    kept: &'a mut dyn FnMut(usize, i32, &Float),
     out: &'a mut dyn FnMut(usize, usize, Float),
 }
 
@@ -66,7 +66,7 @@ impl Engine for FloatEngine<'_> {
 
     fn keep(&mut self, row: usize, at: usize, count: usize) {
         self.disturb(1..count + 2);
-        (self.kept)(row, self.largest.unwrap_or(0), self.work[1].get_exp());
+        (self.kept)(row, self.largest.unwrap_or(0), &self.work[1]);
         self.store[at] = Float::with_val(self.zero.prec(), self.work[1].recip_ref());
         for (stored, entry) in self.store[at + 1..]
             .iter_mut()
@@ -94,16 +94,16 @@ pub(crate) fn layout(program: &Program) -> Layout {
 /// state of random numbers, which must not be zero, every number of a row is
 /// disturbed.
 ///
-/// Every pivot row goes to `kept(row, largest, pivot)` with the exponents of its
-/// pivot and of the largest number that it has contained, and every entry of a
-/// target to `out(target, item, value)`.
+/// Every pivot row goes to `kept(row, largest, pivot)` with the exponent of the
+/// largest number that it has contained, and every entry of a target to
+/// `out(target, item, value)`.
 pub(crate) fn replay(
     program: &Program,
     layout: &Layout,
     numbers: &[Float],
     bits: u32,
     random: Option<u64>,
-    kept: &mut dyn FnMut(usize, i32, Option<i32>),
+    kept: &mut dyn FnMut(usize, i32, &Float),
     out: &mut dyn FnMut(usize, usize, Float),
 ) {
     let zero = Float::new(bits);

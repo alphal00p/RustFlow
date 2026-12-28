@@ -357,6 +357,18 @@ pub(crate) fn finish<V: Vector, const K: usize, const N: usize>(
     free.map(|free| free.map(|free| free as i32 - LIMB_BITS as i32))
 }
 
+/// Signed numbers of a finished row in units of their last place, right to about 50 bits.
+#[inline(always)]
+pub(crate) fn leading<const K: usize>(number: &[Lanes; K]) -> [f64; LANES] {
+    let limb = (1_u64 << LIMB_BITS) as f64;
+    let top = number[K - 1].0.map(|top| top as i64 as f64);
+    let lower = number[..K - 1].iter().rev();
+    // The first sums, at which leading zeros cancel, are exact.
+    lower.fold(top, |sum, x| {
+        std::array::from_fn(|l| sum[l] * limb + x.0[l] as f64)
+    })
+}
+
 /// Prepare the pivot `p` of a finished row: `out[..=K]` is `M` with `K` limbs
 /// below the point and one above, and `out[K + 1]` is `r` for
 /// `-2^(52 K) / p = M 2^(r RESCALE_BITS)`. Most pivots have `r = 0`. Returns the

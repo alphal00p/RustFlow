@@ -38,8 +38,8 @@ fn below(largest: i32, exponent: Option<i32>) -> u16 {
 /// Replays with one number of limbs.
 trait Length: Send + Sync {
     /// Replay with the lanes `8 group ..` of a few points, of which the first is
-    /// number `first` for `out`. All of them fit into one vector. The loss of the
-    /// smallest pivot of every point goes to `lost`.
+    /// number `first` for `out`. All of them fit into one vector. The pivots of
+    /// every point go to `pivots`.
     fn replay(
         &self,
         plan: &Plan,
@@ -47,7 +47,7 @@ trait Length: Send + Sync {
         first: usize,
         values: &[&Rounded],
         out: Output,
-        lost: &mut [u32],
+        pivots: &mut [Pivots],
     );
 }
 
@@ -69,12 +69,21 @@ pub(super) struct Plan<'a> {
     lengths: [[OnceLock<Box<dyn Length>>; MOST - FEWEST + 1]; 2],
 }
 
+/// The pivots of one replay at one point.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Pivots {
+    /// How many bits the smallest one lies below the largest number of its row.
+    pub lost: u32,
+    /// Numbers `p` and exponents `e` of `p 2^e`: all lanes of the first pivot, then
+    /// of the next.
+    pub all: Vec<(f64, i32)>,
+}
+
 /// All entries of one replay at one point.
 #[derive(Clone, Debug)]
 pub(super) struct Table {
     pub limbs: usize,
-    /// How many bits the smallest pivot lies below the largest number of its row.
-    pub pivot: u32,
+    pub pivots: Pivots,
     /// All lanes of the first entry, then of the next.
     pub values: Vec<Float>,
 }
@@ -83,7 +92,17 @@ impl Table {
     /// Whether every pivot has one good limb at least. If not, it vanishes, or the
     /// numbers are too short.
     pub(super) fn usable(&self) -> bool {
-        self.pivot <= bits_of(self.limbs - 1)
+        self.pivots.lost <= bits_of(self.limbs - 1)
+    }
+
+    /// Whether every pivot is the same in another replay to `bits` bits.
+    pub(super) fn has_pivots_of(&self, other: &Self, bits: u32) -> bool {
+        let most = 0.5_f64.powi(bits as i32);
+        let mut pairs = self.pivots.all.iter().zip(&other.pivots.all);
+        pairs.all(|(&(pivot, exponent), &(other, others))| {
+            let other = other * 2_f64.powi(others - exponent);
+            (other - pivot).abs() <= pivot.abs() * most
+        })
     }
 }
 
@@ -160,20 +179,26 @@ impl<'a> Plan<'a> {
         let size = self.entries() * self.lanes;
         let empty = Table {
             limbs,
-            pivot: 0,
+            pivots: Pivots::default(),
             values: vec![Float::new(LIMB_BITS); size],
         };
         let mut tables = vec![empty; values.len()];
-        let mut lost = vec![0; values.len()];
+        let none = Pivots {
+            lost: 0,
+            all: vec![(0.0, 0); self.program.pivots * self.lanes],
+        };
+        let mut pivots = vec![none; values.len()];
         let mut set = |point: usize, entry: usize, lane: usize, value: Float| {
             tables[point].values[entry * self.lanes + lane] = value;
         };
         if limbs > MOST {
-            for (point, (values, lost)) in values.iter().zip(&mut lost).enumerate() {
+            for (point, (values, pivots)) in values.iter().zip(&mut pivots).enumerate() {
                 for lane in 0..self.lanes {
                     let mut set = |entry: usize, value: Float| set(point, entry, lane, value);
-                    let pivot = self.replay_lane(limbs, disturbed, lane, values, &mut set);
-                    *lost = pivot.max(*lost);
+                    let mut keep = |row: usize, pivot| pivots.all[row * self.lanes + lane] = pivot;
+                    let lost =
+                        self.replay_lane(limbs, disturbed, lane, values, &mut keep, &mut set);
+                    pivots.lost = lost.max(pivots.lost);
                 }
             }
         } else {
@@ -193,14 +218,14 @@ impl<'a> Plan<'a> {
             for group in 0..self.lanes.div_ceil(LANES) {
                 let full = LANES * (group + 1) <= self.lanes;
                 let together = if full { 1 } else { self.points_together() };
-                let points = values.chunks(together).zip(lost.chunks_mut(together));
-                for (index, (values, lost)) in points.enumerate() {
-                    length.replay(self, group, index * together, values, &mut set, lost);
+                let points = values.chunks(together).zip(pivots.chunks_mut(together));
+                for (index, (values, pivots)) in points.enumerate() {
+                    length.replay(self, group, index * together, values, &mut set, pivots);
                 }
             }
         }
-        for (table, lost) in tables.iter_mut().zip(lost) {
-            table.pivot = lost;
+        for (table, pivots) in tables.iter_mut().zip(pivots) {
+            table.pivots = pivots;
         }
         tables
     }
@@ -211,14 +236,15 @@ impl<'a> Plan<'a> {
         tables.pop().expect("one table for every point")
     }
 
-    /// Replay one lane with ordinary numbers. Returns the loss of the smallest
-    /// pivot.
+    /// Replay one lane with ordinary numbers. Every pivot goes to `keep` with its row.
+    /// Returns the loss of the smallest one.
     fn replay_lane(
         &self,
         limbs: usize,
         disturbed: bool,
         lane: usize,
         values: &Rounded,
+        keep: &mut dyn FnMut(usize, (f64, i32)),
         out: &mut dyn FnMut(usize, Float),
     ) -> u32 {
         let layout = self
@@ -240,7 +266,10 @@ impl<'a> Plan<'a> {
             &numbers,
             bits,
             disturbed.then(|| seed(lane, true)),
-            &mut |_, largest, pivot| lost = lost.max(below(largest, pivot)),
+            &mut |row, largest, pivot| {
+                lost = lost.max(below(largest, pivot.get_exp()));
+                keep(row, pivot.to_f64_exp());
+            },
             &mut |target, item, value| out(first[target] + item, value),
         );
         lost.into()
@@ -249,9 +278,8 @@ impl<'a> Plan<'a> {
     /// One lane of a replay with ordinary numbers of `limbs` limbs.
     pub(super) fn second_opinion(&self, limbs: usize, lane: usize, at: &Rounded) -> Vec<Float> {
         let mut entries = vec![Float::new(LIMB_BITS); self.entries()];
-        self.replay_lane(limbs, false, lane, at, &mut |entry, value| {
-            entries[entry] = value;
-        });
+        let mut set = |entry: usize, value| entries[entry] = value;
+        self.replay_lane(limbs, false, lane, at, &mut |_, _| {}, &mut set);
         entries
     }
 
@@ -397,7 +425,7 @@ impl<const K: usize, const N: usize> Length for WithLimbs<K, N> {
         first: usize,
         values: &[&Rounded],
         out: Output,
-        lost: &mut [u32],
+        pivots: &mut [Pivots],
     ) {
         let mut pool = self.pool.lock().expect("no replay panics");
         let mine = pool.iter().position(|work| work.group == group);
@@ -439,11 +467,13 @@ impl<const K: usize, const N: usize> Length for WithLimbs<K, N> {
         });
         write(&mut workspace.numbers, values, place);
         replay(false, &mut workspace, &mut sink);
-        for (point, lost) in lost.iter_mut().enumerate() {
-            let lanes = point * count..(point + 1) * count;
-            let rows = workspace.space.lost.iter();
-            let worst = rows.flat_map(|row| &row[lanes.clone()]).max();
-            *lost = worst.map_or(0, |&worst| worst.into()).max(*lost);
+        let space = &workspace.space;
+        for (row, (lost, pivot)) in space.lost.iter().zip(&space.pivots).enumerate() {
+            for (l, lost) in lost.iter().enumerate().take(count * values.len()) {
+                let pivots = &mut pivots[l / count];
+                pivots.lost = pivots.lost.max((*lost).into());
+                pivots.all[row * plan.lanes + first_lane + l % count] = (pivot.0[l], pivot.1[l]);
+            }
         }
         self.pool.lock().expect("no replay panics").push(workspace);
     }

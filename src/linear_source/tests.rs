@@ -543,12 +543,18 @@ fn groups_threads_and_instructions_do_not_change_a_bit() {
             let values = lengths::rounded(&one.values(&xs[3]).unwrap(), limbs);
             [false, true].map(|disturbed| {
                 let table = one.plan.table(limbs, disturbed, &values);
-                (table.pivot, bits_of_all(&[table.values]))
+                (table.pivots, bits_of_all(&[table.values]))
             })
         });
         assert_eq!(fast, portable, "{limbs} limbs");
         assert_ne!(fast[0].1, fast[1].1, "nothing was disturbed");
     }
+    // Limbs and ordinary numbers name the same pivots.
+    let one = source.line(&line(&way), &lanes).unwrap();
+    let values = lengths::rounded(&one.values(&xs[3]).unwrap(), lengths::MOST + 1);
+    let limbs = one.plan.table(lengths::MOST, false, &values);
+    let floats = one.plan.table(lengths::MOST + 1, false, &values);
+    assert!(floats.has_pivots_of(&limbs, 45) && limbs.has_pivots_of(&floats, 45));
 }
 
 #[test]
@@ -1432,6 +1438,57 @@ fn no_error_is_above_the_stated_one_at_very_small_and_large_points() {
         }
     }
     assert!(largest > 2 * limbs::LIMB_BITS, "the examples lose little");
+}
+
+/// Every unknown of a random system as a word of its own at the point
+/// `10^power (a, b)`: how many entries have fewer bits than asked, for every number of `bits`.
+fn wrong_words(
+    (seed, unknowns): (u64, u32),
+    power: i32,
+    at: [(i32, i32); 2],
+    bits: &[u32],
+) -> Vec<usize> {
+    let example = random_system(seed, unknowns);
+    let wanted: Vec<u32> = (0..unknowns)
+        .filter(|unknown| !example.free.contains(unknown))
+        .collect();
+    let options = RecordOptions {
+        words: wanted.clone(),
+        ..Default::default()
+    };
+    let source = SystemSource::record(&example.system(), &options).unwrap();
+    let size = Rational::from(10).pow(power);
+    let at = at.map(|number| Rational::from(number) * &size);
+    let one = lanes(1, 2003);
+    let [x, y] = at.clone();
+    let words = wanted.iter().map(|&unknown| vec![(unknown, 1.into())]);
+    let words: Vec<_> = words.collect();
+    let exact = example.reduce(&[x, y, one.values[0].clone()], &words);
+    let wrong = |&bits: &u32| {
+        let mut wrong = 0;
+        for (&unknown, exact) in wanted.iter().zip(&exact) {
+            let word = Word(vec![(unknown, vec![1.into()])]);
+            let rows = source.reduce_words(&point(&at), &one, &[word], bits);
+            let values = rows.unwrap().remove(0).unwrap().values;
+            for (value, exact) in values.iter().zip(exact) {
+                let good = agreement(&value[0], &Float::with_val(bits + 60, exact));
+                wrong += usize::from(good < bits);
+            }
+        }
+        wrong
+    };
+    bits.iter().map(wrong).collect()
+}
+
+#[test]
+fn a_pivot_that_is_only_noise_is_seen() {
+    // At this point a replay of six limbs loses all its bits, and a pivot is noise. The
+    // entries then come close to a limit that does not depend on the noise, so two
+    // replays agree, in a wrong number. Every unknown is a word of its own here: no
+    // other entry gives a warning. Expected: longer numbers, and all requested bits.
+    // Without the comparison of the pivots 48 of 224 entries are wrong in both cases.
+    let wrong = wrong_words((3, 60), 16, [(-1, 1), (5, 3)], &[10, 30]);
+    assert_eq!(wrong, [0, 0]);
 }
 
 /// The functions `1 / x` and `1 + eps / x`: the second is `(x + eps)` times the

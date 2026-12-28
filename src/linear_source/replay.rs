@@ -1,6 +1,6 @@
 //! Replay of a recorded elimination with limbs.
 use super::limbs::{
-    self, HEADROOM, LANES, Lanes, NO_EXPONENT, Number, RESCALE_BITS, Vector,
+    self, HEADROOM, LANES, LIMB_BITS, Lanes, NO_EXPONENT, Number, RESCALE_BITS, Vector,
     products_between_carries,
 };
 use super::program::{Engine, Layout, Program};
@@ -14,6 +14,8 @@ pub(crate) struct Space<const K: usize, const N: usize> {
     /// Leading bits that every pivot lost: how far it lies below the largest
     /// number that its row has contained.
     pub lost: Vec<[u16; LANES]>,
+    /// Every pivot: numbers `p` and exponents `e` of `p 2^e`.
+    pub pivots: Vec<([f64; LANES], [i32; LANES])>,
     /// State of the random numbers of a disturbed replay, not zero.
     pub random: Lanes,
 }
@@ -26,6 +28,7 @@ impl<const K: usize, const N: usize> Space<K, N> {
             store: vec![[Lanes::default(); K]; size],
             place: vec![],
             lost: vec![[0; LANES]; pivots],
+            pivots: vec![Default::default(); pivots],
             random: Lanes([1; LANES]),
         }
     }
@@ -175,6 +178,9 @@ impl<V: Vector, S: Sink<N>, const K: usize, const N: usize, const D: bool> Engin
         let (prepared, entries) =
             space.store[at..at + Self::EXTRA + count].split_at_mut(Self::EXTRA);
         let shift = limbs::finish(self.v, &mut space.work[1..count + 2], &mut pivot, entries);
+        let exponent =
+            |l: usize| self.unit[l] - shift[l].unwrap_or(0) - LIMB_BITS as i32 * K as i32;
+        space.pivots[row] = (limbs::leading(&pivot[0]), std::array::from_fn(exponent));
         let prepared = &mut prepared.as_flattened_mut()[..K + 2];
         let zeros = limbs::reciprocal(self.v, &pivot[0], prepared);
         space.lost[row] = std::array::from_fn(|l| {
