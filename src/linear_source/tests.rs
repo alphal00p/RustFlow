@@ -279,9 +279,18 @@ fn good_bits(
     x: &Rational,
     values: &[Vec<Float>],
 ) -> u32 {
+    let exact = lanes.values.iter().map(|lane| example.matrix(way, x, lane));
+    worst_agreement(source, exact.collect(), values)
+}
+
+/// The same with the exact matrices of all lanes.
+fn worst_agreement(
+    source: &SystemSource,
+    exact: Vec<Vec<Vec<Rational>>>,
+    values: &[Vec<Float>],
+) -> u32 {
     let mut worst = u32::MAX;
-    for (l, lane) in lanes.values.iter().enumerate() {
-        let mut exact = example.matrix(way, x, lane);
+    for (l, mut exact) in exact.into_iter().enumerate() {
         for (&(row, column), value) in source.pattern.entries().iter().zip(values) {
             let exact = std::mem::take(&mut exact[row as usize][column as usize]);
             let exact = Float::with_val(2000, exact);
@@ -1382,6 +1391,47 @@ fn small_entries_are_as_good_as_others() {
         assert_eq!(report, SampleReport::default());
         assert!(good_bits(&example, &source, &way, &lanes, &x, &values) >= 160);
     }
+}
+
+#[test]
+fn no_error_is_above_the_stated_one_at_very_small_and_large_points() {
+    // Between 10^-15 and 10^19 many pivots lose more bits than a limb has, one after
+    // the other. Expected: samples with all requested bits, and replays that agree
+    // with the exact matrix to the bits that they state by themselves.
+    let systems = [triangle(4), random_system(0, 40), random_system(2, 60)];
+    let lanes = lanes(8, 2003);
+    let mut largest = 0;
+    for example in systems {
+        let source = example.record();
+        for power in [-15, -4, 9, 19] {
+            let size = Rational::from(10).pow(power);
+            for direction in [[(3, 5), (4, 7)], [(-5, 13), (-12, 11)]] {
+                let from = direction.map(|number| Rational::from(number) * &size);
+                let to = [Rational::from(&from[0] + 1), Rational::from(&from[1] + 2)];
+                let (way, x) = ([from, to], Rational::new());
+                let exact = |lane| example.matrix(&way, &x, lane);
+                let exact: Vec<_> = lanes.values.iter().map(exact).collect();
+                let on_line = source.line(&line(&way), &lanes).unwrap();
+                let at = on_line.values(&x).unwrap();
+                let unknown = vec![false; on_line.plan.entries() * lanes.values.len()];
+                for bits in [40, 160, 330] {
+                    let place = format!("10^{power} {direction:?}, {bits} bits");
+                    let (report, values) = sample(&source, &way, &lanes, &x, bits).unwrap();
+                    assert_eq!(report, SampleReport::default(), "{place}");
+                    let good = worst_agreement(&source, exact.clone(), &values);
+                    assert!(good >= bits, "{place}: {good} bits");
+                    let short = loss::Lengths::new(bits, 0);
+                    let replay = on_line.plan.settle(&at, &unknown, bits, short, None);
+                    let replay = replay.unwrap();
+                    let values: Vec<_> = replay.values.chunks(8).map(<[Float]>::to_vec).collect();
+                    let good = worst_agreement(&source, exact.clone(), &values);
+                    assert!(good >= replay.good, "{place}: {good}, not {}", replay.good);
+                    largest = largest.max(replay.loss.0);
+                }
+            }
+        }
+    }
+    assert!(largest > 2 * limbs::LIMB_BITS, "the examples lose little");
 }
 
 /// The functions `1 / x` and `1 + eps / x`: the second is `(x + eps)` times the

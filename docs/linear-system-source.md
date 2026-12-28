@@ -216,7 +216,16 @@ What sees them:
   target was met. The stated errors were too small in 10, by up to 15 times. The samples
   also have more bits than the target needs, `guard_digits`.
 * **In `reduce_words` and `all_values`, nothing.** They compute at one point. If a
-  number matters, compute it again with some tens of bits more and compare.
+  number matters, compute it again with at least 64 bits more and compare. Where the first
+  value is wrong, the second one is then computed with longer numbers, for every
+  miss below 84 bits. In 14461 words of random systems the loss was made too small on
+  purpose, by 21 to 60 bits, in every run. 565 of 34177 entries came out wrong by more
+  than two units of the last requested bit, and the run with 64 bits more showed
+  all of them. With 16 more, 114 stayed hidden: the length was the same and so were the bits.
+  Another `RecordOptions::seed` does not help. It gave the same bits in all 14461 cases,
+  because the random changes of a replay do not depend on it. `all_values` takes the
+  number of bits from the precision of the values in the boundary, so give it the
+  same values with a longer precision.
 
 The result depends on the line, `x`, `bits` and the set of lanes. The length follows
 the lane that loses most, so a lane that is asked for alone can have other last bits, beyond

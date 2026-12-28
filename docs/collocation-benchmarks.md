@@ -36,17 +36,23 @@ So for the systems of 12 and 27 integrals that version was no longer faster than
 irreducible denominator of that degree. In the top corner its first pass just missed the
 target and was repeated.
 
-**The present version has not been measured in full.** It has twelve error solutions, or one for
-every function up to 64, evaluates every place of the test of zeros once, solves shared factors
-of denominators once and has a faster method for close zeros. It takes 36, 39, 55 and 96 samples
-for the four synthetic systems, 51 and 45 for those of 12 and 27 integrals. Of these changes
-only twelve error solutions and the places taken once were in the one measurement of times that
-exists, next to the version of the tables below at the same load:
+**The present version has been measured on the small systems only.** It has twelve error solutions, or
+one for every function up to 64, evaluates every place of the test of zeros once, solves shared factors
+of denominators once and has a faster method for close zeros. One value of epsilon, 20 digits, one core, load
+above 300; the existing engines on the last two systems in the same process:
 
-| System | Version of the tables below | with twelve error solutions |
-|---|---:|---:|
-| 12 integrals | 0.058 s | 0.19 s |
-| 27 integrals | 0.082 s | 0.156 s |
+| System | Samples | Collocation, present version | `AlgebraicKernel` (10 guard digits) | `DifferentialSystem` (40) |
+|---|---:|---:|---:|---:|
+| synthetic, no false pole | 36 | 0.027 s | | |
+| synthetic, 12 false poles | 39 | 0.031 s | | |
+| synthetic, 36 false poles | 55 | 0.13 s | | |
+| synthetic, 52 false poles | 96 | 0.18 s | | |
+| 12 integrals | 51 | 0.23 s | 0.22 s | 6.0 s |
+| 27 integrals | 45 | 0.21 s | 0.12 s | 4.3 s |
+
+In another run the collocation took 0.019, 0.025, 0.080, 0.12, 0.13 and 0.19 s. So `AlgebraicKernel` is as fast
+or up to twice as fast here where no false pole lies on the way. With false poles it refuses, see below. The 447
+integrals have not been measured with the present version.
 
 The difference is the price of the test of zeros, which finds singular points between the
 samples, and of the error solutions, which keep errors from cancelling in the estimate.
