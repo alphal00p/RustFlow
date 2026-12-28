@@ -10,21 +10,11 @@
 //! and `N` is smooth up to the next singular point, which is far away in units of `r`; the
 //! factors of other zeros that are not go into `N` in the same way. A
 //! polynomial through a few places on the way therefore gives `N` next to `t_z` too: its
-//! first orders tell whether all solutions are regular there, see [`super::regular`], and
-//! the lowest one is what the zero does to the others,
-//!
-//! ```text
-//! A(x) = (alpha + beta t) / (r |t - t_z|^2) + smooth.
-//! ```
+//! first orders tell whether all solutions are regular there, see [`super::regular`].
 //!
 //! More places than the polynomial needs show a pole of higher order, or another zero close
-//! by. What they show counts like `alpha`.
-//!
-//! The change of a solution to first order follows from its integral, [`Influence`]. What
-//! the change of one function does to the next one at the same zero is taken to second
-//! order with all signs, and from there on from the moduli, see [`Close::beyond`].
+//! by.
 use super::SampleValues;
-use super::grid::Influence;
 use super::regular::{Expansion, POWERS, modulus};
 use rug::{Complex, Float, Rational};
 use std::collections::BTreeMap;
@@ -41,31 +31,6 @@ const SIMPLE: f64 = 1e-8;
 const MORE_BITS: u32 = 64;
 /// Zeros closer than this many units `r` to the zero get a factor of their own.
 const BESIDE: f64 = 1e6;
-/// Terms of a series before it counts as endless.
-const LONGEST_SERIES: usize = 2000;
-
-type Pair64 = (f64, f64);
-
-/// A sum that keeps a failure visible.
-pub(super) fn add(sum: &mut f64, more: f64) {
-    *sum += more;
-    if sum.is_nan() {
-        *sum = f64::INFINITY;
-    }
-}
-
-fn size(value: Pair64) -> f64 {
-    value.0.hypot(value.1)
-}
-
-/// `alpha`, `beta` and what the places of the check show of something else, for a function
-/// or for an entry of the matrix.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Parts {
-    pub(super) alpha: Pair64,
-    pub(super) beta: Pair64,
-    pub(super) rest: f64,
-}
 
 /// See the module.
 pub(super) struct Close {
@@ -78,15 +43,6 @@ pub(super) struct Close {
     others: Vec<(Rational, Rational)>,
     /// Where the matrix is taken: those of the polynomial, then those of the check.
     pub(super) places: Vec<Rational>,
-    /// To first order `alpha` adds `arc alpha`, `beta` adds `slope beta`.
-    arc: f64,
-    slope: f64,
-    /// The same with moduli, over the parts of the cell.
-    arcs: f64,
-    slopes: f64,
-    /// The same for an error of `N` at the zero, and its factor for `beta`.
-    either: f64,
-    flat: f64,
     /// Distance of the points around the zero over `r`.
     pub(super) gap: f64,
 }
@@ -103,7 +59,6 @@ pub(super) struct Place<'a> {
     /// The ends of the cell, and the points around the zero.
     pub(super) ends: [&'a Rational; 2],
     pub(super) around: [&'a Rational; 2],
-    pub(super) influence: &'a Influence,
 }
 
 impl Close {
@@ -145,25 +100,11 @@ impl Close {
         let is_check = |i: &usize| (0..checks).any(|c| (2 * c + 1) * count / (2 * checks) == *i);
         let fitted = (0..count).filter(|i| !is_check(i));
         let places = fitted.chain((0..count).filter(is_check)).map(at).collect();
-        let k = Rational::from(&zero.1 / &unit).to_f64().abs();
-        let Influence { whole, moduli } = place.influence;
-        let (arc, arcs) = if zero.1 == 0 {
-            (0.0, 1.0)
-        } else {
-            (whole.1 / k, moduli.1.max(whole.1.abs()) / k)
-        };
         let gap = Rational::from(place.around[1] - place.around[0]) / &unit;
-        let flat = if place.paired { 1.0 / k } else { 1.0 };
         Self {
             zero: (*zero).clone(),
             paired: place.paired,
             places,
-            arc: if zero.1 < 0 { -arc } else { arc },
-            slope: whole.0,
-            arcs,
-            slopes: moduli.0.max(whole.0.abs()),
-            either: (moduli.0.max(whole.0.abs()) + moduli.1.max(whole.1.abs())) * flat,
-            flat,
             gap: gap.to_f64(),
             unit,
             others,
@@ -271,25 +212,10 @@ impl Close {
                 series[power] -= lower;
             }
         }
-        // `N` at the zero, and at the conjugate.
-        let parts = expanded.iter().zip(fitted).zip(&orders[0]);
-        let parts = parts.map(|((powers, t), at)| {
-            if !self.paired {
-                return (Complex::with_val(bits, at * &at_zero), at.clone());
-            }
-            let other = Complex::with_val(bits, powers[0].conj_ref()) * own_factor(t);
-            let other = other * product(&conjugate, t);
-            let beta =
-                Complex::with_val(bits, at - &other) / Complex::with_val(bits, &at_zero * 2u32);
-            (Complex::with_val(bits, at + &other) / 2u32, beta)
-        });
-        let (alpha, beta) = parts.unzip();
         Fit {
             factors,
             orders,
             series,
-            alpha,
-            beta,
             rests,
         }
     }
@@ -345,127 +271,6 @@ impl Close {
             simple,
         }
     }
-
-    /// The parts of the matrix by entry. `relative` is the error of a sample.
-    pub(super) fn strength(
-        &self,
-        fit: &Fit,
-        at: &[&SampleValues],
-        entries: usize,
-        lane: usize,
-        relative: f64,
-    ) -> Strength {
-        let mut strength = Strength::default();
-        for entry in 0..entries {
-            let values = at.iter().map(|sample| sample.get(entry, lane));
-            let values = values.collect::<Vec<_>>();
-            let largest = |weights: &Vec<Complex>| fit.largest(weights, &values).to_f64();
-            let rounding = fit.rests.iter().map(largest).fold(0.0, f64::max) * relative;
-            let mut parts = fit.parts(&values);
-            // What rounding alone can leave is no pole.
-            let parts_with_factors = [(&mut parts.alpha, 1.0), (&mut parts.beta, self.flat)];
-            for (part, factor) in parts_with_factors {
-                if size(*part) <= factor * rounding {
-                    *part = (0.0, 0.0);
-                }
-            }
-            if parts.rest <= rounding {
-                parts.rest = 0.0;
-            }
-            strength.first.push(self.change(&parts).1);
-            strength.rounding.push(times(rounding, self.either));
-            strength.parts.push(parts);
-        }
-        strength
-    }
-
-    /// What the parts of the rest of the equations add to the solution to first order, and
-    /// a modulus that no cancellation of the parts makes smaller.
-    pub(super) fn change(&self, parts: &Parts) -> (Pair64, f64) {
-        let sum = |alpha: f64, beta: f64| -(self.arc * alpha + self.slope * beta);
-        let jump = (
-            sum(parts.alpha.0, parts.beta.0),
-            sum(parts.alpha.1, parts.beta.1),
-        );
-        let mut modulus = times(self.arcs, size(parts.alpha));
-        add(&mut modulus, times(self.slopes, size(parts.beta)));
-        add(&mut modulus, times(self.either, parts.rest));
-        (jump, modulus)
-    }
-
-    /// What the zero adds to a solution beyond the first order, by function. `first` are the
-    /// parts of the rests of its equations, the matrix times the solution. The matrix acts on
-    /// them once more with all signs; everything after that is estimated from the moduli.
-    pub(super) fn beyond(
-        &self,
-        strength: &Strength,
-        entries: &[(u32, u32)],
-        first: &[Parts],
-    ) -> Vec<f64> {
-        let (arc, way, rest) = (self.arcs, self.slopes, self.either);
-        let count = first.len();
-        // `[alpha alpha, alpha beta, beta alpha, beta beta]` times the solution.
-        let mut products = vec![[(0.0, 0.0); 4]; count];
-        let mut second = vec![0.0; count];
-        for (&(row, column), parts) in entries.iter().zip(&strength.parts) {
-            let (row, on) = (row as usize, &first[column as usize]);
-            let factors = [
-                (parts.alpha, on.alpha),
-                (parts.alpha, on.beta),
-                (parts.beta, on.alpha),
-                (parts.beta, on.beta),
-            ];
-            for (sum, (a, b)) in products[row].iter_mut().zip(factors) {
-                sum.0 += times(a.0, b.0) - times(a.1, b.1);
-                sum.1 += times(a.0, b.1) + times(a.1, b.0);
-            }
-            // Rounding of these sums, and what the check has shown.
-            let matrix = arc * size(parts.alpha) + way * size(parts.beta);
-            let solution = arc * size(on.alpha) + way * size(on.beta);
-            add(&mut second[row], times(1e-14 * matrix, solution));
-            add(&mut second[row], times(rest * parts.rest, solution));
-            add(&mut second[row], times(matrix, rest * on.rest));
-            add(&mut second[row], times(rest * parts.rest, rest * on.rest));
-        }
-        for (second, products) in second.iter_mut().zip(&products) {
-            let factors = [0.5 * arc * arc, arc * way, arc * way, 0.5 * way * way];
-            for (factor, product) in factors.into_iter().zip(products) {
-                add(second, times(factor, size(*product)));
-            }
-        }
-        // The terms of an exponential series of the moduli after the second one.
-        let act = |factor: f64, on: &[f64]| {
-            let mut result = vec![0.0; count];
-            for (&(row, column), parts) in entries.iter().zip(&strength.parts) {
-                let modulus = arc * size(parts.alpha) + way * size(parts.beta) + rest * parts.rest;
-                add(
-                    &mut result[row as usize],
-                    times(factor * modulus, on[column as usize]),
-                );
-            }
-            result
-        };
-        let mut sum = vec![0.0; count];
-        let mut term = second;
-        for order in 3..LONGEST_SERIES {
-            sum.iter_mut()
-                .zip(&term)
-                .for_each(|(sum, term)| add(sum, *term));
-            if sum.contains(&f64::INFINITY) {
-                break;
-            }
-            if order > count + 2 && term.iter().zip(&sum).all(|(term, sum)| *term <= 1e-3 * sum) {
-                return sum;
-            }
-            term = act(2.0 / order as f64, &term);
-        }
-        vec![f64::INFINITY; count]
-    }
-}
-
-/// Product in which an exact zero wins over an infinite factor.
-fn times(a: f64, b: f64) -> f64 {
-    if a == 0.0 || b == 0.0 { 0.0 } else { a * b }
 }
 
 /// Weights of samples at the places of a [`Close`].
@@ -476,8 +281,6 @@ pub(super) struct Fit {
     orders: Vec<Vec<Complex>>,
     /// The orders of one over the factors of the other zeros.
     series: Vec<Complex>,
-    alpha: Vec<Complex>,
-    beta: Vec<Complex>,
     /// By place of the check.
     rests: Vec<Vec<Complex>>,
 }
@@ -502,70 +305,4 @@ impl Fit {
             .map(term)
             .fold(start, |a, b| a.max(&b))
     }
-
-    /// The parts of a function with these values at the places.
-    pub(super) fn parts(&self, values: &[Complex]) -> Parts {
-        let short = |weights: &[Complex]| {
-            let sum = self.sum(weights, values);
-            (sum.real().to_f64(), sum.imag().to_f64())
-        };
-        let rests = self.rests.iter().map(|weights| size(short(weights)));
-        Parts {
-            alpha: short(&self.alpha),
-            beta: short(&self.beta),
-            rest: rests.fold(0.0, f64::max),
-        }
-    }
-
-    /// The same weights in binary64 for values over `2^exponents`.
-    pub(super) fn short(&self, exponents: &[i32]) -> ShortFit {
-        let short = |weights: &Vec<Complex>| -> Vec<Pair64> {
-            let weights = weights.iter().zip(exponents).map(|(weight, exponent)| {
-                let part = |part: &Float| Float::with_val(53, part << *exponent).to_f64();
-                (part(weight.real()), part(weight.imag()))
-            });
-            weights.collect()
-        };
-        ShortFit {
-            alpha: short(&self.alpha),
-            beta: short(&self.beta),
-            rests: self.rests.iter().map(short).collect(),
-        }
-    }
-}
-
-/// A [`Fit`] in binary64.
-pub(super) struct ShortFit {
-    alpha: Vec<Pair64>,
-    beta: Vec<Pair64>,
-    rests: Vec<Vec<Pair64>>,
-}
-
-impl ShortFit {
-    pub(super) fn parts(&self, values: &[Pair64]) -> Parts {
-        let sum = |weights: &[Pair64]| {
-            let mut sum = (0.0, 0.0);
-            for (a, b) in weights.iter().zip(values) {
-                sum.0 += times(a.0, b.0) - times(a.1, b.1);
-                sum.1 += times(a.0, b.1) + times(a.1, b.0);
-            }
-            sum
-        };
-        let rests = self.rests.iter().map(|weights| size(sum(weights)));
-        Parts {
-            alpha: sum(&self.alpha),
-            beta: sum(&self.beta),
-            rest: rests.fold(0.0, f64::max),
-        }
-    }
-}
-
-/// The parts of the matrix at a zero by entry of the pattern.
-#[derive(Default)]
-pub(super) struct Strength {
-    pub(super) parts: Vec<Parts>,
-    /// What an error 1 of a function adds to the solution, to first order.
-    pub(super) first: Vec<f64>,
-    /// The same for the rounding error of a function relative to its size.
-    pub(super) rounding: Vec<f64>,
 }

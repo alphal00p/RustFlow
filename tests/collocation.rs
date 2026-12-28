@@ -1436,7 +1436,8 @@ fn a_narrow_singular_pair_that_is_no_wall_is_refused_by_place() {
         ("(x-2/5)^2+1/10^24", "1/10^12"),
         ("(x-2/5)^2+1/10^60", "1/10^30"),
         ("(x-2/5)^2+1/10^10", "1/10^5"),
-        // A weak one, that changes the eleventh digit only.
+        // A weak one, that changes the eleventh digit only: what follows could enlarge it, so that
+        // it is refused at eight digits too.
         ("(x-2/5)^2+1/10^24", "1/10^23"),
         // Next to the end of the way, and next to its start.
         ("1+1/10^30-x", "1/10^9"),
@@ -1444,19 +1445,10 @@ fn a_narrow_singular_pair_that_is_no_wall_is_refused_by_place() {
     ] {
         let source = explicit(&[&[&format!("{d}/({denominator})")]]);
         for digits in [8, 20] {
-            // At eight digits the weak one is below the target.
-            let weak = d == "1/10^23" && digits == 8;
             match carried(&source, &[1.0], digits) {
-                Err(Error::Unsupported(why) | Error::Accuracy(why)) if !weak => {
+                Err(Error::Unsupported(why) | Error::Accuracy(why)) => {
                     println!("{digits} digits: {why}");
                     assert!(why.contains("denominator"), "{why}");
-                }
-                Ok(result) if weak => {
-                    let exact = Float::with_val(BITS, 1e-11 * std::f64::consts::PI).exp();
-                    let exact = Complex::with_val(BITS, exact);
-                    let error = difference(&result.boundary.values[0][0], &exact);
-                    assert!(error <= result.boundary.errors[0][0], "{error:.1e}");
-                    assert!(result.report.target_met);
                 }
                 Ok(result) if d == "1/10^5" => {
                     // Wide enough to be resolved by a division of the way.
@@ -1499,13 +1491,11 @@ fn a_weak_singular_pair_below_the_target_enters_the_errors() {
 }
 
 #[test]
-fn errors_that_excite_a_hidden_pair_go_on_into_the_other_functions() {
+fn a_hidden_pair_that_only_errors_excite_is_refused_by_place() {
     // y' = 0 and z' = 0, s' = R d (y - z) / ((x - a)^2 + d^2), t' = b t - k s, and y = z
     // up to the error of the start: no point sees that s changes by pi R (y - z) at a, by
-    // which t changes further. Expected: the errors of s and t cover that for a on the
-    // whole way and are not much larger, also for p = s + t and r = s + 2 t, whose
-    // equations are coupled.
-    let (b, k, size, off) = (1.7_f64, 5000.0, 1e4, 0.9e-9);
+    // which t changes further. Expected: refused with the place for a on the whole way, also for
+    // p = s + t and r = s + 2 t, whose equations are coupled.
     for coupled in [false, true] {
         for tenth in 1..20 {
             let pair = format!("10^4/10^30*x^0/((x-{tenth}/20)^2+1/10^60)");
@@ -1530,24 +1520,12 @@ fn errors_that_excite_a_hidden_pair_go_on_into_the_other_functions() {
             ];
             let start = start.iter().map(|v| Complex::with_val(BITS, *v)).collect();
             let start = LaneBoundary::supplied(&source, place(0), lanes(1), vec![start], 9);
-            let result = run(&source, &start, &place(1), &options(6)).unwrap();
-            let rest = 1.0 - f64::from(tenth) / 20.0;
-            let grown = |x: f64| ((b * x).exp() - 1.0) / b;
-            let jump = -std::f64::consts::PI * size * off;
-            let (s, t) = (1.0 + jump, b.exp() - k * (grown(1.0) + jump * grown(rest)));
-            let exact = if coupled {
-                [s + t, s + 2.0 * t]
-            } else {
-                [s, t]
+            let result = run(&source, &start, &place(1), &options(6));
+            let Err(Error::Unsupported(why)) = result else {
+                panic!("coupled {coupled}, pair at {tenth}/20: {result:?}");
             };
-            for (c, exact) in exact.iter().enumerate() {
-                let value = result.boundary.values[0][2 + c].real().to_f64();
-                let (error, stated) = ((value - exact).abs(), result.boundary.errors[0][2 + c]);
-                assert!(
-                    error <= stated && stated <= 10.0 * error,
-                    "coupled {coupled}, pair at {tenth}/20, function {c}: {error:.2e} {stated:.2e}"
-                );
-            }
+            let place = format!("x = {:.6e}", f64::from(tenth) / 20.0);
+            assert!(why.contains(&place), "{place}: {why}");
         }
     }
 }

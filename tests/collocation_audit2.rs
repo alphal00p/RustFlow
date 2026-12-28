@@ -7,7 +7,7 @@ use rug::{Complex, Float, Rational, float::Constant, ops::Pow};
 use symbolica::prelude::*;
 use symbolica_amflow::collocation::*;
 use symbolica_amflow::patch_kernel::RationalSystem;
-use symbolica_amflow::{Result, RunContext};
+use symbolica_amflow::{Error, Result, RunContext};
 
 const B: u32 = 2400;
 fn atom(t: &str) -> Atom { Atom::parse(t, "collocation_audit2", Default::default()).unwrap() }
@@ -114,6 +114,7 @@ fn a5_an_error_below_the_range_of_binary64() {
 }
 /// A6. A wrong refusal: y1' = d (y2 - y3)/((x - 1/3)^2 + d^2) with y2 = y3 = 1, start values good to 18 digits,
 /// 16 asked. Their error changes y1 by 6e-18, but it is taken for a singular point that is no wall.
+/// Since then such a zero is refused whatever it changes: functions that follow could enlarge it by any factor.
 #[test]
 fn a6_inexact_start_values_next_to_a_false_pole() {
     for good in [17, 18] {
@@ -121,7 +122,7 @@ fn a6_inexact_start_values_next_to_a_false_pole() {
         let e = fl(&ten(-good)) * 0.9f64;
         let y = vec![cr(q(1, 1)), cr(q(1, 1)) + e.clone(), cr(q(1, 1)) - e];
         let t = go(&s, &start(&s, y, good as u32), &opt(16));
-        assert!(t.is_ok(), "start values good to {good} digits: {}", t.err().unwrap());
+        assert!(matches!(&t, Err(Error::Unsupported(why)) if why.contains("x = 3.333333e-1")), "start values good to {good} digits: {t:?}");
     }
 }
 

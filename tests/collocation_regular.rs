@@ -62,12 +62,24 @@ fn matrix(rows: &[&[&str]]) -> Vec<Vec<String>> {
 
 /// The way from 0 to 1 with start values that have the relative error `10^-good`.
 fn run(rows: &[&[&str]], start: &[Rational], good: u32, digits: u32) -> Result<LaneTransport> {
+    let max_cells = CollocationOptions::default().max_cells;
+    run_in(max_cells, rows, start, good, digits)
+}
+
+fn run_in(
+    max_cells: usize,
+    rows: &[&[&str]],
+    start: &[Rational],
+    good: u32,
+    digits: u32,
+) -> Result<LaneTransport> {
     let lanes = lanes(&[(1, 101)]);
     let source = explicit(&[matrix(rows)], &lanes);
     let values = start.iter().map(|y| Complex::with_val(BITS, (y, 0)));
     let start = LaneBoundary::supplied(&source, point(0), lanes, vec![values.collect()], good);
     let options = CollocationOptions {
         digits,
+        max_cells,
         ..Default::default()
     };
     let plan = plan(&source, &start, &point(1), &options)?;
@@ -188,9 +200,11 @@ fn a_false_pole_that_mixes_functions_loses_nothing() {
 }
 
 #[test]
-fn two_false_poles_next_to_each_other_lose_nothing() {
+fn two_false_poles_next_to_each_other_are_refused() {
     // y1 = q1 q2 y1(0), y2' = y1 with q1, q2 = (x - r)^2 + d^2, both zeros between the same
-    // two points. Expected: met.
+    // two points and too close to each other for a cell that ends between them. All solutions
+    // are regular, but what is left next to one zero can grow next to the other one. Expected:
+    // refused with both places, or met if the cells become short enough.
     let mut bad = Vec::new();
     for (d, apart) in [(-8, -6), (-8, -7), (-12, -8), (-20, -18), (-30, -10)] {
         let r = two_fifths() + ten(apart);
@@ -216,12 +230,13 @@ fn two_false_poles_next_to_each_other_lose_nothing() {
         }
         let exact = [end / &product[0], one() + integral / &product[0]].map(|x| long(&x));
         let result = run(&[&[&entry, "0"], &["1", "0"]], &[one(), one()], 300, 16);
-        met(
-            &mut bad,
-            &format!("d 1e{d}, apart 1e{apart}"),
-            result,
-            &exact,
-        );
+        let name = format!("d 1e{d}, apart 1e{apart}");
+        match result {
+            Err(Error::Unsupported(why)) if why.contains("a group of zeros") => {
+                assert_eq!(why.matches("x = ").count(), 2, "{name}: {why}");
+            }
+            result => met(&mut bad, &name, result, &exact),
+        }
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
@@ -670,6 +685,8 @@ fn many_functions_and_many_zeros() {
     // y = (1 + (q(x) / q(0) - 1) s t) y(0) with integer vectors s, t and t s = 1 for 12 and 27
     // functions, all of them coupled at the zero of q = (x - 2/5)^2 + d^2. And y1 = q1 ... q8 with
     // zeros between about 1/4 and 1/1000 of the points' distances from the way. Expected: met.
+    // From the distance 1/1000 on this takes more cells than the default, and the refusal says so:
+    // the solution is so small at a zero that what the samples there leave open could count later.
     let mut bad = Vec::new();
     for n in [12, 27_i64] {
         for d in [-3, -9, -30] {
@@ -725,19 +742,22 @@ fn many_functions_and_many_zeros() {
             })
         };
         let exact = long(&(value(&one()) / value(&Rational::new())));
+        if below >= 1000 {
+            let why = run(&[&[&entry]], &[one()], 300, 16)
+                .unwrap_err()
+                .to_string();
+            println!("eight zeros, d 1/{below}: refused: {why}");
+            assert!(why.contains(" at x = ") && why.contains("allow more cells"));
+        }
         let clock = std::time::Instant::now();
-        let result = run(&[&[&entry]], &[one()], 300, 16);
+        let result = run_in(128, &[&[&entry]], &[one()], 300, 16);
         let report = result
             .as_ref()
             .map(|result| (result.report.cells, result.report.samples));
         let seconds = clock.elapsed().as_secs_f64();
         println!("eight zeros, d 1/{below}: {seconds:.2} s, {report:?}");
-        met(
-            &mut bad,
-            &format!("eight zeros, d 1/{below}"),
-            result,
-            &[exact],
-        );
+        let name = format!("eight zeros, d 1/{below}");
+        met(&mut bad, &name, result, &[exact]);
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
