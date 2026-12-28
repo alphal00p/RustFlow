@@ -569,11 +569,3 @@ pub(super) struct Strength {
     /// The same for the rounding error of a function relative to its size.
     pub(super) rounding: Vec<f64>,
 }
-
-impl Strength {
-    /// Whether the matrix has a pole there at all.
-    pub(super) fn is_pole(&self) -> bool {
-        let none = |parts: &Parts| size(parts.alpha) + size(parts.beta) + parts.rest == 0.0;
-        !self.parts.iter().all(none)
-    }
-}
