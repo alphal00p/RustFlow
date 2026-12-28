@@ -35,20 +35,20 @@ fn below(largest: i32, exponent: Option<i32>) -> u16 {
     })
 }
 
+/// A few points whose lanes fit into one vector.
+struct Points<'a> {
+    /// Number of the first of them for the output.
+    first: usize,
+    values: &'a [&'a Rounded],
+    /// Bits that are asked for there.
+    bits: u32,
+}
+
 /// Replays with one number of limbs.
 trait Length: Send + Sync {
-    /// Replay with the lanes `8 group ..` of a few points, of which the first is
-    /// number `first` for `out`. All of them fit into one vector. The pivots of
-    /// every point go to `pivots`.
-    fn replay(
-        &self,
-        plan: &Plan,
-        group: usize,
-        first: usize,
-        values: &[&Rounded],
-        out: Output,
-        pivots: &mut [Pivots],
-    );
+    /// Replay with the lanes `8 group ..` of the points. The pivots of every point go
+    /// to `pivots`.
+    fn replay(&self, plan: &Plan, group: usize, points: Points, out: Output, pivots: &mut [Pivots]);
 }
 
 /// What all replays of one program on one line share.
@@ -59,6 +59,10 @@ pub(super) struct Plan<'a> {
     second_layout: OnceLock<Layout>,
     /// Values that do not depend on the point.
     pub fixed: Values,
+    /// A number for every lane that these values determine, for the random numbers.
+    digests: Vec<u64>,
+    /// Bits that are asked for, if the plan serves for them alone. Else zero.
+    pub bits: u32,
     pub lanes: usize,
     /// How many numbers there are.
     numbers: usize,
@@ -148,10 +152,19 @@ pub(super) fn rounded(values: &Values, limbs: usize) -> Rounded {
 
 impl<'a> Plan<'a> {
     pub(super) fn new(program: &'a Program, fixed: Values, lanes: usize, numbers: usize) -> Self {
+        let digest = |lane: usize| {
+            let values = fixed
+                .iter()
+                .map(|(_, values)| &values[lane.min(values.len() - 1)]);
+            let parts = values.flat_map(|value| [value.numer(), value.denom()]);
+            parts.fold(0, |state, part| mix(state ^ part.to_u64_wrapping()))
+        };
         Self {
             program,
             layout: program.layout(PIVOT_ITEMS),
             second_layout: OnceLock::new(),
+            digests: (0..lanes).map(digest).collect(),
+            bits: 0,
             fixed,
             lanes,
             numbers,
@@ -172,10 +185,15 @@ impl<'a> Plan<'a> {
     }
 
     /// Replay all lanes at several points, with `limbs` limbs and values that are
-    /// rounded to that many or more. With `disturbed` every number of a row is
-    /// changed at random by a little more than its rounding, see
-    /// [`loss`](super::loss). The numbers of a point do not depend on the others.
-    pub(super) fn tables(&self, limbs: usize, disturbed: bool, values: &[&Rounded]) -> Vec<Table> {
+    /// rounded to that many or more. If `disturbed` holds the bits that are asked for,
+    /// every number of a row is changed at random by a little more than its rounding,
+    /// see [`loss`](super::loss). The numbers of a point do not depend on the others.
+    pub(super) fn tables(
+        &self,
+        limbs: usize,
+        disturbed: Option<u32>,
+        values: &[&Rounded],
+    ) -> Vec<Table> {
         let size = self.entries() * self.lanes;
         let empty = Table {
             limbs,
@@ -202,6 +220,8 @@ impl<'a> Plan<'a> {
                 }
             }
         } else {
+            let bits = disturbed.unwrap_or(0);
+            let disturbed = disturbed.is_some();
             let length = &self.lengths[usize::from(disturbed)][limbs - FEWEST];
             let length = length.get_or_init(|| match limbs {
                 3 => Box::new(WithLimbs::<3, 4>::new(disturbed)),
@@ -220,7 +240,12 @@ impl<'a> Plan<'a> {
                 let together = if full { 1 } else { self.points_together() };
                 let points = values.chunks(together).zip(pivots.chunks_mut(together));
                 for (index, (values, pivots)) in points.enumerate() {
-                    length.replay(self, group, index * together, values, &mut set, pivots);
+                    let points = Points {
+                        first: index * together,
+                        values,
+                        bits,
+                    };
+                    length.replay(self, group, points, &mut set, pivots);
                 }
             }
         }
@@ -231,7 +256,7 @@ impl<'a> Plan<'a> {
     }
 
     /// The same at one point.
-    pub(super) fn table(&self, limbs: usize, disturbed: bool, values: &Rounded) -> Table {
+    pub(super) fn table(&self, limbs: usize, disturbed: Option<u32>, values: &Rounded) -> Table {
         let mut tables = self.tables(limbs, disturbed, &[values]);
         tables.pop().expect("one table for every point")
     }
@@ -241,7 +266,7 @@ impl<'a> Plan<'a> {
     fn replay_lane(
         &self,
         limbs: usize,
-        disturbed: bool,
+        disturbed: Option<u32>,
         lane: usize,
         values: &Rounded,
         keep: &mut dyn FnMut(usize, (f64, i32)),
@@ -265,7 +290,7 @@ impl<'a> Plan<'a> {
             layout,
             &numbers,
             bits,
-            disturbed.then(|| seed(lane, true)),
+            disturbed.map(|bits| self.seed(limbs, lane, Some((values, bits)))),
             &mut |row, largest, pivot| {
                 lost = lost.max(below(largest, pivot.get_exp()));
                 keep(row, pivot.to_f64_exp());
@@ -279,8 +304,28 @@ impl<'a> Plan<'a> {
     pub(super) fn second_opinion(&self, limbs: usize, lane: usize, at: &Rounded) -> Vec<Float> {
         let mut entries = vec![Float::new(LIMB_BITS); self.entries()];
         let mut set = |entry: usize, value| entries[entry] = value;
-        self.replay_lane(limbs, false, lane, at, &mut |_, _| {}, &mut set);
+        self.replay_lane(limbs, None, lane, at, &mut |_, _| {}, &mut set);
         entries
+    }
+
+    /// Start of the random numbers of a disturbed replay with the values at a point, for
+    /// this many bits. It is another one for every lane, length, point and number of
+    /// bits, so that an accident of these numbers does not happen again with longer
+    /// numbers, at the next point or when a sample is repeated with more bits. Rows that
+    /// are formed once for a whole line have no point: theirs follow from their values,
+    /// and from `bits` of a plan that serves for one point.
+    pub(super) fn seed(&self, limbs: usize, lane: usize, at: Option<(&Rounded, u32)>) -> u64 {
+        let start = [
+            self.digests[lane],
+            self.bits.into(),
+            limbs as u64,
+            lane as u64,
+            at.map_or(0, |(_, bits)| 1 + u64::from(bits)),
+        ];
+        let values = at.into_iter().flat_map(|(values, _)| values);
+        let here = values.map(|(_, values)| values[lane.min(values.len() - 1)].to_f64().to_bits());
+        let all = start.into_iter().chain(here);
+        all.fold(0, |state, value| mix(state ^ value)) | 1
     }
 
     /// What is exactly true in one lane at one point: by residues modulo two
@@ -323,12 +368,6 @@ impl<'a> Plan<'a> {
         }
         Some(numbers)
     }
-}
-
-/// Start of the random numbers of a disturbed replay: another one for every lane,
-/// and for the rows that are formed once.
-fn seed(lane: usize, fixed: bool) -> u64 {
-    mix(2 * lane as u64 + u64::from(fixed)) | 1
 }
 
 /// Number of the first entry of every target.
@@ -422,11 +461,15 @@ impl<const K: usize, const N: usize> Length for WithLimbs<K, N> {
         &self,
         plan: &Plan,
         group: usize,
-        first: usize,
-        values: &[&Rounded],
+        points: Points,
         out: Output,
         pivots: &mut [Pivots],
     ) {
+        let Points {
+            first,
+            values,
+            bits,
+        } = points;
         let mut pool = self.pool.lock().expect("no replay panics");
         let mine = pool.iter().position(|work| work.group == group);
         let workspace = mine.map(|index| pool.swap_remove(index));
@@ -445,7 +488,12 @@ impl<const K: usize, const N: usize> Length for WithLimbs<K, N> {
             out,
         };
         let replay = |fixed: bool, workspace: &mut Workspace<K, N>, sink: &mut Out| {
-            workspace.space.random = Lanes(std::array::from_fn(|l| seed(place(l).1, fixed)));
+            if self.disturbed {
+                workspace.space.random = Lanes(std::array::from_fn(|l| {
+                    let (point, lane) = place(l);
+                    plan.seed(K, lane, (!fixed).then_some((values[point], bits)))
+                }));
+            }
             Replay {
                 program: plan.program,
                 layout: &plan.layout,

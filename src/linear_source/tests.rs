@@ -541,7 +541,7 @@ fn groups_threads_and_instructions_do_not_change_a_bit() {
             let mut one = source.line(&line(&way), &lanes).unwrap();
             one.plan.portable = portable;
             let values = lengths::rounded(&one.values(&xs[3]).unwrap(), limbs);
-            [false, true].map(|disturbed| {
+            [None, Some(100)].map(|disturbed| {
                 let table = one.plan.table(limbs, disturbed, &values);
                 (table.pivots, bits_of_all(&[table.values]))
             })
@@ -552,8 +552,8 @@ fn groups_threads_and_instructions_do_not_change_a_bit() {
     // Limbs and ordinary numbers name the same pivots.
     let one = source.line(&line(&way), &lanes).unwrap();
     let values = lengths::rounded(&one.values(&xs[3]).unwrap(), lengths::MOST + 1);
-    let limbs = one.plan.table(lengths::MOST, false, &values);
-    let floats = one.plan.table(lengths::MOST + 1, false, &values);
+    let limbs = one.plan.table(lengths::MOST, None, &values);
+    let floats = one.plan.table(lengths::MOST + 1, None, &values);
     assert!(floats.has_pivots_of(&limbs, 45) && limbs.has_pivots_of(&floats, 45));
 }
 
@@ -651,7 +651,7 @@ fn a_lane_that_needs_a_larger_unit_does_not_change_the_others() {
     let replay = |lanes: &LaneSet| {
         let line = source.line(&line(&way), lanes).unwrap();
         let values = lengths::rounded(&line.values(&x).unwrap(), 4);
-        line.plan.table(4, false, &values).values
+        line.plan.table(4, None, &values).values
     };
     let together = replay(&all);
     for lane in [0, 1, 6] {
@@ -1334,7 +1334,7 @@ fn a_fault_of_the_arithmetic_is_seen_by_the_second_one() {
     let mut faulty = source.line(&line(&way), &lanes).unwrap();
     let values = lengths::rounded(&faulty.values(&x).unwrap(), lengths::MOST);
     for limbs in 3..=lengths::MOST {
-        for disturbed in [false, true] {
+        for disturbed in [None, Some(100)] {
             assert!(faulty.plan.table(limbs, disturbed, &values).usable());
         }
     }
@@ -1438,6 +1438,106 @@ fn no_error_is_above_the_stated_one_at_very_small_and_large_points() {
         }
     }
     assert!(largest > 2 * limbs::LIMB_BITS, "the examples lose little");
+}
+
+#[test]
+fn replays_that_agree_by_accident_are_repeated() {
+    // The changes of a disturbed replay can cancel, and then it is equal to the value,
+    // whatever an entry has lost. Expected: no loss of zero, but longer and other numbers.
+    // Tables that are given keep testing this rule whatever the random numbers are.
+    for (bits, loss) in (0..400).flat_map(|bits| (0..400).map(move |loss| (bits, loss))) {
+        let lengths = loss::Lengths::new(bits, loss);
+        assert!(lengths.value > lengths.disturbed, "{bits} bits, {loss}");
+    }
+    let source = triangle(4).record();
+    let lanes = lanes(8, 601);
+    let on_line = source.line(&line(&some_way()), &lanes).unwrap();
+    let at = on_line.values(&Rational::from((1, 3))).unwrap();
+    let unknown = vec![false; on_line.plan.entries() * lanes.values.len()];
+    let short = loss::Lengths::new(40, 0);
+    let values = lengths::rounded(&at, short.value);
+    let value = on_line.plan.table(short.value, None, &values);
+    let disturbed = on_line.plan.table(short.disturbed, Some(40), &values);
+    let settle = |disturbed| {
+        let first = Some((value.clone(), disturbed));
+        let settled = on_line.plan.settle(&at, &unknown, 40, short, first);
+        settled.unwrap()
+    };
+    assert_eq!(settle(disturbed.clone()).limbs, short.value);
+    let all = lengths::Table {
+        values: value.values.clone(),
+        ..disturbed.clone()
+    };
+    assert!(settle(all).limbs > short.value);
+    // One entry in one lane is enough. The last bits that count as agreement by right are 32
+    // beyond the disturbed replay, and the loss follows from a difference that is given.
+    let bits = lengths::bits_of(short.disturbed);
+    for (index, exact) in value.values.iter().enumerate() {
+        let Some(size) = exact.get_exp() else {
+            continue;
+        };
+        let with = |agree: u32| {
+            let mut table = disturbed.clone();
+            let change = Float::with_val(64, 1.5) << (size - agree as i32 - 1);
+            table.values[index] = Float::with_val(exact.prec(), exact + &change);
+            assert_eq!(lengths::agreement(&table.values[index], exact), agree);
+            settle(table)
+        };
+        assert!(with(bits + 33).limbs > short.value, "entry {index}");
+        assert_eq!(with(bits + 32).limbs, short.value, "entry {index}");
+        let loss = with(33).loss.0;
+        assert_eq!(loss, bits - replay::DISTURBANCE - 33, "entry {index}");
+    }
+}
+
+#[test]
+fn random_changes_are_others_for_every_point_and_number_of_bits() {
+    // An accident of the changes must not come again when a sample is repeated with more
+    // bits, at another point, or with longer numbers. Expected: other last bits, and the
+    // same ones when the same is asked again. A replay for the value has no such changes.
+    let source = triangle(4).record();
+    let (way, lanes) = (some_way(), lanes(8, 601));
+    let on_line = source.line(&line(&way), &lanes).unwrap();
+    let at = |x: (i32, i32)| {
+        let values = on_line.values(&Rational::from(x)).unwrap();
+        lengths::rounded(&values, lengths::MOST + 2)
+    };
+    let here = at((1, 3));
+    // How far the entries lie from those without changes.
+    let changes = |plan: &lengths::Plan, limbs: usize, bits: u32, at: &lengths::Rounded| {
+        let [exact, disturbed] = [None, Some(bits)].map(|bits| plan.table(limbs, bits, at).values);
+        let pairs = exact.iter().zip(&disturbed);
+        pairs
+            .map(|(exact, disturbed)| Float::with_val(64, disturbed - exact))
+            .collect::<Vec<_>>()
+    };
+    for limbs in [3, 4, lengths::MOST + 1] {
+        let first = changes(&on_line.plan, limbs, 100, &here);
+        assert_eq!(first, changes(&on_line.plan, limbs, 100, &here));
+        for other in [
+            changes(&on_line.plan, limbs, 164, &here),
+            changes(&on_line.plan, limbs, 100, &at((1, 5))),
+        ] {
+            let same = first
+                .iter()
+                .zip(&other)
+                .filter(|(a, b)| a == b && !a.is_zero());
+            assert_eq!(same.count(), 0, "{limbs} limbs");
+        }
+    }
+    // Rows that are formed once: by their values, and by the bits of a plan for one point.
+    let mut plans = [(); 3].map(|()| source.line(&line(&way), &lanes).unwrap().plan);
+    plans[1].bits = 100;
+    let seeds = plans.map(|plan| {
+        let seeds = (0..8).map(|lane| plan.seed(3, lane, None));
+        seeds.collect::<Vec<_>>()
+    });
+    assert_eq!(seeds[0], seeds[2]);
+    assert_ne!(seeds[0], seeds[1]);
+    let mut all = seeds[..2].concat();
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(all.len(), 16);
 }
 
 /// Every unknown of a random system as a word of its own at the point

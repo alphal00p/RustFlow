@@ -35,9 +35,13 @@ impl<const K: usize, const N: usize> Space<K, N> {
 }
 
 /// Binary logarithm of the largest disturbance, in units of the last place of a
-/// row. It has to be larger than everything that the roundings of a row add up to,
-/// and has as many different values as the margin of the judgement needs.
+/// row. It has to be larger than everything that the roundings of a row add up to.
 pub(crate) const DISTURBANCE: u32 = 16;
+/// Random bits of a disturbance below the last place, in the guard limb. With whole
+/// units only, a sum of disturbances would be zero in one of some 10^5 cases, however
+/// large its terms are, and an entry would seem to have lost nothing. They stay in
+/// the entries of a target; a pivot row is stored without most of them, see `keep`.
+const BELOW: u32 = 63 - DISTURBANCE;
 
 /// Items of the store that hold the prepared pivot of a row.
 pub(crate) const PIVOT_ITEMS: usize = 2;
@@ -48,7 +52,7 @@ pub(crate) trait Sink<const N: usize> {
 }
 
 /// With `D` every number of a row is changed at random by up to
-/// `2^DISTURBANCE` units in the last place before it is used.
+/// `2^DISTURBANCE` units in the last place, and fractions of one, before it is used.
 struct LimbEngine<'a, V, S, const K: usize, const N: usize, const D: bool> {
     v: V,
     numbers: &'a [Number<K>],
@@ -72,17 +76,22 @@ impl<V: Vector, S: Sink<N>, const K: usize, const N: usize, const D: bool>
             return;
         }
         let v = self.v;
-        let [a, b, c, rest] = [13, 7, 17, u64::from(63 - DISTURBANCE)].map(|by| v.splat(by));
-        let middle = v.splat(1 << DISTURBANCE);
+        let shifts = [13, 7, 17, BELOW, LIMB_BITS - BELOW];
+        let [a, b, c, rest, up] = shifts.map(|by| v.splat(by.into()));
+        let (middle, below) = (v.splat(1 << DISTURBANCE), v.splat((1 << BELOW) - 1));
         let mut x = v.load(&self.space.random);
         for entry in &mut self.space.work[slots] {
             x = v.xor(x, v.raise(x, a));
             x = v.xor(x, v.lower(x, b));
             x = v.xor(x, v.raise(x, c));
-            // The limb whose unit is the last place of a stored number.
+            // The limb whose unit is the last place of a stored number, and the one
+            // below. The room for products between two carries leaves space for this.
             let limb = &mut entry[const { N - K }];
             let sum = v.add(v.load(limb), v.sub(v.lower(x, rest), middle));
             v.store(limb, sum);
+            let guard = &mut entry[const { N - K - 1 }];
+            let sum = v.add(v.load(guard), v.raise(v.and(x, below), up));
+            v.store(guard, sum);
         }
         v.store(&mut self.space.random, x);
     }
@@ -178,6 +187,15 @@ impl<V: Vector, S: Sink<N>, const K: usize, const N: usize, const D: bool> Engin
         let (prepared, entries) =
             space.store[at..at + Self::EXTRA + count].split_at_mut(Self::EXTRA);
         let shift = limbs::finish(self.v, &mut space.work[1..count + 2], &mut pivot, entries);
+        if D {
+            // Rounded to the last place, one of some 10^5 to 10^7 numbers would be equal to
+            // its true value if that is a short binary number, and hide any loss that comes
+            // from it. An odd number never is, or not by more than its last place.
+            for number in pivot.iter_mut().chain(entries.iter_mut()) {
+                let odd = self.v.or(self.v.load(&number[0]), self.v.splat(1));
+                self.v.store(&mut number[0], odd);
+            }
+        }
         let exponent =
             |l: usize| self.unit[l] - shift[l].unwrap_or(0) - LIMB_BITS as i32 * K as i32;
         space.pivots[row] = (limbs::leading(&pivot[0]), std::array::from_fn(exponent));

@@ -243,7 +243,9 @@ impl SystemSource {
         }
 
         let program = stored.program.with_targets(&good(&targets));
-        let plan = self.plan(&program, &coefficients, count, all);
+        let mut plan = self.plan(&program, &coefficients, count, all);
+        // No row is used for other bits. The rows with random changes shall be others then.
+        plan.bits = bits;
         let settled = plan.settle(&numbers, &zero, bits, Lengths::new(bits, 0), None);
         let settled = settled.map_err(|unknown| match unknown {
             Unknown::Pivot(_) => Error::Accuracy(
@@ -520,8 +522,8 @@ impl SystemLine<'_> {
         let round = |(_, at): &(usize, Values)| rounded(at, lengths.value);
         let at: Vec<Rounded> = regular.iter().map(round).collect();
         let at: Vec<&Rounded> = at.iter().collect();
-        let values = self.plan.tables(lengths.value, false, &at);
-        let disturbed = self.plan.tables(lengths.disturbed, true, &at);
+        let values = self.plan.tables(lengths.value, None, &at);
+        let disturbed = self.plan.tables(lengths.disturbed, Some(bits), &at);
         for ((point, at), first) in regular.iter().zip(values.into_iter().zip(disturbed)) {
             let settled = self.plan.settle(at, &self.zero, bits, lengths, Some(first));
             // On the line all entries can be computed, so one that is unknown here is

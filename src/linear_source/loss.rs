@@ -12,13 +12,27 @@
 //! too small for a chain of them, and a product of worst cases grows with every
 //! step. The elimination carries it itself. A second, shorter replay changes every
 //! number of every row at random by up to `2^16` units in the last place, more
-//! than the roundings of the row together, so that no accident of the digits hides
-//! anything. How far it lies from the value is the loss.
+//! than the roundings of the row together. How far it lies from the value is the
+//! loss.
 //!
-//! There are four rules, and all entries, words and relations use them here:
+//! These changes can cancel in an entry. They must not do so more often than their
+//! size makes likely, `m` bits in one of `2^m` entries. With whole units and two
+//! replays of one length a sum of changes is exactly zero in one of some 10^5 cases,
+//! whatever its terms are multiplied with, and then any loss is hidden. So the value
+//! is always at least one limb longer than the disturbed replay, and a change has 64
+//! random bits, 47 of them below the last place, when a number is used in its row and
+//! in the entries of a target. The numbers of a finished pivot row are rounded to the
+//! last place, where about 6 of the 47 are left. One of them could still be equal to
+//! its true value if that is a short binary number; so all of them are made odd. Then
+//! it differs from a short value by one last place at least, and what one number of a
+//! pivot row hides is less than the size of a change, 16 bits.
+//!
+//! There are five rules, and all entries, words and relations use them here:
 //!
 //! * Agreement means 32 leading bits of a number that is not zero. Two zeros agree
 //!   in nothing.
+//! * Agreement far below the last place of the disturbed replay is an accident, and
+//!   no loss of zero. The two replays are repeated with longer and other numbers.
 //! * An entry without this agreement is unknown. Either exact arithmetic with
 //!   residues shows that it is zero, or longer numbers are taken until it agrees.
 //! * The pivots of the two replays agree in 8 leading bits, or longer numbers are
@@ -48,8 +62,12 @@ const MARGIN: u32 = 20;
 const SPARE: u32 = 8;
 /// The longest disturbed replay.
 const LONGEST: usize = 64;
+/// Leading bits beyond those of the disturbed replay in which nothing agrees by
+/// right: the chance is `2^-48` for an entry that lost nothing.
+const ACCIDENT: u32 = 32;
 
-/// Numbers of limbs of the two replays of one point.
+/// Numbers of limbs of the two replays of one point. The value is always the longer
+/// one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Lengths {
     pub value: usize,
@@ -62,7 +80,7 @@ impl Lengths {
         let disturbed = limbs_for(loss + DISTURBANCE + CONCLUSIVE + SPARE);
         Self {
             disturbed,
-            value: limbs_for(bits + loss + MARGIN).max(disturbed),
+            value: limbs_for(bits + loss + MARGIN).max(disturbed + 1),
         }
     }
 
@@ -70,12 +88,17 @@ impl Lengths {
     fn longer(self, pivot: u32) -> Self {
         let more = self.disturbed + self.disturbed.div_ceil(3);
         let known = limbs_for(pivot + DISTURBANCE + CONCLUSIVE + SPARE);
-        // The longest limbs are tried before ordinary numbers.
-        let next = if self.disturbed < MOST { MOST } else { LONGEST };
+        // The longest limbs are tried before ordinary numbers, also for the value.
+        let limbs = MOST - 1;
+        let next = if self.disturbed < limbs {
+            limbs
+        } else {
+            LONGEST
+        };
         let disturbed = more.max(known).min(next);
         Self {
             disturbed,
-            value: self.value.max(disturbed),
+            value: self.value.max(disturbed + 1),
         }
     }
 }
@@ -154,8 +177,8 @@ impl Plan<'_> {
         loop {
             let (value, disturbed) = first.take().unwrap_or_else(|| {
                 let at = rounded(at, lengths.value);
-                let value = self.table(lengths.value, false, &at);
-                (value, self.table(lengths.disturbed, true, &at))
+                let value = self.table(lengths.value, None, &at);
+                (value, self.table(lengths.disturbed, Some(bits), &at))
             });
             let mut why = Unknown::Pivot(None);
             let usable = value.usable() && disturbed.usable();
@@ -196,8 +219,11 @@ impl Plan<'_> {
                 continue;
             }
             let agree = agreement(disturbed_value, value);
-            if agree >= CONCLUSIVE {
-                let loss = (bits_of(disturbed.limbs) - DISTURBANCE).saturating_sub(agree);
+            let bits = bits_of(disturbed.limbs);
+            if agree > bits + ACCIDENT {
+                return Err(Unknown::Entry(entry, lane));
+            } else if agree >= CONCLUSIVE {
+                let loss = (bits - DISTURBANCE).saturating_sub(agree);
                 worst = worst.max((loss, lane));
             } else if zeros.contain(entry, lane) {
                 zero[index] = true;
@@ -222,7 +248,7 @@ impl Plan<'_> {
         let needed = limbs_for(bits + loss.0 + MARGIN);
         let mut table = std::borrow::Cow::Borrowed(table);
         if needed > table.limbs {
-            let longer = self.table(needed, false, &rounded(at, needed));
+            let longer = self.table(needed, None, &rounded(at, needed));
             let pairs = table.values.iter().zip(&longer.values).zip(zero);
             let least = good(&table).max(1);
             let agree = |((short, long), zero): ((&Float, &Float), &bool)| {
