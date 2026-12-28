@@ -10,7 +10,7 @@ use super::regular::Solutions;
 use super::repeats::{ErrorGrowth, Repeat, ValueTest, compare, more_points};
 use super::solver::{
     Carried, Check, Jump, LARGEST_OPEN, Layout, Origin, PROBE_SEED, PROBES, Probes, Problem,
-    Solution, Work, first_probes, solve, weight,
+    Solution, Work, first_probes, ratio, solve, weight, worse,
 };
 use super::{ConnectionSource, LaneBoundary, LineConnection, SampleValues, parallel};
 use crate::{Error, Result, RunContext};
@@ -669,11 +669,6 @@ fn judged(scales: &[f64], resolution: f64) -> Vec<f64> {
     scales.iter().map(|s| s.max(largest * resolution)).collect()
 }
 
-/// `error / scale`, zero for an exact zero.
-fn ratio(error: f64, scale: f64) -> f64 {
-    if error == 0.0 { 0.0 } else { error / scale }
-}
-
 /// Product in which an exact zero wins over an infinite factor.
 fn times(factor: f64, x: f64) -> f64 {
     if x == 0.0 { 0.0 } else { factor * x }
@@ -721,15 +716,6 @@ fn count_of_reports(count: usize, asked: usize) -> Error {
     Error::InvalidInput(format!(
         "the supplier reports {count} samples instead of {asked}"
     ))
-}
-
-/// Maximum that keeps a failure visible.
-fn worse(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() {
-        f64::INFINITY
-    } else {
-        a.max(b)
-    }
 }
 
 /// The least errors of every function at the nodes `after` a place, as in

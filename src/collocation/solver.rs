@@ -985,6 +985,20 @@ fn by(a: Pair, factor: f64) -> Pair {
     (a.0 * factor, a.1 * factor)
 }
 
+/// Maximum that keeps a failure visible.
+pub(super) fn worse(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::INFINITY
+    } else {
+        a.max(b)
+    }
+}
+
+/// `error / scale`, zero for an exact zero.
+pub(super) fn ratio(error: f64, scale: f64) -> f64 {
+    if error == 0.0 { 0.0 } else { error / scale }
+}
+
 /// How much of the growth of errors in a cell its points leave open, see [`State::open`].
 #[derive(Clone, Debug)]
 pub(super) struct Open {
@@ -1007,8 +1021,8 @@ impl Open {
     fn or(&self, other: &Self) -> Self {
         let hidden = self.hidden.iter().zip(&other.hidden);
         Self {
-            largest: self.largest.max(other.largest),
-            hidden: hidden.map(|(a, b)| a.max(*b)).collect(),
+            largest: worse(self.largest, other.largest),
+            hidden: hidden.map(|(a, b)| worse(*a, *b)).collect(),
         }
     }
 }
@@ -1691,12 +1705,12 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
             let seen = seen.map(|(rest, noise)| if *rest > 10.0 * noise { *rest } else { 0.0 });
             let seen = seen.collect::<Vec<_>>();
             let end = square(&nodes[1]);
-            let (mut open, mut hidden) = (0.0_f64, vec![0.0; n]);
+            let mut open = Open::new(n);
             for (i, matrix) in nodes.iter().enumerate().filter(|(i, _)| *i != 1) {
                 // At the start nothing can hide behind the noise.
                 let rests = if i == 0 { rests } else { &seen };
                 let Some(growth) = quotient(&end, &square(matrix), m) else {
-                    hidden[i] = f64::INFINITY;
+                    open.hidden[i] = f64::INFINITY;
                     continue;
                 };
                 // What the rounding can hide, next to the end and to its own rounding. At the
@@ -1705,21 +1719,16 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
                     let change = row.iter().zip(noise).map(|(a, noise)| size(*a) * noise);
                     let change = change.sum::<f64>();
                     let allowed = LARGEST_OPEN * (end + 100.0 * m as f64 * own);
-                    if i > 0 && !(change <= hidden[i] * allowed) {
-                        hidden[i] = change / allowed;
+                    if i > 0 {
+                        open.hidden[i] = worse(open.hidden[i], ratio(change, allowed));
                     }
                 }
                 for (row, end) in growth.chunks(m).zip(ends) {
                     let change = row.iter().zip(rests).map(|(a, rest)| size(*a) * rest);
-                    let change = change.sum::<f64>();
-                    // Also if it is not a number.
-                    if change > 0.0 && !(change <= open * end) {
-                        open = change / end;
-                    }
+                    open.largest = worse(open.largest, ratio(change.sum(), *end));
                 }
             }
-            let largest = if open.is_nan() { f64::INFINITY } else { open };
-            Open { largest, hidden }
+            open
         };
         let mut ends = sums(&nodes[1]);
         let (left, noise, from_outside) = rests(&nodes);
@@ -1921,6 +1930,22 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_growth_that_is_no_number_counts_as_infinite() {
+        let known = Open {
+            largest: 0.01,
+            hidden: vec![0.5, 0.0],
+        };
+        let lost = Open {
+            largest: ratio(f64::INFINITY, f64::INFINITY),
+            hidden: vec![0.0, ratio(f64::NAN, 1.0)],
+        };
+        for both in [known.or(&lost), lost.or(&known)] {
+            assert_eq!(both.largest, f64::INFINITY);
+            assert_eq!(both.hidden, [0.5, f64::INFINITY]);
+        }
+    }
 
     /// Column after column over the whole matrix, without panels.
     fn plain(a: &mut [f64], b: &mut [f64], order: &mut [usize], complex: bool) {
