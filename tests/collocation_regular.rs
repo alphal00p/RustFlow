@@ -1021,6 +1021,23 @@ fn with_surprises(
     SampleSource::new("surprises", pattern, vec![], write)
 }
 
+/// `y' = y` from `y = 1` with points only. At points outside `usual`, which only a repeat takes,
+/// `beyond` answers.
+fn failing_beyond(
+    usual: Vec<Rational>,
+    beyond: impl Fn(&mut SampleValues) -> Result<SampleReport> + Send + Sync + 'static,
+) -> SampleSource {
+    let write = move |_: &Line, _: &LaneSet, x: &Rational, bits: u32, out: &mut SampleValues| {
+        if !usual.contains(x) {
+            return beyond(out);
+        }
+        out.set_real(0, 0, &Float::with_val(bits, 1))?;
+        Ok(SampleReport::default())
+    };
+    let pattern = BlockPattern::new(1, vec![(0, 0)]).unwrap();
+    SampleSource::new("failing beyond", pattern, vec![], write)
+}
+
 fn with_options(
     source: &dyn ConnectionSource,
     start: &LaneBoundary,
@@ -1107,6 +1124,79 @@ fn stored_points_that_run_out_leave_the_values_untested() {
         assert_eq!(result.report.value_test, expected, "{extra}");
         assert!(result.report.target_met);
     }
+}
+
+#[test]
+fn a_repeat_that_fails_does_not_settle_the_values() {
+    // y' = y, with a failure only at points that the repeat takes: a pole, stored or wherever the
+    // transport looks for a point next to it, and an error of the numbers. Expected: the values
+    // and errors of the transport without a repeat, bit by bit, but the target does not count as
+    // met. Any other error ends the transport.
+    let once = CollocationOptions {
+        digits: 16,
+        max_cells: 2,
+        ..Default::default()
+    };
+    let twice = CollocationOptions {
+        repeat: true,
+        ..once.clone()
+    };
+    let start = |source: &dyn ConnectionSource| {
+        let values = vec![vec![Complex::with_val(BITS, 1)]];
+        LaneBoundary::supplied(source, point(0), lanes(&[(1, 101)]), values, 20)
+    };
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let source = with_surprises(None, one(), asked.clone());
+    let first = with_options(&source, &start(&source), &once).unwrap();
+    assert!(first.report.target_met);
+    let usual = asked.lock().unwrap().clone();
+    let pole = |_: &mut SampleValues| {
+        let mut report = SampleReport::default();
+        report.pole = true;
+        Ok(report)
+    };
+    let failure = |_: &mut SampleValues| Err(Error::Numerical("no number here".into()));
+    let mut bad = Vec::new();
+    let mut check = |name: &str, source: &dyn ConnectionSource, why: &str| {
+        let result = match with_options(source, &start(source), &twice) {
+            Ok(result) => result,
+            Err(error) => return bad.push(format!("{name}: {error}")),
+        };
+        let report = &result.report;
+        println!("{name}: {}", report.value_test);
+        let words = report.value_test.to_string();
+        if !words.starts_with("not settled: the repeat failed: ") || !words.contains(why) {
+            bad.push(format!("{name}: {words}"));
+        }
+        if report.target_met || report.shortfall != Some(Shortfall::Unsettled) {
+            let (met, shortfall) = (report.target_met, report.shortfall);
+            bad.push(format!("{name}: target met {met}, {shortfall:?}"));
+        }
+        if result.boundary.values != first.boundary.values
+            || result.boundary.errors != first.boundary.errors
+        {
+            bad.push(format!("{name}: other values or errors"));
+        }
+    };
+    let poles = failing_beyond(usual.clone(), pole);
+    check("poles", &poles, "pole");
+    check(
+        "errors",
+        &failing_beyond(usual.clone(), failure),
+        "no number here",
+    );
+    let line = Line {
+        from: point(0),
+        to: point(1),
+    };
+    let plan = plan(&source, &start(&source), &point(1), &twice).unwrap();
+    let points = plan.points(60);
+    let stored = TabulatedSource::record(&poles, &line, &lanes(&[(1, 101)]), points, 256).unwrap();
+    check("a stored pole", &stored, "pole at the stored point x = ");
+    assert!(bad.is_empty(), "{bad:#?}");
+    let other = failing_beyond(usual, |_| Err(Error::Unsupported("no such point".into())));
+    let refused = with_options(&other, &start(&other), &twice);
+    assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
 }
 
 #[test]
