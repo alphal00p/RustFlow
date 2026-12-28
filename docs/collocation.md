@@ -115,6 +115,7 @@ equations between the points was tested:
 | `error_growth` | Source | Meaning |
 |---|---|---|
 | `Tested` | `ExplicitSource`; all zeros of the denominators are known | the points show the growth in every cell to a tenth, and the stated errors can be too small by this tenth |
+| `BeyondBinary64` | the same | not tested: in a cell errors fall so far, or fall and grow again by so much, that binary64 numbers do not show their growth, and `max_cells` did not allow shorter cells |
 | `NotTested` | all others | the stated errors hold if the points resolve the true solution; this is taken from the user |
 
 With `require_tested_growth` a transport that cannot be `Tested` is refused. For the test a
@@ -123,8 +124,14 @@ cell counts as solved only if
 * one solution for an error of each function of a coupled block leaves so little of the equations
   at the points of the check that further errors of this size, at any point of the cell, change
   the end by less than a tenth of what the errors of the start do;
-* the same holds for the last coefficients of the derivatives that four sets of errors of the
-  functions before a block cause in it.
+* the same holds for four sets of errors of the functions before a block: for the last
+  coefficients of the derivatives that they cause in it, and for what they leave of the equations
+  at the points of the check.
+
+The test is made in binary64 numbers. They do not show the growth from a point at which a
+solution is below about `1e-160` of its largest value, or, for some tens of points, below about
+`1e-12` if it rises again behind it. Such a cell is divided, unless the fall belongs to a zero at
+which all solutions are regular, see below.
 
 This costs samples only where the solution is smoother than its neighbours, mostly next to
 poles of the matrix that are not declared. A cell whose points do not show the growth is divided
@@ -140,7 +147,9 @@ are always those of the first transport:
 |---|---|
 | `TestedByRepeat` | no value changed by more than a tenth of its stated error |
 | `NotSettled` | a value did, and `target_met` is false |
-| `NotTested` | no repeat was asked for, which is the default, or there were not enough points for it |
+| `RepeatFailed` | the transport reached its end, but its repeat did not: a pole at a further stored point, or samples or a solution that failed with more points. The reason is given, and `target_met` is false |
+| `TooFewPoints` | the source has stored points, and too few of them for a repeat; `target_met` is the same as without the option |
+| `NotTested` | no repeat was asked for, which is the default |
 
 A repeat says nothing about the growth of errors.
 
@@ -166,7 +175,7 @@ gives up. `shortfall` in the report then says what is left to do:
 | `Points` | the errors still fell when the points ran out | raise `max_points` or `max_cells`, or declare the missing wall |
 | `Samples` | noise of the samples or rounding | raise `guard_digits`; if the supplier does not follow the requested bits, better samples |
 | `ClosePoles` | the errors are small enough, but the zeros of the denominators were not found | go another way, or choose other functions; more digits do not help |
-| `Unsettled` | the errors are small enough, but a value changed in the repeat, see `value_test` | raise `reserve_digits`, or give the matrix as rational functions |
+| `Unsettled` | the errors are small enough, but a value changed in the repeat, or the repeat failed, see `value_test` | raise `reserve_digits`, or give the matrix as rational functions |
 
 A way on which the polynomials do not converge at all is refused with an error that names
 the place: a singular point is missing among the walls, the samples are worse than asked
@@ -218,7 +227,9 @@ and however it mixes the functions, and the pole is a false one.
   these equations have as many solutions as there are functions, all of them are regular. The
   test goes up to `k = 4`.
 * The numbers have errors, so that conditions hold up to a rest only. The change that the rest
-  can make behind the zero has to be below a hundredth of the target, together for all zeros.
+  can make behind the zero has to be below a hundredth of what a cell may add to the errors,
+  together for all zeros. It enters the errors, and is carried to the functions that follow and
+  to the next cells: there it can grow.
 * Another zero in the same gap between two points, or next to it, is taken into account with its
   own factor, if it is known.
 * Regular solutions next to a matrix with a pole of second or higher order are not recognised.
@@ -228,6 +239,8 @@ and however it mixes the functions, and the pole is a false one.
 **If not, what does it change?** To first order this is an integral over the pole, which
 follows from the same samples.
 
+* A pole whose change is below the same hundredth is treated in the same way, and nothing else is
+  asked about it.
 * A singular point that the errors of the solution do not explain is refused with its place.
 * What the equations leave next to a zero can also come from the errors of the solution, its
   start values included, times the large matrix. Then the two cannot be told apart, and

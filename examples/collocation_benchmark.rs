@@ -137,6 +137,8 @@ fn report(line: &mut Value, report: &CollocationReport) {
     }
     line["target_met"] = report.target_met.into();
     line["close_poles"] = report.close_poles.to_string().into();
+    line["error_growth"] = report.error_growth.to_string().into();
+    line["value_test"] = report.value_test.to_string().into();
 }
 
 struct Arguments {

@@ -69,7 +69,8 @@
   belongs to the written value, provided the points resolve the true solution: `error_growth` says whether the growth of the
   equations between the points was tested, which needs a source with known denominators, and `require_tested_growth` refuses
   otherwise. `value_test` says whether the values were tested by a `repeat` with at least 60 % more points, an option that is
-  off by default. The other engines are unchanged and do not use it.
+  off by default; no target counts as met if a value changes in the repeat or the repeat fails.
+  The other engines are unchanged and do not use it.
 - Complex paths in the algebraic kernel (`docs/complex-paths.md`): `AlgebraicKernel::transport_path` takes points with
   Gaussian rational coordinates. A complex segment is restricted exactly (Gaussian integer polynomials in the segment
   parameter); a factor that is complex there enters the charts as `|q^d F|^2` with the conjugates of its powers in the

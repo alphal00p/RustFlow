@@ -311,7 +311,9 @@ impl<'a> Plan<'a> {
     /// Start of the random numbers of a disturbed replay with the values at a point, for
     /// this many bits. It is another one for every lane, length, point and number of
     /// bits, so that an accident of these numbers does not happen again with longer
-    /// numbers, at the next point or when a sample is repeated with more bits. Rows that
+    /// numbers, at the next point or when a sample is repeated with more bits. Two points
+    /// have the same one if all their values agree in binary64, and so have two sets of
+    /// fixed values whose numerators and denominators agree in the lowest 64 bits. Rows that
     /// are formed once for a whole line have no point: theirs follow from their values,
     /// and from `bits` of a plan that serves for one point.
     pub(super) fn seed(&self, limbs: usize, lane: usize, at: Option<(&Rounded, u32)>) -> u64 {

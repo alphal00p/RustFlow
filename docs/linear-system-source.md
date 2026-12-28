@@ -223,7 +223,10 @@ A random number can be small by accident, and then the loss of an entry comes ou
 the true rounding exceeded the measured loss by `m` bits or more in a fraction of at
 most `0.15 * 2^-m`; the largest excess was 16 bits. If this law goes on, then with the margin
 of 20 bits about one entry in `10^7` has a last bit that is wrong, and one in `10^10` ten of
-them. So many entries were not tested. The largest loss of all entries and lanes counts, so
+them. So many entries were not tested. The 811000 were computed with an earlier form of the
+random changes, which had no bits below the last place, and with values that could be as short
+as the disturbed replay, and not again with the present one.
+The largest loss of all entries and lanes counts, so
 one that is alone with its loss is the least protected. In a long calculation with very
 many entries single misses are therefore to be expected.
 What sees them:
@@ -242,7 +245,7 @@ What sees them:
   number matters, compute it again with at least 64 bits more and compare. The second
   value then usually has longer numbers, and its loss is measured with other random changes
   also where it has not. In 14461
-  words of random systems the loss was made too small on
+  words of random systems, computed with the same earlier form, the loss was made too small on
   purpose, by 21 to 60 bits, in every run. 565 of 34177 entries came out wrong by more
   than two units of the last requested bit, and the run with 64 bits more showed
   all of them. With 16 more, 114 stayed hidden: the length was the same and so were the bits.
@@ -264,7 +267,8 @@ size.
 ## When a transport misses its target
 
 `CollocationReport::target_met` is false if the estimated error of some function
-is above the target. The values are given all the same, with their errors in
+is above the target, or if a repeat that was asked for did not settle the values.
+The values are given all the same, with their errors in
 `LaneBoundary::errors`. `CollocationReport::shortfall` tells the reason.
 
 | `shortfall` | Reason | What to do |
@@ -275,7 +279,8 @@ is above the target. The values are given all the same, with their errors in
 
 `Shortfall::ClosePoles` does not occur here: it belongs to sources that have the
 denominators but did not find their zeros. `Shortfall::Unsettled` comes only with the option
-`repeat`, if a value changes with more points.
+`repeat`, if a value changes with more points or the repeat fails;
+`CollocationReport::value_test` says which.
 
 All errors are estimates. If a number matters, compare: a transport with other
 digits, or from another start.
@@ -338,6 +343,9 @@ the choices of the record: two records of one system describe the same functions
 | two ways to compute the matrix do not agree | The limbs and ordinary numbers give different matrices. | An error of the module. More digits do not help. |
 | an entry of the matrix is not zero, but too far below the other numbers of its elimination | Even 64 limbs do not suffice at any point that was tried. | Normalise the unknowns to similar size, or choose another line. |
 | the point is too close to one where a pivot vanishes; a factor of a word is not zero, but too far below the other numbers | The same at the point of a word. | Another point, or normalised unknowns. |
+| a linear system gives at most 1048576 bits | More bits were asked for, by the options of a transport or by the precision of the values in a boundary. | Fewer digits. |
+| the variable is given twice | A name occurs more than once among the variables of the system. | Name it once, with all its derivatives. |
+| the denominator of the derivatives by a variable is zero | It is the coefficient zero, so there are no derivatives. | Correct it. |
 | a start value is not finite | A value given to `start` is infinite or no number. | Correct it. |
 | the equations do not reduce the word to the free unknowns | This word contains an open unknown that does not cancel. | Exact factors, more equations with the unknown that is named, or it as a function of the connection. |
 | the record did not keep an unknown for words | The word contains an unknown that `RecordOptions::words` did not name. | Record once more with its name. |
