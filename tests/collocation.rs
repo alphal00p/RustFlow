@@ -1760,3 +1760,22 @@ fn numbers_of_points_cells_and_threads_have_a_limit() {
         }
     }
 }
+
+#[test]
+fn a_target_is_not_met_if_the_zeros_of_the_denominators_are_not_found() {
+    // Two zeros of the irreducible denominator lie at the distance 10^-1100 from each other
+    // next to 1/3, too close for the root finder, and the solution rises by
+    // exp(pi / sqrt(2)) between them. No point sees that. Expected: refused, or no target
+    // met.
+    let near = "(10^100*(x-1/3)-1)^2";
+    let source = explicit(&[&[&format!("10^-900/((x-1/3)^20+2*{near})")]]);
+    let line = Line {
+        from: place(0),
+        to: place(1),
+    };
+    let connection = source.on_line(&line, &lanes(1)).unwrap();
+    assert_eq!(connection.denominator_zeros(), None);
+    if let Ok(result) = carried(&source, &[1.0], 10) {
+        assert!(!result.report.target_met, "{:?}", result.report);
+    }
+}
