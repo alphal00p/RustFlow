@@ -1781,3 +1781,27 @@ fn a_target_is_not_met_if_the_zeros_of_the_denominators_are_not_found() {
         assert_eq!(result.report.close_poles, ClosePoles::ZerosNotFound);
     }
 }
+
+#[test]
+fn a_supplier_without_values_at_the_start_is_refused_by_place() {
+    // The matrix 1/2 (x + 1) of a supplier that sets nothing at x = 0 and reports no pole
+    // there. Expected: refused as at any other point, since nobody has looked at the start.
+    let pattern = BlockPattern::new(1, vec![(0, 0)]).unwrap();
+    let source = SampleSource::new(
+        "nothing at the start",
+        pattern,
+        vec![],
+        |_: &Line, _: &LaneSet, x: &Rational, bits, out: &mut SampleValues| {
+            if *x != 0 {
+                let value = Rational::from(x + 1u32) / 2u32;
+                out.set_real(0, 0, &Float::with_val(bits, value))?;
+            }
+            Ok(SampleReport::default())
+        },
+    );
+    let start = real_start(&source, point(0), &[Float::with_val(BITS, 1)]);
+    match run(&source, &start, &point(1), &options(10)) {
+        Err(Error::InvalidInput(why)) => assert!(why.contains("x = 0"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
