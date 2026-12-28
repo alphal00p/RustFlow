@@ -282,6 +282,28 @@ impl SolvedCell {
     }
 }
 
+impl Solved {
+    /// Whether binary64 numbers show how errors grow from every node to the end. Next to a zero
+    /// at which all solutions are regular some of them are small, and nothing hides there.
+    fn shows_growth(&self) -> bool {
+        let SolvedCell {
+            cell, nodes, lanes, ..
+        } = &self.cell;
+        let width = Rational::from(&cell.to - &cell.from).to_f64();
+        lanes.iter().enumerate().all(|(lane, solution)| {
+            let mut hidden = nodes.iter().zip(&solution.open.hidden);
+            hidden.all(|(node, hidden)| {
+                let known = self.regular.iter().filter(|(of, ..)| *of == lane);
+                let known = known.map(|(_, zero, power)| {
+                    let near = distance(node, zero).to_f64() / width;
+                    near.min(1.0).powi(*power as i32)
+                });
+                *hidden <= 1.0 || *hidden * known.product::<f64>() <= 1.0
+            })
+        })
+    }
+}
+
 impl SolvedCell {
     /// The start of the next cell. The probes are taken out of the solution.
     fn end(&mut self, number: usize, carried: Carried) -> Start {
@@ -629,6 +651,9 @@ struct Solved {
     rate: f64,
     /// The reserve of points that it needed.
     reserve: f64,
+    /// Zeros of denominators next to which all solutions of a lane are regular, with the
+    /// highest power of the distance in one of them.
+    regular: Vec<(usize, (Rational, Rational), usize)>,
     /// Whether the points ran out while the errors still fell.
     short: bool,
 }
@@ -908,7 +933,7 @@ impl Run<'_> {
             open: 0.0,
         };
         for (solution, scales) in solutions.iter().zip(scales) {
-            quality.open = worse(quality.open, solution.open);
+            quality.open = worse(quality.open, solution.open.largest);
             let n = solution.defect.len() / solution.tail.len();
             let sizes = solution.scale.iter().zip(scales).map(|(a, b)| a.max(*b));
             let sizes = judged(&sizes.collect::<Vec<_>>(), self.resolution());
@@ -1034,6 +1059,7 @@ impl Run<'_> {
                     rate,
                     reserve,
                     short,
+                    regular: Vec::new(),
                 })))
             };
             // Without this the coefficients tell nothing about the rest, and neither
@@ -1268,6 +1294,15 @@ impl Run<'_> {
             }
         });
         let tests = tests.collect::<Vec<_>>();
+        for (test, look) in tests.iter().filter_map(|test| Some((test, test.look?))) {
+            for (lane, seen) in look.seen.iter().enumerate() {
+                if let Seen::Harmless { power, .. } = seen {
+                    let power = if test.near.paired { 2 * power } else { *power };
+                    let zero = test.near.zero.clone();
+                    solved.regular.push((lane, zero, power));
+                }
+            }
+        }
         let mut all = Vec::with_capacity(lanes.len());
         for (lane, solution) in lanes.iter().enumerate() {
             let jumps = self.jumps((number, lane), cell, nodes, &tests, solution, &sizes[lane]);
@@ -2339,7 +2374,7 @@ pub(super) fn transport_with(
         start_tested: true,
         carried,
     };
-    let error_growth = match run.zeros {
+    let mut error_growth = match run.zeros {
         Some(_) => ErrorGrowth::Tested,
         None => ErrorGrowth::NotTested,
     };
@@ -2405,6 +2440,21 @@ pub(super) fn transport_with(
                     waiting.extend(split(&planned.cell));
                     continue;
                 }
+                if !solved.shows_growth() {
+                    // In shorter cells errors fall and grow less.
+                    if may_split {
+                        waiting.extend(split(&planned.cell));
+                        continue;
+                    }
+                    if options.require_tested_growth {
+                        return Err(Error::Accuracy(format!(
+                            "for x between {:.6e} and {:.6e} errors fall or grow by more than binary64 numbers show, so that their growth cannot be tested, as the options require: allow more cells",
+                            planned.cell.from.to_f64(),
+                            planned.cell.to.to_f64()
+                        )));
+                    }
+                    error_growth = ErrorGrowth::BeyondBinary64;
+                }
                 known &= run.estimates_hold(&solved.cell, &mut sizes);
                 for lane in &solved.cell.lanes {
                     representable(&lane.exponents(), options)?;
@@ -2417,6 +2467,7 @@ pub(super) fn transport_with(
                     rate,
                     reserve,
                     short: ran_out,
+                    ..
                 } = *solved;
                 short |= ran_out;
                 largest_own = worse(largest_own, own);

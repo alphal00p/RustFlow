@@ -17,8 +17,13 @@ const LARGEST_CHANGE: f64 = 0.1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorGrowth {
     /// The zeros of the denominators are known, and in every cell the points show the growth
-    /// of the errors to a tenth.
+    /// of the errors to a tenth. This is an estimate: for errors that come from other functions
+    /// it uses four sets of pseudo-random errors.
     Tested,
+    /// The zeros are known, but in a cell errors fall so far, or fall and grow again by so
+    /// much, that binary64 numbers do not show their growth, and the cells could not be made
+    /// shorter.
+    BeyondBinary64,
     /// The source does not know the zeros of its denominators.
     NotTested,
 }
@@ -27,6 +32,9 @@ impl std::fmt::Display for ErrorGrowth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let tested = match self {
             Self::Tested => "tested",
+            Self::BeyondBinary64 => {
+                "not tested, because in a cell errors fall or grow by more than binary64 numbers show"
+            }
             Self::NotTested => "not tested",
         };
         write!(

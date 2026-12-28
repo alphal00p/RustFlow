@@ -34,8 +34,9 @@ pub enum StartErrors {
     Estimated,
     /// The sum of the moduli, from one solution for every function: the largest
     /// error that start values with the stated errors can cause, up to the accuracy
-    /// of the solutions in binary64. The memory grows with the square of the number
-    /// of functions.
+    /// of the solutions in binary64. Behind a zero of a denominator that the points do not
+    /// resolve, their change is an estimate, see `docs/collocation.md`. The memory grows with
+    /// the square of the number of functions.
     SumOfModuli,
 }
 
