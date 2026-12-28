@@ -7,7 +7,7 @@ use super::planner::{
     halves,
 };
 use super::regular::Solutions;
-use super::repeats::{ErrorGrowth, ValueTest, compare, more_points};
+use super::repeats::{ErrorGrowth, Repeat, ValueTest, compare, more_points};
 use super::solver::{
     Carried, Check, Jump, LARGEST_OPEN, Layout, Origin, PROBE_SEED, PROBES, Probes, Problem,
     Solution, Work, first_probes, solve, weight,
@@ -62,8 +62,9 @@ pub enum Shortfall {
     /// found, see [`ClosePoles::ZerosNotFound`]: more digits do not help, another way or
     /// other functions can.
     ClosePoles,
-    /// The values changed in a repeat with more points, see [`ValueTest::NotSettled`]: more
-    /// `reserve_digits`, the matrix as rational functions or another way can help.
+    /// The values changed in a repeat with more points, or it failed, see
+    /// [`ValueTest::NotSettled`] and [`ValueTest::RepeatFailed`]: more `reserve_digits`, the
+    /// matrix as rational functions or another way can help.
     Unsettled,
 }
 
@@ -155,7 +156,9 @@ pub struct CollocationReport {
     /// transport uses the same weights.
     pub probe_seed: u64,
     /// Whether the sum of the three errors of every function is below the
-    /// target. They are estimates, so this is no proof. An error of the start values
+    /// target. It is false as well if the zeros of the denominators were not found, see
+    /// `close_poles`, or if a repeat did not settle the values, see `value_test`. The errors
+    /// are estimates, so this is no proof. An error of the start values
     /// that is larger than stated and that the equations allow stays invisible, and so
     /// does a close pair of poles if `close_poles` says that none was tested.
     pub target_met: bool,
@@ -1101,7 +1104,7 @@ impl Run<'_> {
 
     /// Solve a cell again with at least 60 % more points, from the end of the cell before in this
     /// repeat. `points` are those that have `samples`, the first `count` of them those of the
-    /// solution. `None` if there are not so many points or they cannot be solved.
+    /// solution. The repeat ends if there are not so many points or they cannot be solved.
     fn again(
         &mut self,
         number: usize,
@@ -1109,19 +1112,25 @@ impl Run<'_> {
         (mut points, count): (Vec<Rational>, usize),
         mut samples: Vec<SampleValues>,
         start: &Start,
-    ) -> Result<Option<Start>> {
+    ) -> Result<Repeat> {
         self.context.cancellation.check()?;
         let count = more_points(count);
         let all = count + self.plan.options.check_points;
         let more = cell_points(cell, self.connection, &self.left_out, all);
         points.extend(more.into_iter().skip(points.len()));
         if points.len() < all {
-            return Ok(None);
+            return Ok(Repeat::Ended(ValueTest::TooFewPoints));
         }
         let missing = samples.len()..all;
-        let (new, poles) = self.samples(cell, &points[missing.clone()], true, self.bits)?;
-        if !poles.is_empty() {
-            return Ok(None);
+        let (new, poles) = match self.samples(cell, &points[missing.clone()], true, self.bits) {
+            Ok(samples) => samples,
+            Err(error) => return Repeat::failed(error),
+        };
+        if let Some(pole) = poles.first() {
+            return Repeat::failed(Error::Numerical(format!(
+                "the matrix has a pole at the stored point x = {:.6}",
+                pole.to_f64()
+            )));
         }
         // The next cells of the transport itself do not depend on the repeat.
         let lost_bits = self.lost_bits;
@@ -1146,8 +1155,7 @@ impl Run<'_> {
         self.lost_bits = lost_bits;
         let lanes = match solutions {
             Ok(lanes) => lanes,
-            Err(Error::Limit(_) | Error::Numerical(_)) => return Ok(None),
-            Err(error) => return Err(error),
+            Err(error) => return Repeat::failed(error),
         };
         let mut solved = SolvedCell {
             cell: cell.clone(),
@@ -1156,7 +1164,7 @@ impl Run<'_> {
             lanes,
             jumps: Vec::new(),
         };
-        Ok(Some(solved.end(number, self.carried)))
+        Ok(Repeat::At(solved.end(number, self.carried)))
     }
 
     /// Look at every zero of a denominator that is closer to the cell than the points around
@@ -2299,7 +2307,11 @@ pub(super) fn transport_with(
     };
     let mut state = begin();
     // The repeat goes along with the transport, so that it can use its samples.
-    let mut repeat = options.repeat.then(begin);
+    let mut repeat = if options.repeat {
+        Repeat::At(begin())
+    } else {
+        Repeat::Ended(ValueTest::NotTested)
+    };
     let mut scales = start
         .values
         .iter()
@@ -2355,9 +2367,9 @@ pub(super) fn transport_with(
                 reserve_digits = reserve_digits.max(reserve);
                 slowest = slowest.min(rate);
                 state = cell.end(cells.len(), run.carried);
-                if let Some(from) = repeat.take() {
+                if let Repeat::At(from) = &repeat {
                     let points = ([&cell.nodes[1..], &after].concat(), cell.nodes.len() - 1);
-                    repeat = run.again(cells.len(), &cell.cell, points, samples, &from)?;
+                    repeat = run.again(cells.len(), &cell.cell, points, samples, from)?;
                 }
                 for (lane, scales) in cell.lanes.iter().zip(&mut scales) {
                     work.corrections = work.corrections.max(lane.work.corrections);
@@ -2370,7 +2382,7 @@ pub(super) fn transport_with(
             }
         }
     }
-    let value_test = compare(&state, repeat.as_ref());
+    let value_test = compare(&state, repeat);
     let last = cells.last().expect("a way has at least one cell");
     let ends = last.at(&last.cell.to);
     let dimension = source.dimension();
@@ -2430,7 +2442,7 @@ pub(super) fn transport_with(
         report.target_met = false;
         report.shortfall = Some(Shortfall::ClosePoles);
     }
-    if report.target_met && value_test == ValueTest::NotSettled {
+    if report.target_met && report.value_test.unsettled() {
         report.target_met = false;
         report.shortfall = Some(Shortfall::Unsettled);
     }

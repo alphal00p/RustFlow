@@ -1116,7 +1116,10 @@ fn stored_points_that_run_out_leave_the_values_untested() {
         LaneBoundary::supplied(source, point(0), lanes(&[(1, 101)]), values, 20)
     };
     let plan = plan(&source, &start(&source), &point(1), &options).unwrap();
-    for (extra, expected) in [(60, ValueTest::TestedByRepeat), (0, ValueTest::NotTested)] {
+    for (extra, expected) in [
+        (60, ValueTest::TestedByRepeat),
+        (0, ValueTest::TooFewPoints),
+    ] {
         let points = plan.points(extra);
         let table =
             TabulatedSource::record(&source, &line, &lanes(&[(1, 101)]), points, 256).unwrap();
