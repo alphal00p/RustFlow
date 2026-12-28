@@ -230,6 +230,32 @@ impl Expansion<'_> {
         }
         Solutions::Unknown
     }
+
+    /// The highest power of the small denominator in a solution of a block of functions alone,
+    /// zero if one of them is not regular. `inside` are the row, the column and the number of
+    /// the entries of the block.
+    pub(super) fn power_of(&self, dimension: usize, inside: &[(usize, usize, usize)]) -> usize {
+        let entries = inside
+            .iter()
+            .map(|&(row, column, _)| (row as u32, column as u32));
+        let entries = entries.collect::<Vec<_>>();
+        let of_order = |values: &Vec<Complex>| {
+            let values = inside.iter().map(|&(.., entry)| values[entry].clone());
+            values.collect()
+        };
+        let alone = Expansion {
+            dimension,
+            entries: &entries,
+            orders: self.orders.iter().map(of_order).collect(),
+            misfit: self.misfit.clone(),
+            rounding: self.rounding.clone(),
+            simple: self.simple,
+        };
+        match alone.solutions() {
+            Solutions::Regular { power, .. } => power,
+            Solutions::Unknown => 0,
+        }
+    }
 }
 
 /// Gauss and Jordan's elimination with the largest pivots: row and column of each, or

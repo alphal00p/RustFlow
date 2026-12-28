@@ -291,14 +291,16 @@ impl Solved {
         } = &self.cell;
         let width = Rational::from(&cell.to - &cell.from).to_f64();
         lanes.iter().enumerate().all(|(lane, solution)| {
-            let mut hidden = nodes.iter().zip(&solution.open.hidden);
-            hidden.all(|(node, hidden)| {
-                let known = self.regular.iter().filter(|(of, ..)| *of == lane);
-                let known = known.map(|(_, zero, power)| {
-                    let near = distance(node, zero).to_f64() / width;
-                    near.min(1.0).powi(*power as i32)
-                });
-                *hidden <= 1.0 || *hidden * known.product::<f64>() <= 1.0
+            solution.open.iter().enumerate().all(|(block, open)| {
+                let mut hidden = nodes.iter().zip(&open.hidden);
+                hidden.all(|(node, hidden)| {
+                    let known = self.regular.iter().filter(|(of, ..)| *of == lane);
+                    let known = known.map(|(_, zero, powers)| {
+                        let near = distance(node, zero).to_f64() / width;
+                        near.min(1.0).powi(powers[block] as i32)
+                    });
+                    *hidden <= 1.0 || *hidden * known.product::<f64>() <= 1.0
+                })
             })
         })
     }
@@ -501,6 +503,8 @@ struct Look {
     samples: Vec<Sample>,
     /// By lane.
     seen: Vec<Seen>,
+    /// By lane and block, see [`Solved::regular`].
+    powers: Vec<Vec<usize>>,
 }
 
 /// The same while the samples get better.
@@ -519,6 +523,7 @@ struct View {
 
 struct Verdict {
     solutions: Solutions,
+    powers: Vec<usize>,
     /// Whether the samples explain what the check has shown, and whether that is small next to
     /// every entry.
     rounded: bool,
@@ -652,8 +657,8 @@ struct Solved {
     /// The reserve of points that it needed.
     reserve: f64,
     /// Zeros of denominators next to which all solutions of a lane are regular, with the
-    /// highest power of the distance in one of them.
-    regular: Vec<(usize, (Rational, Rational), usize)>,
+    /// highest power of the distance in a solution of every block by itself.
+    regular: Vec<(usize, (Rational, Rational), Vec<usize>)>,
     /// Whether the points ran out while the errors still fell.
     short: bool,
 }
@@ -919,7 +924,8 @@ impl Run<'_> {
             open: 0.0,
         };
         for (solution, scales) in solutions.iter().zip(scales) {
-            quality.open = worse(quality.open, solution.open.largest);
+            let open = solution.open.iter().map(|open| open.largest);
+            quality.open = open.fold(quality.open, worse);
             let n = solution.defect.len() / solution.tail.len();
             let sizes = solution.scale.iter().zip(scales).map(|(a, b)| a.max(*b));
             let sizes = judged(&sizes.collect::<Vec<_>>(), self.resolution());
@@ -1282,10 +1288,11 @@ impl Run<'_> {
         let tests = tests.collect::<Vec<_>>();
         for (test, look) in tests.iter().filter_map(|test| Some((test, test.look?))) {
             for (lane, seen) in look.seen.iter().enumerate() {
-                if let Seen::Harmless { power, .. } = seen {
-                    let power = if test.near.paired { 2 * power } else { *power };
+                if let Seen::Harmless { power: 1.., .. } = seen {
+                    let degree = if test.near.paired { 2 } else { 1 };
+                    let powers = look.powers[lane].iter().map(|power| degree * power);
                     let zero = test.near.zero.clone();
-                    solved.regular.push((lane, zero, power));
+                    solved.regular.push((lane, zero, powers.collect()));
                 }
             }
         }
@@ -1510,6 +1517,7 @@ impl Run<'_> {
             fit: view.fit,
             samples: view.samples,
             seen,
+            powers: view.lanes.into_iter().map(|lane| lane.powers).collect(),
         });
         Ok(looks.collect())
     }
@@ -1567,8 +1575,16 @@ impl Run<'_> {
             };
             let scale = sizes.iter().map(exponent).collect::<Vec<_>>();
             let expansion = close.expansion(&fit, &at, entries, lane, &scale, &relative);
+            let solutions = expansion.solutions();
+            let powers = self.layout.blocks.iter().map(|block| match solutions {
+                Solutions::Regular { power: 1.., .. } => {
+                    expansion.power_of(block.components.len(), &block.inside)
+                }
+                _ => 0,
+            });
             Verdict {
-                solutions: expansion.solutions(),
+                powers: powers.collect(),
+                solutions,
                 rounded: expansion.rounding >= expansion.misfit,
                 simple: expansion.simple,
             }

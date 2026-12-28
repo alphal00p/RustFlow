@@ -69,7 +69,7 @@ const LONG_WORDS: usize = 2;
 pub(super) struct Block {
     pub(super) components: Vec<usize>,
     /// Row, column (both within the block) and entry of the pattern.
-    inside: Vec<(usize, usize, usize)>,
+    pub(super) inside: Vec<(usize, usize, usize)>,
     /// Row within the block, component and entry of the pattern.
     outside: Vec<(usize, usize, usize)>,
 }
@@ -887,8 +887,9 @@ pub(super) struct Solution {
     /// Largest change over the cell that the functions of earlier blocks can cause, by
     /// component: the integral of the moduli of their terms.
     pub(super) driven: Vec<f64>,
-    /// The growth of errors that the points leave open, without [`Problem::jumps`] only.
-    pub(super) open: Open,
+    /// The growth of errors that the points leave open in every block, without
+    /// [`Problem::jumps`] only.
+    pub(super) open: Vec<Open>,
     /// The probes at every node, `[(component * nodes + node) * count + probe]`;
     /// dropped when the next cell has its start.
     pub(super) probes: Probes,
@@ -1084,7 +1085,7 @@ pub(super) fn solve<const K: usize, const W: usize>(problem: &Problem<'_>) -> Re
         tail: vec![0.0; dimension],
         scale: vec![0.0; dimension],
         driven: vec![0.0; dimension],
-        open: Open::new(n),
+        open: Vec::new(),
         tests: match problem.zeros_known && problem.jumps.is_empty() {
             true => vec![(0.0, 0.0); dimension * n * TESTS],
             false => Vec::new(),
@@ -1101,7 +1102,7 @@ pub(super) fn solve<const K: usize, const W: usize>(problem: &Problem<'_>) -> Re
         // It does not depend on the jumps, and a cell is solved without them first.
         if problem.zeros_known && problem.jumps.is_empty() {
             let open = state.open(block, &factorisation);
-            state.open = state.open.or(&open);
+            state.open.push(open);
         }
     }
     Ok(Solution {
@@ -1131,7 +1132,7 @@ struct State<'a, const K: usize, const W: usize> {
     tail: Vec<f64>,
     scale: Vec<f64>,
     driven: Vec<f64>,
-    open: Open,
+    open: Vec<Open>,
     /// Errors that show what a block does to those after it, `[(component * n + node) * TESTS +
     /// test]`.
     tests: Vec<Pair>,
