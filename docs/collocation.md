@@ -132,8 +132,9 @@ early, and a way on which this does not help is refused. The test is an estimate
 close to the way that no point sees it is left to the test of the zeros below.
 
 `value_test` in the report belongs to the written values only. With the option `repeat` the
-transport is solved a second time, with at least 60 % more points in every cell, which takes
-about four times as long. The values and errors are always those of the first transport:
+transport is solved a second time, with at least 60 % more points in every cell. This takes the
+samples at the further points and a second solution with more unknowns. The values and errors
+are always those of the first transport:
 
 | `value_test` | Meaning |
 |---|---|
