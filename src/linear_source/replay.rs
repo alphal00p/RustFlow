@@ -274,3 +274,62 @@ impl<const K: usize> Replay<'_, K> {
         space.place = place;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::limbs::Portable;
+    use super::*;
+
+    /// No target is computed.
+    struct Nothing;
+
+    impl<const N: usize> Sink<N> for Nothing {
+        fn target(&mut self, _: usize, _: &mut [[Lanes; N]], _: &[i32; LANES]) {}
+    }
+
+    /// Pivot and entries of a row as they are kept, the pivot in units of its last place.
+    fn kept<const D: bool>(row: &[[Lanes; 4]], random: u64) -> ([f64; LANES], Vec<[Lanes; 3]>) {
+        let count = row.len() - 1;
+        let mut space = Space::<3, 4>::new(1, PIVOT_ITEMS + count);
+        space.work = [&[[Lanes::default(); 4]][..], row].concat();
+        space.random = Lanes([random; LANES]);
+        let mut engine = LimbEngine::<_, _, 3, 4, D> {
+            v: Portable,
+            numbers: &[],
+            space: &mut space,
+            sink: &mut Nothing,
+            slots: count + 2,
+            unit: [0; LANES],
+            products: 0,
+        };
+        engine.keep(0, 0, count);
+        (space.pivots[0].0, space.store[PIVOT_ITEMS..].to_vec())
+    }
+
+    #[test]
+    fn no_number_of_a_disturbed_row_can_be_a_short_one() {
+        // A pivot far below the entries of its row, all of them short binary numbers.
+        // Expected: whatever the random numbers are, no number is kept as its true value.
+        // Otherwise a loss of any size is hidden, once in some 10^5 rows.
+        let number = |limb: usize, value: u64| {
+            let mut number = [Lanes::default(); 4];
+            number[limb] = Lanes([value; LANES]);
+            number
+        };
+        let row = [
+            number(1, 1 << 40),
+            number(3, 1 << 45),
+            number(3, 3 << 40),
+            number(2, 0),
+        ];
+        let (pivot, entries) = kept::<false>(&row, 1);
+        assert!(pivot.iter().all(|pivot| pivot % 2.0 == 0.0));
+        assert!(entries.iter().all(|entry| entry[0] == Lanes::default()));
+        for random in 1..2000_u64 {
+            let (pivot, entries) = kept::<true>(&row, random.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            assert!(pivot.iter().all(|pivot| pivot % 2.0 != 0.0), "{random}");
+            let odd = |entry: &[Lanes; 3]| entry[0].0.iter().all(|limb| limb & 1 == 1);
+            assert!(entries.iter().all(odd), "{random}");
+        }
+    }
+}

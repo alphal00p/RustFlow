@@ -1155,3 +1155,46 @@ fn transports_through_many_cascades() {
     println!("cascades: {runs} runs, {bad} worse than stated");
     assert_eq!(bad, 0);
 }
+
+/// `J_k = a + b` for many `k`, and `I = a + t b` with a small `t`. The coefficient of `b` in
+/// `I` gets the difference of two random changes. With whole units of the last place they are equal
+/// for some numbers of words, and two replays of one length agreed in a number that had lost
+/// up to 124 of 160 bits. Expected: all bits, for every number of words, order and sign.
+/// Which numbers of words meet such an accident depends on the start of the random numbers; the rule
+/// against it is tested by `replays_that_agree_by_accident_are_repeated`.
+#[test]
+fn random_changes_that_cancel() {
+    let l = lanes(vec![q(1, 10)]);
+    let (mut bad, mut least) = (vec![], f64::INFINITY);
+    for (b, count, more) in [(1u32, 512u32, 47u32), (0, 392, 142)] {
+        for (e, sign) in [(100, 1), (170, 1), (560, 1), (100, -1), (170, -1)] {
+            let t = two(-e) * q(sign, 3);
+            let mut s = Sys::new(count + 3, vec![0, 1]);
+            for k in 0..=count {
+                let factor = if k == count { t.clone() } else { q(1, 1) };
+                s.rows.push(vec![(k + 2, c(1)), (1 - b, c(-1)), (b, c(-factor))]);
+            }
+            s.der[0] = vec![(0, 0, c(1))];
+            s.der[1] = vec![(0, 1, c(1))];
+            let options = RecordOptions { words: (2..count + 3).collect(), ..Default::default() };
+            let src = SystemSource::record(&s.build(), &options).unwrap();
+            let word = |u: u32| Word(vec![(u, vec![q(1, 1)])]);
+            for more in more - 4..more + 5 {
+                let mut words: Vec<Word> = (2..count + 2).map(word).collect();
+                words.extend((0..more).map(|_| word(1 - b)));
+                words.push(word(count + 2));
+                for bits in [90, 100, 160, 224] {
+                    let mut rows = src.reduce_words(&point(&unit_way()[0]), &l, &words, bits).unwrap();
+                    let row = rows.pop().unwrap().unwrap();
+                    let good = -err(&row.values[b as usize][0], &t);
+                    least = least.min(good - f64::from(bits));
+                    if good < f64::from(bits) {
+                        bad.push(format!("{sign} 2^-{e} / 3, {count} rows, {more} words: {good:.0} of {bits} bits"));
+                    }
+                }
+            }
+        }
+    }
+    println!("at least {least:.0} bits more than asked for");
+    assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+}
