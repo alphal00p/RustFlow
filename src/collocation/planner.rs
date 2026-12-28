@@ -69,6 +69,10 @@ pub struct CollocationOptions {
     /// [`super::ErrorGrowth`]. Only a source that knows the zeros of its denominators allows
     /// this.
     pub require_tested_growth: bool,
+    /// Repeat the transport once, with at least 60 % more points in every cell, and compare
+    /// the values, see [`super::ValueTest`]. The values and errors stay those of the first
+    /// transport. This takes about four times as long.
+    pub repeat: bool,
     /// Worker threads, up to 1024. The result does not depend on them, bit by bit.
     pub threads: usize,
 }
@@ -84,6 +88,7 @@ impl Default for CollocationOptions {
             max_cells: 16,
             start_errors: StartErrors::Estimated,
             require_tested_growth: false,
+            repeat: false,
             threads: 1,
         }
     }

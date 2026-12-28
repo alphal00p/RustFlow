@@ -5,6 +5,7 @@
 //! between the points.
 #![cfg(feature = "native")]
 use rug::{Complex, Float, Rational, float::Constant, ops::Pow};
+use std::sync::{Arc, Mutex};
 use symbolica::prelude::*;
 use symbolica_amflow::algebraic::{AlgebraicKinematicSystem, SquareRoot};
 use symbolica_amflow::collocation::*;
@@ -998,6 +999,28 @@ fn a_pole_on_the_way_where_only_the_wanted_solution_is_regular() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
+/// `y' = a y` from `y = 1` with points only, where `a` is 1 and at points outside `usual` larger
+/// by `more`. Without `usual` all points are noted in `asked`.
+fn with_surprises(
+    usual: Option<Vec<Rational>>,
+    more: Rational,
+    asked: Arc<Mutex<Vec<Rational>>>,
+) -> SampleSource {
+    let write = move |_: &Line, _: &LaneSet, x: &Rational, bits: u32, out: &mut SampleValues| {
+        asked.lock().unwrap().push(x.clone());
+        let usual = usual.as_ref().is_none_or(|usual| usual.contains(x));
+        let value = if usual {
+            one()
+        } else {
+            Rational::from(&more + 1u32)
+        };
+        out.set_real(0, 0, &Float::with_val(bits, value))?;
+        Ok(SampleReport::default())
+    };
+    let pattern = BlockPattern::new(1, vec![(0, 0)]).unwrap();
+    SampleSource::new("surprises", pattern, vec![], write)
+}
+
 fn with_options(
     source: &dyn ConnectionSource,
     start: &LaneBoundary,
@@ -1005,6 +1028,85 @@ fn with_options(
 ) -> Result<LaneTransport> {
     let plan = plan(source, start, &point(1), options)?;
     transport(source, start, &plan, &RunContext::default())
+}
+
+#[test]
+fn a_repeat_with_more_points_tests_the_values() {
+    // y' = y. The points that only the repeat takes show the same matrix, or a larger one. The
+    // values and errors must be those of a transport without a repeat, bit by bit.
+    let once = CollocationOptions {
+        digits: 16,
+        max_cells: 2,
+        ..Default::default()
+    };
+    let twice = CollocationOptions {
+        repeat: true,
+        ..once.clone()
+    };
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let source = with_surprises(None, one(), asked.clone());
+    let start = |source: &dyn ConnectionSource| {
+        let values = vec![vec![Complex::with_val(BITS, 1)]];
+        LaneBoundary::supplied(source, point(0), lanes(&[(1, 101)]), values, 20)
+    };
+    let first = with_options(&source, &start(&source), &once).unwrap();
+    assert_eq!(first.report.value_test, ValueTest::NotTested);
+    assert!(first.report.target_met);
+    let usual = asked.lock().unwrap().clone();
+    // The stated error is about 3e-20.
+    let cases = [
+        (Rational::new(), ValueTest::TestedByRepeat),
+        (ten(-24), ValueTest::TestedByRepeat),
+        (ten(-19), ValueTest::NotSettled),
+        (ten(-3), ValueTest::NotSettled),
+    ];
+    for (more, expected) in cases {
+        let source = with_surprises(Some(usual.clone()), more.clone(), asked.clone());
+        let result = with_options(&source, &start(&source), &twice).unwrap();
+        let report = &result.report;
+        println!(
+            "{more}: {}, {} samples after {}",
+            report.value_test, report.samples, first.report.samples
+        );
+        assert_eq!(report.value_test, expected, "{more}");
+        assert_eq!(report.target_met, expected == ValueTest::TestedByRepeat);
+        assert_eq!(
+            report.shortfall,
+            (!report.target_met).then_some(Shortfall::Unsettled)
+        );
+        assert_eq!(result.boundary.values, first.boundary.values);
+        assert_eq!(result.boundary.errors, first.boundary.errors);
+        assert_eq!(report.error_growth, ErrorGrowth::NotTested);
+        assert!(report.samples * 10 >= first.report.samples * 15);
+    }
+}
+
+#[test]
+fn stored_points_that_run_out_leave_the_values_untested() {
+    // y' = y with 200 stored points for a repeat, and with those of one transport only.
+    let source = explicit(&[matrix(&[&["1"]])], &lanes(&[(1, 101)]));
+    let options = CollocationOptions {
+        digits: 16,
+        repeat: true,
+        ..Default::default()
+    };
+    let line = Line {
+        from: point(0),
+        to: point(1),
+    };
+    let start = |source: &dyn ConnectionSource| {
+        let values = vec![vec![Complex::with_val(BITS, 1)]];
+        LaneBoundary::supplied(source, point(0), lanes(&[(1, 101)]), values, 20)
+    };
+    let plan = plan(&source, &start(&source), &point(1), &options).unwrap();
+    for (extra, expected) in [(60, ValueTest::TestedByRepeat), (0, ValueTest::NotTested)] {
+        let points = plan.points(extra);
+        let table =
+            TabulatedSource::record(&source, &line, &lanes(&[(1, 101)]), points, 256).unwrap();
+        let result = with_options(&table, &start(&table), &options).unwrap();
+        assert_eq!(result.report.value_test, expected, "{extra}");
+        assert!(result.report.target_met);
+    }
 }
 
 #[test]

@@ -7,7 +7,7 @@ use super::planner::{
     halves,
 };
 use super::regular::Solutions;
-use super::repeats::ErrorGrowth;
+use super::repeats::{ErrorGrowth, ValueTest, compare, more_points};
 use super::solver::{
     Carried, Check, Jump, LARGEST_OPEN, Layout, Origin, PROBE_SEED, PROBES, Probes, Problem,
     Solution, Work, first_probes, solve, weight,
@@ -62,6 +62,9 @@ pub enum Shortfall {
     /// found, see [`ClosePoles::ZerosNotFound`]: more digits do not help, another way or
     /// other functions can.
     ClosePoles,
+    /// The values changed in a repeat with more points, see [`ValueTest::NotSettled`]: more
+    /// `reserve_digits`, the matrix as rational functions or another way can help.
+    Unsettled,
 }
 
 /// Whether the matrix was tested next to the zeros of its denominators. A pair of poles
@@ -159,6 +162,9 @@ pub struct CollocationReport {
     /// Whether the growth of the equations between the points was tested. The stated errors
     /// belong to the values, provided the points resolve the true solution.
     pub error_growth: ErrorGrowth,
+    /// Whether the values were tested by a repeat with more points. The values and their
+    /// errors are always those of the first transport.
+    pub value_test: ValueTest,
     /// What helps if the target was missed.
     pub shortfall: Option<Shortfall>,
 }
@@ -1091,6 +1097,66 @@ impl Run<'_> {
             }
             count = (count + extra.clamp(3, 40)).min(largest);
         }
+    }
+
+    /// Solve a cell again with at least 60 % more points, from the end of the cell before in this
+    /// repeat. `points` are those that have `samples`, the first `count` of them those of the
+    /// solution. `None` if there are not so many points or they cannot be solved.
+    fn again(
+        &mut self,
+        number: usize,
+        cell: &Cell,
+        (mut points, count): (Vec<Rational>, usize),
+        mut samples: Vec<SampleValues>,
+        start: &Start,
+    ) -> Result<Option<Start>> {
+        self.context.cancellation.check()?;
+        let count = more_points(count);
+        let all = count + self.plan.options.check_points;
+        let more = cell_points(cell, self.connection, &self.left_out, all);
+        points.extend(more.into_iter().skip(points.len()));
+        if points.len() < all {
+            return Ok(None);
+        }
+        let missing = samples.len()..all;
+        let (new, poles) = self.samples(cell, &points[missing.clone()], true, self.bits)?;
+        if !poles.is_empty() {
+            return Ok(None);
+        }
+        // The next cells of the transport itself do not depend on the repeat.
+        let lost_bits = self.lost_bits;
+        for (index, sample) in missing.zip(new) {
+            points[index] = sample.x;
+            samples.push(sample.values);
+            self.lost_bits = self.lost_bits.max(sample.lost_bits);
+            self.samples += 1;
+        }
+        let mut nodes = vec![cell.from.clone()];
+        nodes.extend_from_slice(&points[..count]);
+        let none = vec![Vec::new(); start.len()];
+        let solutions = self.solve(
+            number,
+            cell,
+            &nodes,
+            &points[count..all],
+            &samples,
+            start,
+            &none,
+        );
+        self.lost_bits = lost_bits;
+        let lanes = match solutions {
+            Ok(lanes) => lanes,
+            Err(Error::Limit(_) | Error::Numerical(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut solved = SolvedCell {
+            cell: cell.clone(),
+            nodes,
+            words: self.words,
+            lanes,
+            jumps: Vec::new(),
+        };
+        Ok(Some(solved.end(number, self.carried)))
     }
 
     /// Look at every zero of a denominator that is closer to the cell than the points around
@@ -2064,7 +2130,7 @@ fn validate(
 ///
 /// The stated errors belong to the values, provided the points resolve the true solution.
 /// [`CollocationReport::error_growth`] says whether the growth of the equations between the
-/// points was tested.
+/// points was tested, and [`CollocationReport::value_test`] whether the values were.
 ///
 /// The result is the same, bit by bit, for every number of threads.
 pub fn transport(
@@ -2085,7 +2151,7 @@ pub fn transport(
         if best.report.target_met
             || matches!(
                 best.report.shortfall,
-                Some(Shortfall::Points | Shortfall::ClosePoles)
+                Some(Shortfall::Points | Shortfall::ClosePoles | Shortfall::Unsettled)
             )
             || !(-1.0..100.0).contains(&missing)
             || known && largest(&best.report.inherited).log10() > -digits
@@ -2151,6 +2217,7 @@ pub fn required_start_digits(
     }
     let mut options = plan.options.clone();
     options.digits = 5;
+    options.repeat = false;
     let plan = super::plan(source, &start, &plan.line.to, &options)?;
     let report = transport(source, &start, &plan, context)?.report;
     let needed = report
@@ -2218,19 +2285,21 @@ pub(super) fn transport_with(
         ));
     }
     run.regular_start()?;
-    let mut state = start
-        .values
-        .iter()
-        .zip(&start.errors)
-        .map(|(values, errors)| StartLane {
+    let begin = || {
+        let lanes = start.values.iter().zip(&start.errors);
+        let lanes = lanes.map(|(values, errors)| StartLane {
             point: Point {
                 values: values.clone(),
                 inherited: errors.clone(),
                 defect: vec![0.0; errors.len()],
             },
             probes: first_probes(errors, carried),
-        })
-        .collect::<Vec<_>>();
+        });
+        lanes.collect::<Vec<_>>()
+    };
+    let mut state = begin();
+    // The repeat goes along with the transport, so that it can use its samples.
+    let mut repeat = options.repeat.then(begin);
     let mut scales = start
         .values
         .iter()
@@ -2274,17 +2343,22 @@ pub(super) fn transport_with(
                 }
                 let Solved {
                     mut cell,
+                    after,
+                    samples,
                     own,
                     rate,
                     reserve,
                     short: ran_out,
-                    ..
                 } = *solved;
                 short |= ran_out;
                 largest_own = worse(largest_own, own);
                 reserve_digits = reserve_digits.max(reserve);
                 slowest = slowest.min(rate);
                 state = cell.end(cells.len(), run.carried);
+                if let Some(from) = repeat.take() {
+                    let points = ([&cell.nodes[1..], &after].concat(), cell.nodes.len() - 1);
+                    repeat = run.again(cells.len(), &cell.cell, points, samples, &from)?;
+                }
                 for (lane, scales) in cell.lanes.iter().zip(&mut scales) {
                     work.corrections = work.corrections.max(lane.work.corrections);
                     work.long_blocks += lane.work.long_blocks;
@@ -2296,6 +2370,7 @@ pub(super) fn transport_with(
             }
         }
     }
+    let value_test = compare(&state, repeat.as_ref());
     let last = cells.last().expect("a way has at least one cell");
     let ends = last.at(&last.cell.to);
     let dimension = source.dimension();
@@ -2324,6 +2399,7 @@ pub(super) fn transport_with(
         probe_seed: PROBE_SEED,
         target_met: true,
         error_growth,
+        value_test,
         shortfall: None,
     };
     let target = 10_f64.powi(-(options.digits as i32));
@@ -2353,6 +2429,10 @@ pub(super) fn transport_with(
     } else if report.close_poles == ClosePoles::ZerosNotFound {
         report.target_met = false;
         report.shortfall = Some(Shortfall::ClosePoles);
+    }
+    if report.target_met && value_test == ValueTest::NotSettled {
+        report.target_met = false;
+        report.shortfall = Some(Shortfall::Unsettled);
     }
     // The errors at the end are proportional to those of the start.
     let stated = start
