@@ -1638,6 +1638,7 @@ fn a_narrow_false_pair_is_no_obstacle() {
         let exact = Complex::with_val(BITS, f1 * (Float::with_val(BITS, 1).exp() + 1u32));
         let error = difference(&result.boundary.values[0][0], &exact);
         assert!(result.report.target_met, "{d}: {:?}", result.report);
+        assert_eq!(result.report.close_poles, ClosePoles::Tested);
         assert!(
             error <= result.boundary.errors[0][0] && error < 1e-20,
             "{d}"
@@ -1777,5 +1778,6 @@ fn a_target_is_not_met_if_the_zeros_of_the_denominators_are_not_found() {
     assert_eq!(connection.denominator_zeros(), None);
     if let Ok(result) = carried(&source, &[1.0], 10) {
         assert!(!result.report.target_met, "{:?}", result.report);
+        assert_eq!(result.report.close_poles, ClosePoles::ZerosNotFound);
     }
 }

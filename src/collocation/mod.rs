@@ -44,7 +44,8 @@ pub use pattern::BlockPattern;
 pub use planner::{CollocationOptions, CollocationPlan, StartErrors, plan};
 pub use source::{ExplicitSource, SampleSource, TabulatedSource};
 pub use transport::{
-    CollocationReport, LaneTransport, LineSolution, Shortfall, required_start_digits, transport,
+    ClosePoles, CollocationReport, LaneTransport, LineSolution, Shortfall, required_start_digits,
+    transport,
 };
 
 /// Exact coordinates, real and imaginary part, by variable.
@@ -228,6 +229,13 @@ pub trait LineConnection: Sync {
     /// them, which the report states.
     fn denominator_zeros(&self) -> Option<Vec<(Rational, Rational)>> {
         None
+    }
+
+    /// Whether the supplier has the denominators, so that `None` from
+    /// [`Self::denominator_zeros`] means that the search for their zeros failed. No
+    /// target counts as met then.
+    fn has_denominators(&self) -> bool {
+        false
     }
 
     /// Set every entry of the pattern in every lane at `x`, zeros too, accurate to

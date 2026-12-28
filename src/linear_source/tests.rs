@@ -3,8 +3,9 @@
 use super::*;
 use crate::RunContext;
 use crate::collocation::{
-    CollocationOptions, ConnectionSource, ExactPoint, LaneBoundary, LaneSet, Line, LineConnection,
-    SampleReport, SampleValues, Shortfall, StartErrors, TabulatedSource, plan, transport,
+    ClosePoles, CollocationOptions, ConnectionSource, ExactPoint, LaneBoundary, LaneSet, Line,
+    LineConnection, SampleReport, SampleValues, Shortfall, StartErrors, TabulatedSource, plan,
+    transport,
 };
 use rug::{Complex, Float, ops::Pow};
 use std::collections::BTreeMap;
@@ -1762,6 +1763,7 @@ fn a_relation_removes_a_false_pole_from_the_way() {
         assert_eq!(result.report.shortfall, Some(Shortfall::StartValues));
         // Nothing protects against a singular point that is not among the walls.
         assert_eq!(result.report.denominator_zeros, None);
+        assert_eq!(result.report.close_poles, ClosePoles::NotTested);
         let all = source.all_values(&result.boundary).unwrap();
         for (lane, exact) in exact.iter().enumerate() {
             for (f, exact) in exact.iter().enumerate() {

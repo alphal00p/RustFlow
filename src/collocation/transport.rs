@@ -48,6 +48,36 @@ pub enum Shortfall {
     /// `guard_digits` if the supplier follows the requested bits, otherwise it
     /// has to give better samples.
     Samples,
+    /// The errors are below the target, but the zeros of the denominators were not
+    /// found, see [`ClosePoles::ZerosNotFound`]: more digits do not help, another way or
+    /// other functions can.
+    ClosePoles,
+}
+
+/// Whether the matrix was tested next to the zeros of its denominators. A pair of poles
+/// that is closer to the way than the points around it can change the solution without
+/// any other trace, see `docs/collocation.md` for the size that hides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClosePoles {
+    /// All zeros are known, and those next to the way were tested.
+    Tested,
+    /// The supplier cannot know the zeros. `target_met` holds if there is no such pair.
+    NotTested,
+    /// The supplier has the denominators, but did not find their zeros. Then `target_met`
+    /// is false.
+    ZerosNotFound,
+}
+
+impl std::fmt::Display for ClosePoles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Tested => "close pairs of poles tested",
+            Self::NotTested => "close pairs of poles not tested",
+            Self::ZerosNotFound => {
+                "close pairs of poles not tested: the zeros of the denominators were not found"
+            }
+        })
+    }
 }
 
 /// What one transport found out about itself. The lists have one number for
@@ -93,6 +123,8 @@ pub struct CollocationReport {
     /// the source does not know its zeros: a singular point in a gap between two
     /// points would then go unnoticed.
     pub denominator_zeros: Option<usize>,
+    /// The same in words, to be stated beside `target_met`.
+    pub close_poles: ClosePoles,
     /// Stored points that were left out because the matrix has a pole there.
     pub left_out: Vec<Rational>,
     /// Whether the start of the way was tested for a pole of the matrix, where start
@@ -111,7 +143,8 @@ pub struct CollocationReport {
     pub probe_seed: u64,
     /// Whether the sum of the three errors of every function is below the
     /// target. They are estimates, so this is no proof. An error of the start values
-    /// that is larger than stated and that the equations allow stays invisible.
+    /// that is larger than stated and that the equations allow stays invisible, and so
+    /// does a close pair of poles if `close_poles` says that none was tested.
     pub target_met: bool,
     /// What helps if the target was missed.
     pub shortfall: Option<Shortfall>,
@@ -1470,7 +1503,10 @@ pub fn transport(
         let defect = largest(&best.report.defect);
         let missing = defect.log10() + digits;
         if best.report.target_met
-            || best.report.shortfall == Some(Shortfall::Points)
+            || matches!(
+                best.report.shortfall,
+                Some(Shortfall::Points | Shortfall::ClosePoles)
+            )
             || !(-1.0..100.0).contains(&missing)
             || known && largest(&best.report.inherited).log10() > -digits
         {
@@ -1675,6 +1711,11 @@ pub(super) fn transport_with(
         lost_digits: f64::from(run.lost_bits) * std::f64::consts::LOG10_2,
         reserve_digits,
         denominator_zeros: run.zeros.as_ref().map(|_| run.tested),
+        close_poles: match &run.zeros {
+            Some(_) => ClosePoles::Tested,
+            None if connection.has_denominators() => ClosePoles::ZerosNotFound,
+            None => ClosePoles::NotTested,
+        },
         left_out: run.left_out.clone(),
         start_tested: run.start_tested,
         corrections: work.corrections,
@@ -1708,6 +1749,9 @@ pub(super) fn transport_with(
         } else {
             Shortfall::Samples
         });
+    } else if report.close_poles == ClosePoles::ZerosNotFound {
+        report.target_met = false;
+        report.shortfall = Some(Shortfall::ClosePoles);
     }
     // The errors at the end are proportional to those of the start.
     let stated = start

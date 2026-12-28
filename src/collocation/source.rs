@@ -608,6 +608,10 @@ impl LineConnection for RationalLine<'_> {
         &self.pattern
     }
 
+    fn has_denominators(&self) -> bool {
+        true
+    }
+
     fn denominator_zeros(&self) -> Option<Vec<(Rational, Rational)>> {
         let coordinate = [self.from.clone(), self.step.clone()];
         let polynomials = self
@@ -1262,6 +1266,10 @@ impl ConnectionLine<'_> {
 impl LineConnection for ConnectionLine<'_> {
     fn pattern(&self) -> &BlockPattern {
         &self.pattern
+    }
+
+    fn has_denominators(&self) -> bool {
+        true
     }
 
     fn denominator_zeros(&self) -> Option<Vec<(Rational, Rational)>> {

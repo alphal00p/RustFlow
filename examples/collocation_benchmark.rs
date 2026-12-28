@@ -136,6 +136,7 @@ fn report(line: &mut Value, report: &CollocationReport) {
         line["growth_median_largest"] = json!([growth[growth.len() / 2], largest]);
     }
     line["target_met"] = report.target_met.into();
+    line["close_poles"] = report.close_poles.to_string().into();
 }
 
 struct Arguments {
