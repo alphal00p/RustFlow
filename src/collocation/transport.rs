@@ -41,6 +41,9 @@ const LARGEST_GROWTH: f64 = 1e10;
 /// Largest number of bits of the samples next to a zero of a denominator.
 const MOST_BITS: u32 = 1024;
 
+/// Bits for what the equations can make of a change next to such a zero later.
+const FURTHER: u32 = 40;
+
 /// Repetitions of a transport that misses its target.
 const REPETITIONS: usize = 2;
 
@@ -946,6 +949,11 @@ impl Run<'_> {
         hold
     }
 
+    /// The largest relative error that a cell may add.
+    fn target(&self) -> f64 {
+        10_f64.powi(-(self.plan.options.digits as i32)) * 10_f64.powf(-self.reserve)
+    }
+
     /// Solve one cell, with more points until the errors are below the target.
     fn cell(
         &mut self,
@@ -970,7 +978,7 @@ impl Run<'_> {
         }
         let may_split = may_split && self.connection.points().is_none();
         let whole = 10_f64.powi(-(options.digits as i32));
-        let target = whole * 10_f64.powf(-self.reserve);
+        let target = self.target();
         let mut samples: Vec<SampleValues> = Vec::new();
         let more = (self.reserve / planned.rate).ceil() as usize;
         let mut count = (planned.points + more).min(largest);
@@ -1278,23 +1286,33 @@ impl Run<'_> {
         // Behind a zero that the points do not resolve the errors go through the cell once
         // more with their jumps. So they do where the equations turn the reserve for the
         // others into more than a small change of an error; it can fall behind a jump, so the
-        // smallest one there decides.
+        // smallest one there decides. A small change is added to the errors.
         let samples_at = &solved.samples[..nodes.len() - 1];
-        let matters = lanes.iter().zip(&all).enumerate();
-        let mut matters = matters.map(|(lane, (solution, jumps))| {
-            if jumps.list.is_empty() || jumps.close {
-                return jumps.close;
+        let mut matters = all.iter().any(|jumps| jumps.close);
+        let mut follows = Vec::new();
+        for (lane, (solution, jumps)) in lanes.iter().zip(&all).enumerate() {
+            if matters || jumps.list.is_empty() {
+                follows.push(None);
+                continue;
             }
             let reach = self.reach(samples_at, lane, &width);
             let after = |node: usize| jumps.list.iter().any(|jump| jump.after[node]);
-            let errors = least_errors(solution, &(0..nodes.len()).map(after).collect::<Vec<_>>());
-            let mut pairs = jumps.sizes.iter().zip(&errors);
-            pairs.any(|(sizes, errors)| {
-                let driven = self.driven(&reach, sizes);
-                driven.iter().zip(errors).any(|(d, e)| *d > 0.1 * e)
-            })
-        });
-        let again = if matters.any(|matters| matters) {
+            let after = (0..nodes.len()).map(after).collect::<Vec<_>>();
+            let errors = least_errors(solution, &after);
+            let driven = [0, 1].map(|kind| self.driven(&reach, &jumps.sizes[kind]));
+            let mut pairs = driven.iter().flatten().zip(errors.iter().flatten());
+            // Also if it is not a number.
+            matters = pairs.any(|(driven, error)| !(*driven <= 0.1 * error));
+            follows.push(Some((driven, after)));
+        }
+        if !matters {
+            for (jumps, follow) in all.iter_mut().zip(follows) {
+                if let Some((driven, after)) = follow {
+                    self.follow(number, jumps, &driven, after);
+                }
+            }
+        }
+        let again = if matters {
             let lists = all.iter().map(|jumps| jumps.list.clone());
             let lists = lists.collect::<Vec<_>>();
             let (after, samples) = (&solved.after, &solved.samples);
@@ -1345,13 +1363,13 @@ impl Run<'_> {
     /// If all solutions are regular at a zero up to a small number `left`, they can still
     /// change by more: the denominator is smaller there than at the points around it, and
     /// that of other such zeros between the same points can be so too. The samples get enough
-    /// bits to bring `left` times all these ratios below a hundredth of the target, divided
-    /// by the number of zeros.
+    /// bits to bring `left` times all these ratios below a hundredth of the target of a cell,
+    /// divided by the number of zeros. What follows from it can grow on the way to the end, so
+    /// they get [`FURTHER`] bits more if they can.
     fn looks(&mut self, cell: &Cell, near: &[Near], sizes: &[Vec<f64>]) -> Result<Vec<Look>> {
         const ROUNDS: usize = 3;
-        let whole = 10_f64.powi(-(self.plan.options.digits as i32));
         let zeros = self.zeros.as_ref().map_or(1, |zeros| zeros.len().max(1));
-        let share = 0.01 * whole / zeros as f64;
+        let share = 0.01 * self.target() / zeros as f64;
         let near = near.iter().filter_map(|near| match &near.kind {
             Kind::Close(influence) => Some((near, influence)),
             Kind::Resolved(_) => None,
@@ -1379,17 +1397,19 @@ impl Run<'_> {
                     });
             Some(left.clone() << depth.sum::<f64>().ceil() as i32)
         };
+        let wish = share * 0.5_f64.powi(FURTHER as i32);
         for round in 1..ROUNDS {
             let mut wanted = Vec::new();
             for (index, view) in views.iter().enumerate() {
                 let (mut more, mut shorter) = (0, false);
                 for (lane, seen) in view.lanes.iter().enumerate() {
                     match change(&views, index, lane) {
-                        Some(change) if change <= share => {}
+                        Some(change) if change <= wish => {}
                         Some(change) if seen.rounded => {
-                            let missing = (change / share).get_exp().unwrap_or(0);
+                            let missing = (change / wish).get_exp().unwrap_or(0);
                             more = more.max(missing.max(0) as u32 + 10);
                         }
+                        Some(change) if change <= share => {}
                         // A real zero on the way has no length of its own.
                         Some(_) => shorter |= near[index].0.away.is_zero(),
                         // A pole, or a zero that these bits do not show to be none.
@@ -1502,7 +1522,7 @@ impl Run<'_> {
         more: u32,
         sizes: &[Vec<f64>],
     ) -> Result<View> {
-        let bits = self.bits + 2 * close.depth().ceil() as u32 + 64 + more;
+        let bits = self.bits + 2 * close.depth().ceil() as u32 + 64 + FURTHER + more;
         let bits = bits.min(MOST_BITS);
         let (samples, _) = self.samples(cell, &close.places, false, bits)?;
         self.samples += samples.len();
@@ -1563,6 +1583,35 @@ impl Run<'_> {
             driven[row as usize] += times(*reach, changes[column as usize]);
         }
         driven
+    }
+
+    /// Add small changes that follow from `jumps` in every function to them.
+    fn follow(&self, number: usize, jumps: &mut Jumps, driven: &[Vec<f64>; 2], after: Vec<bool>) {
+        let mut probes = self.no_probes(driven[0].len());
+        for (c, (inherited, own)) in driven[0].iter().zip(&driven[1]).enumerate() {
+            add(&mut jumps.sizes[0][c], *inherited);
+            add(&mut jumps.sizes[1][c], *own);
+            self.own_probes(&mut probes, (number, usize::MAX), c, inherited + own);
+        }
+        jumps.list.push(Jump {
+            after,
+            // The errors do not go through this cell again.
+            step: Vec::new(),
+            probes,
+        });
+    }
+
+    fn no_probes(&self, dimension: usize) -> Probes {
+        [(); 2].map(|()| vec![0.0; dimension * self.carried.count()])
+    }
+
+    /// Add an error of the transport itself, with a direction of its own among the functions.
+    /// `place` is the number of the cell and that of the zero.
+    fn own_probes(&self, probes: &mut Probes, place: (usize, usize), c: usize, error: f64) {
+        let first = c * self.carried.count() + self.carried.boundary;
+        for (probe, value) in probes[0][first..][..PROBES].iter_mut().enumerate() {
+            *value += error * weight(Origin::Zero, place.0, place.1, 1 + c, PROBES + probe);
+        }
     }
 
     /// Both sides of the equations of one lane at a place, for the solution and for its
@@ -1700,8 +1749,18 @@ impl Run<'_> {
                             divide: !self.lost_from_start(cell, near, *power, SHORTER),
                         });
                     }
-                    for (total, change) in jumps.sizes[1].iter_mut().zip(changes) {
-                        add(total, *change);
+                    // However small it is here, the equations can make it larger later.
+                    let mut probes = self.no_probes(dimension);
+                    for (c, change) in changes.iter().enumerate() {
+                        add(&mut jumps.sizes[1][c], *change);
+                        self.own_probes(&mut probes, (number, place), c, *change);
+                    }
+                    if changes.iter().any(|change| *change != 0.0) {
+                        jumps.list.push(Jump {
+                            after: test.after.clone(),
+                            step: test.step.clone(),
+                            probes,
+                        });
                     }
                     continue;
                 }
@@ -1760,7 +1819,7 @@ impl Run<'_> {
                 }
                 (None, Kind::Close(_)) => unreachable!("a look for every such zero"),
             };
-            let mut probes = [(); 2].map(|()| vec![0.0; dimension * count]);
+            let mut probes = self.no_probes(dimension);
             let mut first = vec![0.0; dimension];
             for (c, gain) in gains.iter().enumerate() {
                 let ((change, size), needed) = gain.solution;
@@ -1825,10 +1884,7 @@ impl Run<'_> {
                 }
                 for (c, change) in beyond.into_iter().enumerate() {
                     add(&mut jumps.sizes[1][c], change);
-                    for probe in 0..PROBES {
-                        let weight = weight(Origin::Zero, number, place, 1 + c, PROBES + probe);
-                        probes[0][c * count + carried.boundary + probe] += change * weight;
-                    }
+                    self.own_probes(&mut probes, (number, place), c, change);
                 }
             }
             if probes.iter().flatten().any(|change| *change != 0.0) {
