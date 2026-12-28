@@ -1253,6 +1253,48 @@ fn a_repeat_that_fails_does_not_settle_the_values() {
 }
 
 #[test]
+fn growth_that_binary64_numbers_do_not_show_is_not_called_tested() {
+    // y' = -450 y falls by 1e-195, and y' = 280 (x - 1/2) y by 1e-15 up to the middle, from where
+    // it rises again. Expected: with one cell the growth is not tested, and refused if the
+    // options require the test; with more of them the way is divided and the growth tested.
+    let mut bad = Vec::new();
+    for (name, slope, end) in [("falls", "-450", -450), ("falls and rises", "280*x-140", 0)] {
+        let source = explicit(&[matrix(&[&[slope]])], &lanes(&[(1, 101)]));
+        let values = vec![vec![Complex::with_val(BITS, 1)]];
+        let start = LaneBoundary::supplied(&source, point(0), lanes(&[(1, 101)]), values, 30);
+        for (max_cells, require) in [(1, false), (1, true), (100, false), (100, true)] {
+            let options = CollocationOptions {
+                digits: 16,
+                max_points: 300,
+                max_cells,
+                require_tested_growth: require,
+                ..Default::default()
+            };
+            let result = match with_options(&source, &start, &options) {
+                Ok(result) => result,
+                Err(Error::Accuracy(why)) if max_cells == 1 && require => {
+                    println!("{name}: refused: {why}");
+                    continue;
+                }
+                Err(error) => {
+                    bad.push(format!("{name}, {max_cells} cells: {error}"));
+                    continue;
+                }
+            };
+            let words = result.report.error_growth.to_string();
+            println!("{name}: {} cells: {words}", result.report.cells);
+            let tested = words.ends_with("between the points: tested.");
+            if tested != (max_cells > 1) || result.report.cells > max_cells {
+                bad.push(format!("{name}, {} cells: {words}", result.report.cells));
+            }
+            let exact = Float::with_val(BITS, end).exp();
+            honest(&mut bad, name, Ok(result), &[exact]);
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
 fn growth_that_cannot_be_tested_is_refused_on_request() {
     // y' = y as a formula, whose denominators are known, and at points.
     let options = CollocationOptions {
