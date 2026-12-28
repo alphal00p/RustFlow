@@ -583,6 +583,11 @@ impl Grid {
         self.t.len()
     }
 
+    /// Positions of the nodes, from 0 to 1.
+    pub(super) fn places(&self) -> Vec<f64> {
+        self.t.iter().map(Float::to_f64).collect()
+    }
+
     /// `l_j(x)` and `dl_j/dx` for a point of the cell that is no node.
     pub(super) fn between(&self, cell: &Cell, x: &Rational) -> (Vec<Float>, Vec<Float>) {
         let bits = self.bits;

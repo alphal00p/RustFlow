@@ -35,6 +35,7 @@ pub(crate) mod parallel;
 mod pattern;
 mod planner;
 mod regular;
+mod repeats;
 mod solver;
 mod source;
 #[cfg(test)]
@@ -44,6 +45,7 @@ mod transport;
 use arithmetic::Words;
 pub use pattern::BlockPattern;
 pub use planner::{CollocationOptions, CollocationPlan, StartErrors, plan};
+pub use repeats::ErrorGrowth;
 pub use source::{ExplicitSource, SampleSource, TabulatedSource};
 pub use transport::{
     ClosePoles, CollocationReport, LaneTransport, LineSolution, Shortfall, required_start_digits,

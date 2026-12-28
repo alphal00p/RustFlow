@@ -65,6 +65,10 @@ pub struct CollocationOptions {
     pub max_cells: usize,
     /// How the errors of the start values are carried.
     pub start_errors: StartErrors,
+    /// Refuse unless the growth of the equations between the points is tested, see
+    /// [`super::ErrorGrowth`]. Only a source that knows the zeros of its denominators allows
+    /// this.
+    pub require_tested_growth: bool,
     /// Worker threads, up to 1024. The result does not depend on them, bit by bit.
     pub threads: usize,
 }
@@ -79,6 +83,7 @@ impl Default for CollocationOptions {
             check_points: 2,
             max_cells: 16,
             start_errors: StartErrors::Estimated,
+            require_tested_growth: false,
             threads: 1,
         }
     }

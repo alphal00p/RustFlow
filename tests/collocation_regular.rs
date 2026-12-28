@@ -942,11 +942,13 @@ fn errors_that_reach_a_function_through_a_coupling() {
                 "points, c {c}, d {d}: error over the stated one {:.3}",
                 ratio(&result, &exact)
             );
+            assert_eq!(result.report.error_growth, ErrorGrowth::NotTested);
             let entry = format!("{c}*({d})/((x-2/5)^2+({d})^2)");
             let zero = ["0"; 3];
             let rows: [&[&str]; 3] = [&zero, &[&entry, "0", &format!("-{entry}")], &zero];
             let mut result = run(&rows, &[one(), one(), one()], 20, 16);
             if let Ok(result) = &mut result {
+                assert_eq!(result.report.error_growth, ErrorGrowth::Tested);
                 println!(
                     "formula, c {c}, d {d}: error over the stated one {:.3}",
                     ratio(result, &exact)
@@ -994,4 +996,43 @@ fn a_pole_on_the_way_where_only_the_wanted_solution_is_regular() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+fn with_options(
+    source: &dyn ConnectionSource,
+    start: &LaneBoundary,
+    options: &CollocationOptions,
+) -> Result<LaneTransport> {
+    let plan = plan(source, start, &point(1), options)?;
+    transport(source, start, &plan, &RunContext::default())
+}
+
+#[test]
+fn growth_that_cannot_be_tested_is_refused_on_request() {
+    // y' = y as a formula, whose denominators are known, and at points.
+    let options = CollocationOptions {
+        require_tested_growth: true,
+        ..Default::default()
+    };
+    let start = |source: &dyn ConnectionSource| {
+        let values = vec![vec![Complex::with_val(BITS, 1)]];
+        LaneBoundary::supplied(source, point(0), lanes(&[(1, 101)]), values, 30)
+    };
+    let formula = explicit(&[matrix(&[&["1"]])], &lanes(&[(1, 101)]));
+    let result = with_options(&formula, &start(&formula), &options).unwrap();
+    assert!(result.report.target_met);
+    let words = result.report.error_growth.to_string();
+    assert!(
+        words.ends_with("The growth of the equations between the points: tested."),
+        "{words}"
+    );
+    let points = at_points(1, &[(0, 0, 1, 0, 0)], one());
+    let refused = with_options(&points, &start(&points), &options);
+    assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
+    let free = with_options(&points, &start(&points), &CollocationOptions::default()).unwrap();
+    let words = free.report.error_growth.to_string();
+    assert!(
+        words.ends_with("The growth of the equations between the points: not tested."),
+        "{words}"
+    );
 }

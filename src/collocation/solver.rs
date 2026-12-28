@@ -864,6 +864,8 @@ pub(super) struct Problem<'a> {
     pub(super) sample_error: f64,
     /// Factor on the defects at the checks, from [`Grid::gaps`].
     pub(super) gaps: f64,
+    /// Whether the zeros of the denominators are known. Then the growth of errors is tested.
+    pub(super) zeros_known: bool,
     /// Factorise in long arithmetic from the start.
     pub(super) long: bool,
     /// Its cancellation is looked at between blocks and corrections.
@@ -885,6 +887,9 @@ pub(super) struct Solution {
     /// Largest change over the cell that the functions of earlier blocks can cause, by
     /// component: the integral of the moduli of their terms.
     pub(super) driven: Vec<f64>,
+    /// Largest part of the growth of errors that the points leave open, see [`State::open`];
+    /// without [`Problem::jumps`] only.
+    pub(super) open: f64,
     /// The probes at every node, `[(component * nodes + node) * count + probe]`;
     /// dropped when the next cell has its start.
     pub(super) probes: Probes,
@@ -961,6 +966,63 @@ fn remainder(tail: f64, scale: f64, n: usize) -> f64 {
     }
 }
 
+/// Largest part of the errors at the end of a cell that the points may leave open.
+pub(super) const LARGEST_OPEN: f64 = 0.1;
+/// Sets of errors of all functions, with weights, that test how blocks drive each other.
+const TESTS: usize = 4;
+fn size(value: Pair) -> f64 {
+    value.0.hypot(value.1)
+}
+
+fn plus(a: Pair, b: Pair) -> Pair {
+    (a.0 + b.0, a.1 + b.1)
+}
+
+fn times(a: Pair, b: Pair) -> Pair {
+    (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+}
+
+fn by(a: Pair, factor: f64) -> Pair {
+    (a.0 * factor, a.1 * factor)
+}
+
+/// `a b^-1` for matrices of `m` rows, or `None` if `b` has no inverse.
+fn quotient(a: &[Pair], b: &[Pair], m: usize) -> Option<Vec<Pair>> {
+    // Elimination in the columns of both.
+    let (mut a, mut b) = (a.to_vec(), b.to_vec());
+    let mut order = Vec::with_capacity(m);
+    for row in 0..m {
+        let left = (0..m).filter(|column| !order.contains(column));
+        let pivot = left.max_by(|&i, &j| size(b[row * m + i]).total_cmp(&size(b[row * m + j])))?;
+        let value = b[row * m + pivot];
+        let square = value.0 * value.0 + value.1 * value.1;
+        if !(square > 0.0 && square.is_finite()) {
+            return None;
+        }
+        let inverse = (value.0 / square, -value.1 / square);
+        for matrix in [&mut a, &mut b] {
+            for line in matrix.chunks_mut(m) {
+                line[pivot] = times(line[pivot], inverse);
+            }
+        }
+        for column in (0..m).filter(|column| *column != pivot) {
+            let factor = b[row * m + column];
+            for matrix in [&mut a, &mut b] {
+                for line in matrix.chunks_mut(m) {
+                    let change = times(factor, line[pivot]);
+                    line[column] = (line[column].0 - change.0, line[column].1 - change.1);
+                }
+            }
+        }
+        order.push(pivot);
+    }
+    // Now the column `order[row]` of `b` is the unit vector `row`.
+    let sorted = a
+        .chunks(m)
+        .flat_map(|line| order.iter().map(|&column| line[column]));
+    Some(sorted.collect())
+}
+
 /// Solve one cell in one lane. `K` words, `W = K + 2`.
 pub(super) fn solve<const K: usize, const W: usize>(problem: &Problem<'_>) -> Result<Solution> {
     let n = problem.grid.len();
@@ -981,6 +1043,11 @@ pub(super) fn solve<const K: usize, const W: usize>(problem: &Problem<'_>) -> Re
         tail: vec![0.0; dimension],
         scale: vec![0.0; dimension],
         driven: vec![0.0; dimension],
+        largest_open: 0.0,
+        tests: match problem.zeros_known && problem.jumps.is_empty() {
+            true => vec![(0.0, 0.0); dimension * n * TESTS],
+            false => Vec::new(),
+        },
         work: Work::default(),
         problem,
     };
@@ -990,6 +1057,11 @@ pub(super) fn solve<const K: usize, const W: usize>(problem: &Problem<'_>) -> Re
     for block in &problem.layout.blocks {
         let factorisation = state.block(block)?;
         state.measure(block, &factorisation);
+        // It does not depend on the jumps, and a cell is solved without them first.
+        if problem.zeros_known && problem.jumps.is_empty() {
+            let open = state.open(block, &factorisation);
+            state.largest_open = open.into_iter().fold(state.largest_open, f64::max);
+        }
     }
     Ok(Solution {
         values: state.values,
@@ -998,6 +1070,7 @@ pub(super) fn solve<const K: usize, const W: usize>(problem: &Problem<'_>) -> Re
         tail: state.tail,
         scale: state.scale,
         driven: state.driven,
+        open: state.largest_open,
         probes: state.errors,
         work: state.work,
     })
@@ -1017,6 +1090,10 @@ struct State<'a, const K: usize, const W: usize> {
     tail: Vec<f64>,
     scale: Vec<f64>,
     driven: Vec<f64>,
+    largest_open: f64,
+    /// Errors that show what a block does to those after it, `[(component * n + node) * TESTS +
+    /// test]`.
+    tests: Vec<Pair>,
     work: Work,
 }
 
@@ -1348,6 +1425,266 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
             }
         }
         self.propagate(block, factorisation, &defects);
+    }
+
+    /// How much of the growth of errors in a block the points leave open, for errors that are
+    /// in the block already and for those that come from the functions before it.
+    ///
+    /// Errors are solutions of the equations too, and they can need many more points than the
+    /// solution, which is the only one that the number of points follows. Take one solution
+    /// `Y_j` for an error of each function `j` of the block at the start. What their
+    /// polynomials leave of the equations at the checks, `r`, acts like further errors on
+    /// the way, and an error at a node `i` changes the end by `Y(end) Y(i)^-1` times itself.
+    /// This is compared with the errors that the start makes at the end. The same is done with
+    /// the last coefficients of the derivatives that [`TESTS`] sets of errors of the functions
+    /// before the block cause in it. What these add to the equations is not smooth by itself
+    /// next to a pole at which all solutions are regular: the block takes the pole away.
+    ///
+    /// Only for sources that know the zeros of their denominators: a pole on the way at which
+    /// the true solution is regular and the others are not is refused there, and looks like
+    /// growth without end here.
+    fn open(&mut self, block: &Block, factorisation: &Factorisation) -> [f64; 2] {
+        let problem = self.problem;
+        let grid = problem.grid;
+        let (n, m) = (grid.len(), block.components.len());
+        let width = m + TESTS;
+        let places = grid.places();
+        let value = |sample: &SampleValues, entry: usize| -> Pair {
+            let index = entry * problem.lanes + problem.lane;
+            let imaginary = sample.imaginary.as_ref();
+            (
+                sample.real.binary64(index, 0),
+                imaginary.map_or(0.0, |b| b.binary64(index, 0)),
+            )
+        };
+        // `dy/dt` from the functions before the block, by function, test and node.
+        let mut driven = vec![(0.0, 0.0); m * TESTS * n];
+        for &(c, column, entry) in &block.outside {
+            for i in 1..n {
+                let a = by(value(problem.samples[i - 1], entry), problem.slopes[i]);
+                let tests = &self.tests[(column * n + i) * TESTS..][..TESTS];
+                for (test, error) in tests.iter().enumerate() {
+                    let sum = &mut driven[(c * TESTS + test) * n + i];
+                    *sum = plus(*sum, times(a, *error));
+                }
+            }
+        }
+        // The last coefficients of a function that is known at all nodes but the start: of the
+        // function times the position, which is zero there.
+        let last = |row: &[Pair]| {
+            let coefficient = |which: usize| {
+                let terms = row.iter().zip(&places).enumerate().skip(1);
+                let terms = terms.map(|(j, (value, t))| {
+                    by(*value, grid.coefficients.binary64(which * n + j, 0) * t)
+                });
+                size(terms.fold((0.0, 0.0), plus))
+            };
+            (0..3.min(n)).map(coefficient).sum::<f64>()
+        };
+        let rounding = scaled(1.0, 2 - problem.bits as i32);
+        let known = block.components.iter().map(|&c| {
+            let known = problem.inherited[c] + problem.earlier[c];
+            known + self.scale[c] * rounding
+        });
+        let mut known = known.collect::<Vec<_>>();
+        let mut largest = known.iter().copied().fold(0.0, f64::max);
+        if largest == 0.0 {
+            largest = driven.iter().map(|value| size(*value)).fold(0.0, f64::max);
+        }
+        if largest == 0.0 {
+            return [0.0; 2];
+        }
+        // A function that is exactly zero.
+        known
+            .iter_mut()
+            .filter(|known| **known == 0.0)
+            .for_each(|known| *known = largest);
+        let mut right = [(); 2].map(|()| vec![0.0; factorisation.size * width]);
+        for i in 1..n {
+            for (c, known) in known.iter().enumerate() {
+                let row = (i - 1) * m + c;
+                let scale = -factorisation.scales[row];
+                let start = -grid.derivative.binary64(i * n, 0) * known;
+                right[0][row * width + c] = scaled(start, scale);
+                for test in 0..TESTS {
+                    let value = by(driven[(c * TESTS + test) * n + i], 1.0 / problem.slopes[i]);
+                    right[0][row * width + m + test] = scaled(value.0, scale);
+                    right[1][row * width + m + test] = scaled(value.1, scale);
+                }
+            }
+        }
+        let [re, im] = &mut right;
+        factorisation.solve(re, im, width);
+        // By node and function: `Y`, and the solutions for errors from outside that start at 0.
+        let mut nodes = vec![vec![(0.0, 0.0); m * width]];
+        for (c, known) in known.iter().enumerate() {
+            nodes[0][c * width + c].0 = *known;
+        }
+        for i in 1..n {
+            let range = (i - 1) * m * width..i * m * width;
+            let pairs = re[range.clone()].iter().zip(&im[range]);
+            nodes.push(pairs.map(|(a, b)| (*a, *b)).collect());
+        }
+        // The sums of the moduli of the rows of `Y`.
+        let sums = |matrix: &[Pair]| {
+            let row = |row: &[Pair]| row[..m].iter().map(|value| size(*value)).sum();
+            matrix.chunks(width).map(row).collect::<Vec<f64>>()
+        };
+        // In units of the largest values, by function.
+        let mut scales = vec![0.0_f64; m];
+        for values in &nodes {
+            for (scale, sum) in scales.iter_mut().zip(sums(values)) {
+                *scale = scale.max(sum);
+            }
+        }
+        for matrix in &mut nodes {
+            for (row, scale) in matrix.chunks_mut(width).zip(&scales) {
+                row.iter_mut()
+                    .for_each(|value| *value = by(*value, 1.0 / scale));
+            }
+        }
+        // The derivatives of the solutions for errors from outside, and the terms in them.
+        let mut largest = vec![0.0_f64; m];
+        for (c, scale) in scales.iter().enumerate() {
+            for value in &mut driven[c * TESTS * n..][..TESTS * n] {
+                *value = by(*value, 1.0 / scale);
+                largest[c] = largest[c].max(size(*value));
+            }
+        }
+        for (i, matrix) in nodes.iter().enumerate().skip(1) {
+            for &(c, column, entry) in &block.inside {
+                let a = by(value(problem.samples[i - 1], entry), problem.slopes[i]);
+                let a = by(a, scales[column] / scales[c]);
+                for test in 0..TESTS {
+                    let term = times(a, matrix[column * width + m + test]);
+                    let sum = &mut driven[(c * TESTS + test) * n + i];
+                    *sum = plus(*sum, term);
+                    largest[c] = largest[c].max(size(term));
+                }
+            }
+        }
+        let driven_rest = |rows: &[Pair]| {
+            rows.chunks(n)
+                .map(|row| last(row) * n as f64)
+                .fold(0.0, f64::max)
+        };
+        let driven_rests = driven
+            .chunks(TESTS * n)
+            .map(driven_rest)
+            .collect::<Vec<_>>();
+        let combined = |nodes: &[Vec<Pair>], factors: &mut dyn Iterator<Item = f64>| {
+            let mut result = vec![(0.0, 0.0); m * width];
+            for (values, factor) in nodes.iter().zip(factors) {
+                for (sum, value) in result.iter_mut().zip(values) {
+                    *sum = plus(*sum, by(*value, factor));
+                }
+            }
+            result
+        };
+        let of_words = |words: &'_ Words, offset: usize| {
+            (0..n)
+                .map(|j| words.binary64(offset + j, 0))
+                .collect::<Vec<_>>()
+        };
+        // What is left of the equations, and what binary64 numbers alone leave of it.
+        let rests = |nodes: &[Vec<Pair>]| {
+            let mut rests = vec![0.0; m];
+            for row in 0..3.min(n) {
+                let factors = of_words(&grid.coefficients, row * n);
+                let tails = sums(&combined(nodes, &mut factors.into_iter()));
+                rests
+                    .iter_mut()
+                    .zip(tails)
+                    .for_each(|(rest, tail)| *rest += tail * n as f64);
+            }
+            let mut noise = vec![f64::EPSILON * (n * n) as f64; m];
+            for check in problem.checks {
+                let values = combined(nodes, &mut of_words(&check.values, 0).into_iter());
+                let mut left = combined(nodes, &mut of_words(&check.derivatives, 0).into_iter());
+                let mut largest = vec![0.0; m];
+                for &(c, column, entry) in &block.inside {
+                    let a = by(value(check.sample, entry), scales[column] / scales[c]);
+                    for j in 0..m {
+                        let change = times(a, values[column * width + j]);
+                        let left = &mut left[c * width + j];
+                        *left = plus(*left, by(change, -1.0));
+                    }
+                    largest[c] += size(a);
+                }
+                for (c, left) in sums(&left).into_iter().enumerate() {
+                    rests[c] = f64::max(rests[c], left * check.slope * problem.gaps);
+                    let numbers = f64::EPSILON * 10.0 * n as f64 * largest[c] * check.slope;
+                    noise[c] = f64::max(noise[c], numbers);
+                }
+            }
+            (rests, noise)
+        };
+        // What they do to the end, which is the first node behind the start.
+        let square = |matrix: &[Pair]| {
+            matrix
+                .chunks(width)
+                .flat_map(|row| row[..m].to_vec())
+                .collect::<Vec<_>>()
+        };
+        let largest_change = |nodes: &[Vec<Pair>], rests: &[f64], noise: &[f64], ends: &[f64]| {
+            let seen = rests.iter().zip(noise);
+            let seen = seen.map(|(rest, noise)| if *rest > 10.0 * noise { *rest } else { 0.0 });
+            let seen = seen.collect::<Vec<_>>();
+            let end = square(&nodes[1]);
+            let mut open = 0.0_f64;
+            for (i, matrix) in nodes.iter().enumerate().filter(|(i, _)| *i != 1) {
+                // At the start nothing can hide behind the noise.
+                let rests = if i == 0 { rests } else { &seen };
+                if rests.iter().all(|rest| *rest == 0.0) {
+                    continue;
+                }
+                let Some(growth) = quotient(&end, &square(matrix), m) else {
+                    continue;
+                };
+                for (row, end) in growth.chunks(m).zip(ends) {
+                    let change = row.iter().zip(rests).map(|(a, rest)| size(*a) * rest);
+                    let change = change.sum::<f64>();
+                    // Also if it is not a number.
+                    if change > 0.0 && !(change <= open * end) {
+                        open = change / end;
+                    }
+                }
+            }
+            if open.is_nan() { f64::INFINITY } else { open }
+        };
+        let mut ends = sums(&nodes[1]);
+        let (left, noise) = rests(&nodes);
+        let inside = largest_change(&nodes, &left, &noise, &ends);
+        // The errors of this block for those after it.
+        for (i, matrix) in nodes.iter().enumerate() {
+            for (c, (&component, row)) in block
+                .components
+                .iter()
+                .zip(matrix.chunks(width))
+                .enumerate()
+            {
+                for test in 0..TESTS {
+                    let mut error = row[m + test];
+                    for (j, value) in row[..m].iter().enumerate() {
+                        let start = block.components[j];
+                        let weight = weight(Origin::Boundary, problem.cell, start, 0, test);
+                        error = plus(error, by(*value, weight));
+                    }
+                    self.tests[(component * n + i) * TESTS + test] = by(error, scales[c]);
+                }
+            }
+        }
+        for (end, row) in ends.iter_mut().zip(nodes[1].chunks(width)) {
+            *end += row[m..]
+                .iter()
+                .map(|value| size(*value))
+                .fold(0.0, f64::max);
+        }
+        let noise = largest
+            .iter()
+            .map(|largest| f64::EPSILON * 10.0 * n as f64 * largest);
+        let noise = noise.collect::<Vec<_>>();
+        [inside, largest_change(&nodes, &driven_rests, &noise, &ends)]
     }
 
     /// Carry errors with weights through a block: those of the boundary, and

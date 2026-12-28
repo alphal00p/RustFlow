@@ -7,9 +7,10 @@ use super::planner::{
     halves,
 };
 use super::regular::Solutions;
+use super::repeats::ErrorGrowth;
 use super::solver::{
-    Carried, Check, Jump, Layout, Origin, PROBE_SEED, PROBES, Probes, Problem, Solution, Work,
-    first_probes, solve, weight,
+    Carried, Check, Jump, LARGEST_OPEN, Layout, Origin, PROBE_SEED, PROBES, Probes, Problem,
+    Solution, Work, first_probes, solve, weight,
 };
 use super::{ConnectionSource, LaneBoundary, LineConnection, SampleValues, parallel};
 use crate::{Error, Result, RunContext};
@@ -155,6 +156,9 @@ pub struct CollocationReport {
     /// that is larger than stated and that the equations allow stays invisible, and so
     /// does a close pair of poles if `close_poles` says that none was tested.
     pub target_met: bool,
+    /// Whether the growth of the equations between the points was tested. The stated errors
+    /// belong to the values, provided the points resolve the true solution.
+    pub error_growth: ErrorGrowth,
     /// What helps if the target was missed.
     pub shortfall: Option<Shortfall>,
 }
@@ -403,6 +407,8 @@ struct Quality {
     tail: f64,
     /// Whether the errors of the start values hide the own ones.
     hidden: bool,
+    /// Largest part of the growth of errors that the points leave open.
+    open: f64,
 }
 
 /// A zero of a denominator that is tested in a cell.
@@ -887,8 +893,10 @@ impl Run<'_> {
             own: 0.0,
             tail: 0.0,
             hidden: true,
+            open: 0.0,
         };
         for (solution, scales) in solutions.iter().zip(scales) {
+            quality.open = worse(quality.open, solution.open);
             let n = solution.defect.len() / solution.tail.len();
             let sizes = solution.scale.iter().zip(scales).map(|(a, b)| a.max(*b));
             let sizes = judged(&sizes.collect::<Vec<_>>(), self.resolution());
@@ -959,6 +967,8 @@ impl Run<'_> {
         let mut count = (planned.points + more).min(largest);
         // The error and the number of points when the polynomials had converged.
         let mut converged: Option<(f64, usize)> = None;
+        // What was open of the growth of errors with fewer points.
+        let mut before: Option<(f64, usize)> = None;
         loop {
             self.context.cancellation.check()?;
             let missing = samples.len()..count + checks;
@@ -1011,7 +1021,8 @@ impl Run<'_> {
             };
             // Without this the coefficients tell nothing about the rest, and neither
             // do the other numbers: the solution can be another function.
-            let falls = quality.tail <= LEAST_FALL;
+            let known = quality.open <= LARGEST_OPEN;
+            let falls = quality.tail <= LEAST_FALL && known;
             if falls && (quality.own <= 0.5 * target || quality.hidden) {
                 return solved(solutions, quality.own, false);
             }
@@ -1029,8 +1040,19 @@ impl Run<'_> {
             }
             let missing = (quality.own / (0.3 * target)).log10().clamp(0.0, 1000.0);
             let extra = (missing / rate.max(0.1)).ceil() as usize + 1;
+            let extra = if known { extra } else { extra.max(count / 3) };
             let hopeless = count >= 24 && count + extra > 2 * options.max_points;
             // Shorter cells are cheaper than points that will not be enough.
+            let grows = !known
+                && before
+                    .replace((quality.open, count))
+                    .is_some_and(|(open, points)| {
+                        let fall = (open / quality.open).log10() / (count - points) as f64;
+                        let more = (quality.open / LARGEST_OPEN).log10() / fall;
+                        // Also if it is not a number.
+                        !(fall > 0.0 && more <= (largest - count) as f64)
+                    });
+            let hopeless = hopeless || grows;
             if count == largest || (hopeless && may_split) {
                 if may_split {
                     return Ok(Outcome::Split);
@@ -1052,7 +1074,9 @@ impl Run<'_> {
                     )
                 });
                 let lost = f64::from(self.lost_bits) * std::f64::consts::LOG10_2;
-                let cause = if lost >= 1.0 {
+                let cause = if !known {
+                    "solutions with other start values, which show how the errors grow, need more points or cells than the options allow, or a singular point".into()
+                } else if lost >= 1.0 {
                     format!(
                         "the samples are worse than asked for by {lost:.0} digits, or a singular point"
                     )
@@ -1968,6 +1992,7 @@ impl Run<'_> {
                     1 + self.lost_bits.min(4096) as i32 - self.bits as i32,
                 ),
                 gaps,
+                zeros_known: self.zeros.is_some(),
                 long: self.long,
                 context: self.context,
             };
@@ -2036,6 +2061,10 @@ fn validate(
 /// target at the end, the whole transport is repeated, at most twice, with as many
 /// more digits in the arithmetic as were missing and in every cell as the way
 /// costs, if the supplier can give them.
+///
+/// The stated errors belong to the values, provided the points resolve the true solution.
+/// [`CollocationReport::error_growth`] says whether the growth of the equations between the
+/// points was tested.
 ///
 /// The result is the same, bit by bit, for every number of threads.
 pub fn transport(
@@ -2179,6 +2208,15 @@ pub(super) fn transport_with(
         start_tested: true,
         carried,
     };
+    let error_growth = match run.zeros {
+        Some(_) => ErrorGrowth::Tested,
+        None => ErrorGrowth::NotTested,
+    };
+    if options.require_tested_growth && error_growth != ErrorGrowth::Tested {
+        return Err(Error::Unsupported(
+            "the source does not know the zeros of its denominators, so that the growth of the equations between the points cannot be tested, as the options require; give the matrix as rational functions".into(),
+        ));
+    }
     run.regular_start()?;
     let mut state = start
         .values
@@ -2285,6 +2323,7 @@ pub(super) fn transport_with(
         working_bits: bits,
         probe_seed: PROBE_SEED,
         target_met: true,
+        error_growth,
         shortfall: None,
     };
     let target = 10_f64.powi(-(options.digits as i32));
