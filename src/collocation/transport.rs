@@ -1,10 +1,12 @@
 //! The transport over the cells of a plan, its error estimate and its solution.
 use super::arithmetic::{Words, dispatch, words_for};
-use super::grid::{Cell, DefectShape, Gaps, Grid, defect_shape};
+use super::close::{Close, Fit, Parts, Place, Strength, add};
+use super::grid::{Cell, DefectShape, Gaps, Grid, Influence, defect_shape};
 use super::planner::{
     CollocationOptions, CollocationPlan, LARGEST_RATE, PlannedCell, cell_points, first_points,
     halves,
 };
+use super::regular::Solutions;
 use super::solver::{
     Carried, Check, Jump, Layout, Origin, PROBE_SEED, PROBES, Probes, Problem, Solution, Work,
     first_probes, solve, weight,
@@ -12,7 +14,7 @@ use super::solver::{
 use super::{ConnectionSource, LaneBoundary, LineConnection, SampleValues, parallel};
 use crate::{Error, Result, RunContext};
 use rug::{Complex, Float, Rational};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Distance from a zero of a denominator, over the length of the cell, at which a
 /// point counts as a pole of the matrix.
@@ -30,6 +32,13 @@ const LARGEST_ERROR: f64 = 0.1;
 /// Bits for distances and rests next to a zero of a denominator: their exponents
 /// can be outside of the range of binary64.
 const PLACE_BITS: u32 = 64;
+
+/// Largest growth of an error between the start of a cell and the points next to it. The
+/// probes are binary64 numbers and lose more than that.
+const LARGEST_GROWTH: f64 = 1e10;
+
+/// Largest number of bits of the samples next to a zero of a denominator.
+const MOST_BITS: u32 = 1024;
 
 /// Repetitions of a transport that misses its target.
 const REPETITIONS: usize = 2;
@@ -119,7 +128,7 @@ pub struct CollocationReport {
     /// rounding stopped the gain.
     pub reserve_digits: f64,
     /// Zeros of denominators of the matrix that lie closer to the way than the
-    /// points around them and were tested with a sample of their own. `None` if
+    /// points around them and were tested with samples of their own. `None` if
     /// the source does not know its zeros: a singular point in a gap between two
     /// points would then go unnoticed.
     pub denominator_zeros: Option<usize>,
@@ -182,10 +191,10 @@ struct SolvedCell {
 }
 
 /// Values of one lane at one point with both kinds of absolute errors.
-struct Point {
-    values: Vec<Complex>,
-    inherited: Vec<f64>,
-    defect: Vec<f64>,
+pub(super) struct Point {
+    pub(super) values: Vec<Complex>,
+    pub(super) inherited: Vec<f64>,
+    pub(super) defect: Vec<f64>,
 }
 
 impl SolvedCell {
@@ -352,13 +361,13 @@ impl LineSolution {
 }
 
 /// Start values of a cell with their errors.
-struct StartLane {
-    point: Point,
+pub(super) struct StartLane {
+    pub(super) point: Point,
     probes: Probes,
 }
 
 /// The start of a cell, by lane.
-type Start = Vec<StartLane>;
+pub(super) type Start = Vec<StartLane>;
 
 /// Everything that stays the same for all cells.
 struct Run<'a> {
@@ -376,7 +385,7 @@ struct Run<'a> {
     samples: usize,
     lost_bits: u32,
     /// Zeros of the denominators, if the source knows them.
-    zeros: Option<Vec<(Rational, Rational)>>,
+    zeros: Option<BTreeMap<(Rational, Rational), usize>>,
     /// How many of them had a test of their own.
     tested: usize,
     /// Stored points at which the matrix has a pole.
@@ -399,40 +408,107 @@ struct Quality {
 /// A zero of a denominator that is tested in a cell.
 struct Near {
     zero: (Rational, Rational),
+    /// Whether its conjugate is a zero too, which is tested with it.
+    paired: bool,
     /// The point of the cell that is next to it.
     next: Rational,
     /// Its distance from the cell.
     away: Float,
-    /// Whether the points around it are closer to each other than to it.
-    resolved: bool,
-    /// Where the equations are tested.
-    places: Vec<Rational>,
-    /// Shape of the rest, if more than its value next to the zero is needed.
-    shape: Option<DefectShape>,
-    /// Factor on the integral over the shape, or on the distance times the rest.
-    weight: f64,
+    /// The points on both sides that are much farther from it than the cell.
+    around: [Rational; 2],
+    kind: Kind,
+}
+
+/// How a zero is tested.
+enum Kind {
+    /// The points around it are closer to each other than to it: the rest of the equations
+    /// has this shape.
+    Resolved(DefectShape),
+    /// The points do not see what happens there, see [`Close`].
+    Close(Influence),
 }
 
 impl Near {
-    /// What a singular point at this zero adds to the solution on the way past it, and a
-    /// modulus with a reserve. `parts` are the rests of [`Rest`] at the places; without a
-    /// shape there is one, and it is multiplied by the distance.
-    fn jump(&self, parts: &[(f64, f64)]) -> ((f64, f64), f64) {
-        let modulus = |part: &(f64, f64)| part.0.hypot(part.1);
-        let Some(shape) = &self.shape else {
-            // A single pole or a pair leaves `pi` times the matrix times the solution.
-            let jump = [parts[0].0, parts[0].1].map(|part| -std::f64::consts::PI * part);
-            return ((jump[0], jump[1]), self.weight * modulus(&parts[0]));
-        };
-        let size = self.weight * shape.integral(parts);
-        let direction = parts.iter().find(|part| modulus(part) > 0.0);
-        let jump = direction.map_or((0.0, 0.0), |part| {
-            let factor = -size / modulus(part);
-            (times(factor, part.0), times(factor, part.1))
-        });
-        (jump, size)
+    /// Whether a cell so much shorter ends far enough from the zero.
+    fn leaves(&self, width: &Float, shorter: u32) -> bool {
+        self.away > Float::with_val(PLACE_BITS, width / shorter)
+    }
+
+    /// Whether both lie between the same points.
+    fn meets(&self, other: &Self) -> bool {
+        self.around[0] < other.around[1] && other.around[0] < self.around[1]
     }
 }
+
+/// What the samples next to a zero show of all solutions in one lane.
+enum Seen {
+    /// The points lose nothing there. The highest power of the small denominator in a
+    /// solution, and how much every function can change.
+    Harmless { power: usize, changes: Vec<f64> },
+    /// The matrix has a pole there that counts. Whether shorter cells can show that it does
+    /// not, and whether it is a simple one.
+    Pole {
+        strength: Strength,
+        sharp: bool,
+        simple: bool,
+    },
+}
+
+/// The samples next to a zero that the points of a cell do not resolve.
+struct Look {
+    close: Close,
+    fit: Fit,
+    samples: Vec<Sample>,
+    /// By lane.
+    seen: Vec<Seen>,
+}
+
+/// The same while the samples get better.
+struct View {
+    close: Close,
+    /// See [`Run::close`].
+    length: u32,
+    bits: u32,
+    /// Those asked for beyond the usual ones.
+    more: u32,
+    fit: Fit,
+    samples: Vec<Sample>,
+    /// By lane.
+    lanes: Vec<Verdict>,
+}
+
+struct Verdict {
+    solutions: Solutions,
+    /// Whether the samples explain what the check has shown, and whether that is small next to
+    /// every entry.
+    rounded: bool,
+    simple: bool,
+}
+
+/// What one function gains on the way past a zero that a singular point there would explain:
+/// for the solution, with the errors that explain it instead (0: the own ones, 1: with the
+/// inherited ones, 2: none), and for every probe.
+struct Gain {
+    solution: (Change, usize),
+    probes: Vec<Change>,
+}
+
+/// What a singular point of this shape adds to the solution. `parts` are the rests of the
+/// equations at its places.
+fn jump(shape: &DefectShape, parts: &[(f64, f64)]) -> Change {
+    let modulus = |part: &(f64, f64)| part.0.hypot(part.1);
+    // Twice, for what is not constant next to the pole.
+    let size = 2.0 * shape.integral(parts);
+    let direction = parts.iter().find(|part| modulus(part) > 0.0);
+    let jump = direction.map_or((0.0, 0.0), |part| {
+        let factor = -size / modulus(part);
+        (times(factor, part.0), times(factor, part.1))
+    });
+    (jump, size)
+}
+
+/// A change of a function and a modulus with a reserve.
+type Change = ((f64, f64), f64);
 
 /// What the two sides of the equations leave at a place, `dy/dx - A y`.
 struct Rest {
@@ -448,8 +524,64 @@ struct Rest {
     exponent: i32,
 }
 
-/// Which nodes lie behind a place, and [`Grid::step`] there.
-type Step = (Vec<bool>, Vec<f64>);
+/// The test of one zero next to a cell.
+struct Test<'a> {
+    near: &'a Near,
+    look: Option<&'a Look>,
+    samples: &'a [Sample],
+    /// Number of the first of its places in the cell.
+    first: usize,
+    /// Weights of the nodes at every place, for values and derivatives.
+    rows: Vec<(Vec<Float>, Vec<Float>)>,
+    /// Which nodes lie behind the zero, and [`Grid::step`] there.
+    after: Vec<bool>,
+    step: Vec<f64>,
+}
+
+/// Why a zero of a denominator stops the transport.
+struct Obstacle<'a> {
+    near: &'a Near,
+    why: Why,
+    /// Whether shorter cells can help.
+    divide: bool,
+}
+
+enum Why {
+    /// This function has a singular point there.
+    Singular(usize),
+    /// The errors of this function are known to first order only, which is not enough.
+    Strong(usize),
+    /// The matrix has a pole of higher order, or another zero is too close.
+    NotSimple,
+    /// Another zero lies between the same points.
+    Together,
+    /// The errors grow too much from the start of the cell on.
+    Start,
+}
+
+impl std::fmt::Display for Why {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Singular(c) => write!(
+                f,
+                "is a singular point of the solution of function {c} that is not among the walls"
+            ),
+            Self::Strong(c) => write!(
+                f,
+                "is so strong that the errors of function {c} behind it are not known: its change by the errors changes the functions at this zero once more; choose another way, or functions for which the matrix has no pole there"
+            ),
+            Self::NotSimple => f.write_str(
+                "is not a simple pole of the matrix, or another zero is too close to it, so that the errors behind it are not known; choose another way, or functions for which the matrix has simple poles",
+            ),
+            Self::Together => f.write_str(
+                "can change the solution, and another zero lies next to it, so that the errors behind them are not known; choose another way",
+            ),
+            Self::Start => f.write_str(
+                "is so close to the start of a cell that the errors there grow by more than binary64 numbers can show; choose another way, or functions for which the matrix has no pole there",
+            ),
+        }
+    }
+}
 
 /// What the zeros of denominators add to the errors of one lane in one cell.
 struct Jumps {
@@ -457,6 +589,8 @@ struct Jumps {
     sizes: [Vec<f64>; 2],
     /// The same for the probes, by place.
     list: Vec<Jump>,
+    /// Whether a zero among them is not resolved.
+    close: bool,
 }
 
 /// A sample and the point at which it was taken.
@@ -508,6 +642,12 @@ fn distance(x: &Rational, zero: &(Rational, Rational)) -> Float {
     real.hypot(&Float::with_val(64, &zero.1))
 }
 
+/// Relative error of the entries of samples taken with `bits` bits.
+fn relative(samples: &[Sample], bits: u32) -> Float {
+    let lost = samples.iter().map(|sample| sample.lost_bits).max();
+    Float::with_val(PLACE_BITS, 1) << (8 + lost.unwrap_or(0).min(4096) as i32 - bits as i32)
+}
+
 /// Refuse functions whose errors have no binary64 number. `exponents` are those
 /// of the largest value of every function.
 fn representable(exponents: &[Option<i32>], options: &CollocationOptions) -> Result<()> {
@@ -549,6 +689,25 @@ fn worse(a: f64, b: f64) -> f64 {
     }
 }
 
+/// The least errors of every function at the nodes `after` a place, as in
+/// [`largest_errors`].
+fn least_errors(solution: &Solution, after: &[bool]) -> [Vec<f64>; 2] {
+    let least = |errors: &[f64]| {
+        let least = |errors: &[f64]| {
+            let errors = errors.iter().zip(after).filter(|(_, after)| **after);
+            errors
+                .map(|(error, _)| *error)
+                .fold(f64::INFINITY, f64::min)
+        };
+        errors.chunks(after.len()).map(least).collect::<Vec<_>>()
+    };
+    let own = least(&solution.defect).into_iter().zip(&solution.tail);
+    [
+        least(&solution.inherited),
+        own.map(|(defect, tail)| defect + tail).collect(),
+    ]
+}
+
 /// The largest errors of every function in a cell: those from the boundary, and all others.
 fn largest_errors(solution: &Solution) -> [Vec<f64>; 2] {
     let n = solution.defect.len() / solution.tail.len();
@@ -580,7 +739,7 @@ impl Run<'_> {
             return Ok(());
         }
         if let Some(zeros) = &self.zeros
-            && zeros.iter().all(|zero| distance(&start, zero) > AT_A_POLE)
+            && zeros.keys().all(|zero| distance(&start, zero) > AT_A_POLE)
         {
             return Ok(());
         }
@@ -624,12 +783,24 @@ impl Run<'_> {
         cell: &Cell,
         points: &[Rational],
         apart: bool,
+        bits: u32,
     ) -> Result<(Vec<Sample>, Vec<Rational>)> {
         let entries = self.connection.pattern().entries().len();
         let lanes = self.plan.lanes.values.len();
         let middle = Rational::from(&cell.from + &cell.to) / 2u32;
-        // Small next to the distances of the points of a cell.
-        let mut step = Rational::from(&cell.to - &cell.from) / (1u32 << 14);
+        // Small next to the distances of the points.
+        let mut step = Rational::from(&cell.to - &cell.from) >> 14u32;
+        if !apart {
+            let mut sorted = points.iter().collect::<Vec<_>>();
+            sorted.sort_unstable();
+            let distances = sorted
+                .windows(2)
+                .map(|pair| Rational::from(pair[1] - pair[0]));
+            step = distances.fold(
+                step,
+                |step, x| if x > 0 { step.min(x >> 6u32) } else { step },
+            );
+        }
         let mut places = points.to_vec();
         let mut samples = points.iter().map(|_| None).collect::<Vec<_>>();
         let mut missing = (0..points.len()).collect::<Vec<_>>();
@@ -641,11 +812,11 @@ impl Run<'_> {
                 .collect::<Vec<_>>();
             let mut values = asked
                 .iter()
-                .map(|_| SampleValues::new(entries, lanes, self.bits))
+                .map(|_| SampleValues::new(entries, lanes, bits))
                 .collect::<Result<Vec<_>>>()?;
             let reports = self.connection.sample_many(
                 &asked,
-                self.bits,
+                bits,
                 self.plan.options.threads,
                 self.context,
                 &mut values,
@@ -661,7 +832,7 @@ impl Run<'_> {
                     && self
                         .zeros
                         .iter()
-                        .flatten()
+                        .flat_map(BTreeMap::keys)
                         .any(|zero| distance(x, zero) <= limit)
             };
             for ((index, values), mut report) in missing.into_iter().zip(values).zip(reports) {
@@ -675,11 +846,12 @@ impl Run<'_> {
                     poles.push(index);
                 } else {
                     values
-                        .check(entries, lanes, self.bits)
+                        .check(entries, lanes, bits)
                         .map_err(|error| super::at_point(error, &places[index]))?;
+                    let words = self.words.max(words_for(bits).unwrap_or(0));
                     samples[index] = Some(Sample {
                         x: places[index].clone(),
-                        values: values.resized(self.words),
+                        values: values.resized(words),
                         lost_bits: report.lost_bits,
                     });
                 }
@@ -790,7 +962,7 @@ impl Run<'_> {
         loop {
             self.context.cancellation.check()?;
             let missing = samples.len()..count + checks;
-            let (new, poles) = self.samples(cell, &points[missing.clone()], true)?;
+            let (new, poles) = self.samples(cell, &points[missing.clone()], true, self.bits)?;
             if !poles.is_empty() {
                 // The others are chosen anew, with the gap that these leave.
                 self.left_out.extend(poles);
@@ -858,6 +1030,7 @@ impl Run<'_> {
             let missing = (quality.own / (0.3 * target)).log10().clamp(0.0, 1000.0);
             let extra = (missing / rate.max(0.1)).ceil() as usize + 1;
             let hopeless = count >= 24 && count + extra > 2 * options.max_points;
+            // Shorter cells are cheaper than points that will not be enough.
             if count == largest || (hopeless && may_split) {
                 if may_split {
                     return Ok(Outcome::Split);
@@ -866,7 +1039,8 @@ impl Run<'_> {
                     return solved(solutions, 0.0, true);
                 }
                 let middle = Rational::from(&cell.from + &cell.to) / 2u32;
-                let nearest = self.zeros.iter().flatten().min_by(|a, b| {
+                let zeros = self.zeros.iter().flat_map(BTreeMap::keys);
+                let nearest = zeros.min_by(|a, b| {
                     let [a, b] = [a, b].map(|zero| distance(&middle, zero));
                     a.total_cmp(&b)
                 });
@@ -895,25 +1069,23 @@ impl Run<'_> {
         }
     }
 
-    /// Take samples next to every zero of a denominator that is closer to the cell than
-    /// the points around it, and compare both sides of the equations there.
+    /// Look at every zero of a denominator that is closer to the cell than the points around
+    /// it.
     ///
-    /// Next to a pole at which the solution is regular the matrix is large, but its
-    /// product with the solution is not: what is left is the matrix times the errors of
-    /// the solution. A singular point of the solution leaves a rest too, and changes the
-    /// solution by its integral. For a zero much closer than the points are to each other
-    /// this is `pi` times the distance times the rest next to it; otherwise the rest has
-    /// the known shape of [`defect_shape`]. The two cannot be told apart below the size
-    /// of the errors times the matrix, so the whole integral goes into the errors, for
-    /// every zero. So does that of farther zeros that can limit the rate of the cell: the
-    /// points resolve them, but the defect is largest next to them and not at the points
-    /// of the check. A rest that the errors do not explain and that is not far below the
-    /// target is refused, or the cell is divided (`true`) if that can still resolve the
-    /// place.
+    /// Next to a pole at which all solutions are regular the matrix is large, but the points
+    /// lose nothing, see [`super::regular`]. Any other zero can change the solution, and the
+    /// errors with which it comes into the cell, by an integral that the points do not see. To
+    /// first order it follows from what is left of the equations at a few places next to the
+    /// zero, for the solution and for every probe, see [`Close`]. The part that the errors do
+    /// not explain and that is not far below the target is refused, or the cell is divided
+    /// (`true`) if that can still resolve the place; the others go into the errors.
+    /// What is beyond first order is an estimate and has to be small next to the errors, else
+    /// the same holds. One such zero is allowed in a cell, and no other one between the same
+    /// two points.
     ///
-    /// The errors with which the solution comes into the cell can excite a singular point
-    /// in the same way, and the points do not see that either. Every probe is a solution
-    /// with such errors, so the same integral is taken for each of them.
+    /// Farther zeros can limit the rate of the cell. The points resolve them, but the defect
+    /// is largest next to them and not at the points of the check, so that the equations are
+    /// tested there with the shape of [`defect_shape`].
     fn near_zeros(
         &mut self,
         number: usize,
@@ -922,75 +1094,109 @@ impl Run<'_> {
         scales: &[Vec<f64>],
         may_split: bool,
     ) -> Result<bool> {
-        let near = self.near(&solved.cell.cell, &solved.cell.nodes, solved.rate);
+        let near = &self.near(&solved.cell.cell, &solved.cell.nodes, solved.rate)[..];
         if near.is_empty() {
             return Ok(false);
         }
         let SolvedCell {
             cell, nodes, lanes, ..
         } = &solved.cell;
-        // Every place once.
-        let mut places = Vec::<Rational>::new();
-        let mut index = BTreeMap::new();
-        for place in near.iter().flat_map(|near| &near.places) {
-            index.entry(place.clone()).or_insert_with(|| {
-                places.push(place.clone());
-                places.len() - 1
-            });
-        }
-        let (samples, _) = self.samples(cell, &places, false)?;
+        // Sizes of the functions, and with the errors, for what acts on both.
+        let sizes = lanes.iter().zip(scales).map(|(solution, scales)| {
+            let sizes = solution.scale.iter().zip(scales).map(|(a, b)| a.max(*b));
+            judged(&sizes.collect::<Vec<_>>(), self.resolution())
+        });
+        let sizes = sizes.collect::<Vec<_>>();
+        let with_errors = lanes.iter().zip(&sizes).map(|(solution, sizes)| {
+            let [inherited, own] = largest_errors(solution);
+            let errors = inherited.iter().zip(&own).map(|(a, b)| a + b);
+            let sizes = sizes
+                .iter()
+                .zip(errors)
+                .map(|(size, error)| size.max(error));
+            sizes.collect::<Vec<_>>()
+        });
+        let looks = self.looks(cell, near, &with_errors.collect::<Vec<_>>())?;
+        let shapes = near.iter().filter_map(|near| match &near.kind {
+            Kind::Resolved(shape) => Some(&shape.places),
+            Kind::Close(_) => None,
+        });
+        let places = shapes.flatten().cloned().collect::<Vec<_>>();
+        let (samples, _) = self.samples(cell, &places, false, self.bits)?;
         self.samples += samples.len();
         for sample in &samples {
             self.lost_bits = self.lost_bits.max(sample.lost_bits);
         }
         let grid = Grid::new(cell, nodes, self.words);
-        let rows = samples
-            .iter()
-            .map(|sample| grid.between(cell, &sample.x))
-            .collect::<Vec<_>>();
         let width = Rational::from(&cell.to - &cell.from);
-        let step = |place: &Rational| {
-            let after = nodes.iter().map(|x| x > place || *x == cell.to);
-            (after.collect(), grid.step(cell, place))
-        };
+        let (mut looks, mut samples) = (looks.iter(), &samples[..]);
+        let mut first = 0;
+        let tests = near.iter().map(|near| {
+            let (look, samples) = match &near.kind {
+                Kind::Resolved(shape) => {
+                    let (own, others) = samples.split_at(shape.places.len());
+                    samples = others;
+                    (None, own)
+                }
+                Kind::Close(_) => {
+                    let look = looks.next().expect("one for every such zero");
+                    (Some(look), &look.samples[..])
+                }
+            };
+            let harmless = |look: &Look| {
+                let mut lanes = look.seen.iter();
+                lanes.all(|seen| matches!(seen, Seen::Harmless { .. }))
+            };
+            let rows = samples.iter().filter(|_| !look.is_some_and(harmless));
+            let rows = rows.map(|sample| grid.between(cell, &sample.x)).collect();
+            let after = nodes.iter().map(|x| *x > near.next || *x == cell.to);
+            first += samples.len();
+            Test {
+                near,
+                look,
+                samples,
+                first: first - samples.len(),
+                rows,
+                after: after.collect(),
+                step: grid.step(cell, &near.next),
+            }
+        });
+        let tests = tests.collect::<Vec<_>>();
         let mut all = Vec::with_capacity(lanes.len());
         for (lane, solution) in lanes.iter().enumerate() {
-            let sizes = solution.scale.iter().zip(&scales[lane]);
-            let sizes = sizes.map(|(a, b)| a.max(*b)).collect::<Vec<_>>();
-            let sizes = judged(&sizes, self.resolution());
-            let places = samples.iter().zip(&rows).enumerate();
-            let rests = places.map(|(place, (sample, rows))| {
-                self.rest((number, place), sample, rows, lane, solution)
-            });
-            let rests = rests.collect::<Vec<_>>();
-            match self.jumps(number, &near, &index, &samples, &rests, &sizes, &step) {
+            let jumps = self.jumps((number, lane), cell, nodes, &tests, solution, &sizes[lane]);
+            match jumps {
                 Ok(jumps) => all.push(jumps),
-                Err((near, _))
-                    if may_split && near.away > Float::with_val(PLACE_BITS, &width) / 256u32 =>
-                {
-                    return Ok(true);
-                }
-                Err((near, c)) => {
+                Err(obstacle) if may_split && obstacle.divide => return Ok(true),
+                Err(Obstacle { near, why, .. }) => {
                     return Err(Error::Unsupported(format!(
-                        "a zero of a denominator of the matrix at x = {:.6e}, at the distance {:.1e} from the way, is a singular point of the solution of function {c} that is not among the walls",
+                        "a zero of a denominator of the matrix at x = {:.6e}, at the distance {:.1e} from the way, {why}",
                         near.zero.0.to_f64(),
                         near.away.to_f64()
                     )));
                 }
             }
         }
-        // Where the equations turn the jumps into more than a small change of an error, the
-        // errors go through the cell once more.
+        // Behind a zero that the points do not resolve the errors go through the cell once
+        // more with their jumps. So they do where the equations turn the reserve for the
+        // others into more than a small change of an error; it can fall behind a jump, so the
+        // smallest one there decides.
+        let samples_at = &solved.samples[..nodes.len() - 1];
         let matters = lanes.iter().zip(&all).enumerate();
         let mut matters = matters.map(|(lane, (solution, jumps))| {
-            let errors = largest_errors(solution);
-            self.driven(&solved.samples[..nodes.len() - 1], lane, &width, jumps)
-                .iter()
-                .zip(&errors)
-                .any(|(driven, errors)| driven.iter().zip(errors).any(|(d, e)| *d > 0.1 * e))
+            if jumps.list.is_empty() || jumps.close {
+                return jumps.close;
+            }
+            let reach = self.reach(samples_at, lane, &width);
+            let after = |node: usize| jumps.list.iter().any(|jump| jump.after[node]);
+            let errors = least_errors(solution, &(0..nodes.len()).map(after).collect::<Vec<_>>());
+            let mut pairs = jumps.sizes.iter().zip(&errors);
+            pairs.any(|(sizes, errors)| {
+                let driven = self.driven(&reach, sizes);
+                driven.iter().zip(errors).any(|(d, e)| *d > 0.1 * e)
+            })
         });
-        let matters = matters.any(|matters| matters);
-        let again = if matters {
+        let again = if matters.any(|matters| matters) {
             let lists = all.iter().map(|jumps| jumps.list.clone());
             let lists = lists.collect::<Vec<_>>();
             let (after, samples) = (&solved.after, &solved.samples);
@@ -1035,28 +1241,228 @@ impl Run<'_> {
         Ok(false)
     }
 
-    /// What the jumps can change in every function over the rest of the cell, to first
-    /// order: the largest moduli of the entries times the jumps.
-    fn driven(
-        &self,
-        samples: &[SampleValues],
-        lane: usize,
-        width: &Rational,
-        jumps: &Jumps,
-    ) -> [Vec<f64>; 2] {
-        let mut driven = [(); 2].map(|()| vec![0.0; jumps.sizes[0].len()]);
-        let width = width.to_f64();
+    /// What the samples next to the zeros that the points of a cell do not resolve show, for
+    /// functions of these `sizes` by lane.
+    ///
+    /// If all solutions are regular at a zero up to a small number `left`, they can still
+    /// change by more: the denominator is smaller there than at the points around it, and
+    /// that of other such zeros between the same points can be so too. The samples get enough
+    /// bits to bring `left` times all these ratios below a hundredth of the target, divided
+    /// by the number of zeros.
+    fn looks(&mut self, cell: &Cell, near: &[Near], sizes: &[Vec<f64>]) -> Result<Vec<Look>> {
+        const ROUNDS: usize = 3;
+        let whole = 10_f64.powi(-(self.plan.options.digits as i32));
+        let zeros = self.zeros.as_ref().map_or(1, |zeros| zeros.len().max(1));
+        let share = 0.01 * whole / zeros as f64;
+        let near = near.iter().filter_map(|near| match &near.kind {
+            Kind::Close(influence) => Some((near, influence)),
+            Kind::Resolved(_) => None,
+        });
+        let near = near.collect::<Vec<_>>();
+        let mut views = Vec::with_capacity(near.len());
+        for &(near, influence) in &near {
+            let close = self.close(cell, near, influence, 0);
+            views.push(self.view(cell, close, 0, sizes)?);
+        }
+        // How much a function can change, relative to its size.
+        let change = |views: &[View], index: usize, lane: usize| {
+            let Solutions::Regular { left, .. } = &views[index].lanes[lane].solutions else {
+                return None;
+            };
+            let depth =
+                views
+                    .iter()
+                    .zip(&near)
+                    .map(|(view, other)| match view.lanes[lane].solutions {
+                        Solutions::Regular { power, .. } if other.0.meets(near[index].0) => {
+                            power as f64 * view.close.depth()
+                        }
+                        _ => 0.0,
+                    });
+            Some(left.clone() << depth.sum::<f64>().ceil() as i32)
+        };
+        for round in 1..ROUNDS {
+            let mut wanted = Vec::new();
+            for (index, view) in views.iter().enumerate() {
+                let (mut more, mut shorter) = (0, false);
+                for (lane, seen) in view.lanes.iter().enumerate() {
+                    match change(&views, index, lane) {
+                        Some(change) if change <= share => {}
+                        Some(change) if seen.rounded => {
+                            let missing = (change / share).get_exp().unwrap_or(0);
+                            more = more.max(missing.max(0) as u32 + 10);
+                        }
+                        // A real zero on the way has no length of its own.
+                        Some(_) => shorter |= near[index].0.away.is_zero(),
+                        // A pole, or a zero that these bits do not show to be none.
+                        None if seen.rounded && seen.simple && round == 1 => {
+                            more = more.max(2 * self.bits);
+                        }
+                        None => {}
+                    }
+                }
+                if shorter || more > 0 && view.bits < MOST_BITS {
+                    wanted.push((index, view.more + more, shorter));
+                }
+            }
+            if wanted.is_empty() {
+                break;
+            }
+            for (index, more, shorter) in wanted {
+                let (near, influence) = near[index];
+                let length = if shorter {
+                    round as u32
+                } else {
+                    views[index].length
+                };
+                let close = self.close(cell, near, influence, length);
+                views[index] = self.view(cell, close, more, sizes)?;
+            }
+        }
         let entries = self.connection.pattern().entries();
-        for (entry, &(row, column)) in entries.iter().enumerate() {
-            let (row, column) = (row as usize, column as usize);
-            if jumps.sizes.iter().all(|sizes| sizes[column] == 0.0) {
-                continue;
+        let looks = views.iter().enumerate().map(|(index, view)| {
+            let seen = sizes.iter().enumerate().map(|(lane, sizes)| {
+                let change = change(&views, index, lane);
+                if let Some(change) = change.as_ref().filter(|change| **change <= share)
+                    && let Solutions::Regular { power, .. } = view.lanes[lane].solutions
+                {
+                    let change = change.to_f64();
+                    return Seen::Harmless {
+                        power,
+                        changes: sizes.iter().map(|size| size * change).collect(),
+                    };
+                }
+                let at = view.samples.iter().map(|sample| &sample.values);
+                let relative = relative(&view.samples, view.bits).to_f64();
+                let strength = view.close.strength(
+                    &view.fit,
+                    &at.collect::<Vec<_>>(),
+                    entries.len(),
+                    lane,
+                    relative,
+                );
+                // A pole that is much too weak to matter.
+                let mut changes = vec![0.0; sizes.len()];
+                let terms = entries
+                    .iter()
+                    .zip(strength.first.iter().zip(&strength.rounding));
+                for (&(row, column), (first, rounding)) in terms {
+                    let size = sizes[column as usize];
+                    add(&mut changes[row as usize], times(*first + rounding, size));
+                }
+                if changes
+                    .iter()
+                    .zip(sizes)
+                    .all(|(change, size)| *change <= share * size)
+                {
+                    return Seen::Harmless { power: 0, changes };
+                }
+                Seen::Pole {
+                    strength,
+                    sharp: change.is_none(),
+                    simple: view.lanes[lane].simple,
+                }
+            });
+            seen.collect::<Vec<_>>()
+        });
+        let looks = looks.collect::<Vec<_>>();
+        let looks = views.into_iter().zip(looks).map(|(view, seen)| Look {
+            close: view.close,
+            fit: view.fit,
+            samples: view.samples,
+            seen,
+        });
+        Ok(looks.collect())
+    }
+
+    /// The places next to a zero. `length` makes those next to a real zero on the way lie
+    /// closer to it.
+    fn close(&self, cell: &Cell, near: &Near, influence: &Influence, length: u32) -> (Close, u32) {
+        let unit = if near.away.is_zero() {
+            Rational::from(&near.around[1] - &near.around[0]) >> (12 * (length + 1))
+        } else {
+            near.away.to_rational().expect("a finite distance")
+        };
+        let place = Place {
+            zero: &near.zero,
+            paired: near.paired,
+            zeros: self.zeros.as_ref().expect("the zero is one of them"),
+            next: &near.next,
+            ends: [&cell.from, &cell.to],
+            around: near.around.each_ref(),
+            influence,
+        };
+        (Close::new(&place, unit), length)
+    }
+
+    /// The samples at these places, with `more` bits than the first power of the denominator
+    /// needs, and what they show.
+    fn view(
+        &mut self,
+        cell: &Cell,
+        (close, length): (Close, u32),
+        more: u32,
+        sizes: &[Vec<f64>],
+    ) -> Result<View> {
+        let bits = self.bits + 2 * close.depth().ceil() as u32 + 64 + more;
+        let bits = bits.min(MOST_BITS);
+        let (samples, _) = self.samples(cell, &close.places, false, bits)?;
+        self.samples += samples.len();
+        let lost = samples.iter().map(|sample| sample.lost_bits).max();
+        self.lost_bits = self.lost_bits.max(lost.unwrap_or(0));
+        let points = samples.iter().map(|sample| &sample.x).collect::<Vec<_>>();
+        let fit = close.fit(&points, bits);
+        let at = samples
+            .iter()
+            .map(|sample| &sample.values)
+            .collect::<Vec<_>>();
+        let entries = self.connection.pattern().entries();
+        let relative = relative(&samples, bits);
+        let lanes = sizes.iter().enumerate().map(|(lane, sizes)| {
+            let exponent = |size: &f64| {
+                if *size > 0.0 {
+                    size.log2().round() as i32
+                } else {
+                    0
+                }
+            };
+            let scale = sizes.iter().map(exponent).collect::<Vec<_>>();
+            let expansion = close.expansion(&fit, &at, entries, lane, &scale, &relative);
+            Verdict {
+                solutions: expansion.solutions(),
+                rounded: expansion.rounding >= expansion.misfit,
+                simple: expansion.simple,
             }
-            let largest = samples.iter().map(|sample| sample.modulus(entry, lane));
-            let largest = largest.fold(0.0, worse);
-            for (driven, sizes) in driven.iter_mut().zip(&jumps.sizes) {
-                driven[row] += times(largest * width, sizes[column]);
-            }
+        });
+        let lanes = lanes.collect();
+        Ok(View {
+            close,
+            length,
+            bits,
+            more,
+            fit,
+            samples,
+            lanes,
+        })
+    }
+
+    /// The largest moduli of the entries at the nodes times the width of the cell.
+    fn reach(&self, samples: &[SampleValues], lane: usize, width: &Rational) -> Vec<f64> {
+        let (width, entries) = (width.to_f64(), self.connection.pattern().entries().len());
+        let largest = |entry: usize| {
+            let moduli = samples.iter().map(|sample| sample.modulus(entry, lane));
+            moduli.fold(0.0, worse) * width
+        };
+        (0..entries).map(largest).collect()
+    }
+
+    /// What `changes` of the functions can change in every function over the rest of the
+    /// cell, to first order.
+    fn driven(&self, reach: &[f64], changes: &[f64]) -> Vec<f64> {
+        let mut driven = vec![0.0; changes.len()];
+        let entries = self.connection.pattern().entries().iter();
+        for (&(row, column), reach) in entries.zip(reach) {
+            driven[row as usize] += times(*reach, changes[column as usize]);
         }
         driven
     }
@@ -1160,60 +1566,120 @@ impl Run<'_> {
         }
     }
 
-    /// What the zeros `near` a cell add to the errors of one lane. The error is a zero
-    /// whose rest nothing explains, with the function.
-    #[allow(clippy::too_many_arguments)]
+    /// What the zeros next to a cell add to the errors of one lane, or one that nothing
+    /// explains or of which only the first order is known.
     fn jumps<'a>(
         &self,
-        number: usize,
-        near: &'a [Near],
-        index: &BTreeMap<Rational, usize>,
-        samples: &[Sample],
-        rests: &[Rest],
+        (number, lane): (usize, usize),
+        cell: &Cell,
+        nodes: &[Rational],
+        tests: &[Test<'a>],
+        solution: &Solution,
         sizes: &[f64],
-        step: &dyn Fn(&Rational) -> Step,
-    ) -> std::result::Result<Jumps, (&'a Near, usize)> {
+    ) -> std::result::Result<Jumps, Obstacle<'a>> {
+        // How much shorter cells can become to leave a zero behind.
+        const SHORTER: u32 = 1 << 12;
         let (carried, count) = (self.carried, self.carried.count());
         let whole = 10_f64.powi(-(self.plan.options.digits as i32));
+        let width = Float::with_val(PLACE_BITS, Rational::from(&cell.to - &cell.from));
         let dimension = sizes.len();
         let mut jumps = Jumps {
             sizes: [(); 2].map(|()| vec![0.0; dimension]),
             list: Vec::new(),
+            close: false,
         };
         let mut unexplained = vec![0.0; dimension];
-        for (place, near) in near.iter().enumerate() {
-            let at = near.places.iter().map(|place| index[place]);
-            let at = at.collect::<Vec<_>>();
-            let away = at.iter().map(|&at| distance(&samples[at].x, &near.zero));
-            let away = away.collect::<Vec<_>>();
-            let mut probes = [(); 2].map(|()| vec![0.0; dimension * count]);
-            for c in 0..dimension {
-                // The least errors that explain the rest at every place: the own ones, with
-                // the inherited ones, or none.
-                let mut needed = 0;
-                let mut parts = Vec::with_capacity(at.len());
-                for (&at, away) in at.iter().zip(&away) {
-                    let rest = Complex::with_val(PLACE_BITS, &rests[at].solution[c] * away);
-                    let size = Float::with_val(PLACE_BITS, rest.abs_ref());
-                    let explained = |kind: &usize| {
-                        let noise = Float::with_val(PLACE_BITS, &rests[at].noise[*kind][c] * away);
-                        size <= noise + rests[at].errors[*kind][c]
-                    };
-                    needed = needed.max((0..2).find(explained).unwrap_or(2));
-                    let part = (rest.real().to_f64(), rest.imag().to_f64());
-                    let away = near.shape.as_ref().map_or(1.0, |_| away.to_f64());
-                    parts.push((part.0 / away, part.1 / away));
+        let mut pole: Option<&Near> = None;
+        for (place, test) in tests.iter().enumerate() {
+            let near = test.near;
+            let seen = test.look.map(|look| (look, &look.seen[lane]));
+            let strength = match seen {
+                Some((_, Seen::Harmless { power, changes })) => {
+                    if self.lost_from_start(cell, near, *power, 1) {
+                        return Err(Obstacle {
+                            near,
+                            why: Why::Start,
+                            divide: !self.lost_from_start(cell, near, *power, SHORTER),
+                        });
+                    }
+                    for (total, change) in jumps.sizes[1].iter_mut().zip(changes) {
+                        add(total, *change);
+                    }
+                    continue;
                 }
-                let (jump, size) = near.jump(&parts);
+                Some((
+                    look,
+                    Seen::Pole {
+                        strength,
+                        sharp,
+                        simple,
+                    },
+                )) => {
+                    let on_way = near.away.is_zero();
+                    let divide = near.leaves(&width, SHORTER);
+                    if !simple {
+                        let why = Why::NotSimple;
+                        return Err(Obstacle { near, why, divide });
+                    }
+                    if on_way {
+                        let strongest = (0..strength.first.len())
+                            .max_by(|&a, &b| strength.first[a].total_cmp(&strength.first[b]));
+                        let row = strongest.map_or(0, |e| self.connection.pattern().entries()[e].0);
+                        return Err(Obstacle {
+                            near,
+                            why: Why::Singular(row as usize),
+                            divide: !sharp,
+                        });
+                    }
+                    let others = tests.iter().filter(|other| other.look.is_some());
+                    let mut others = others.map(|other| other.near);
+                    let beside =
+                        others.find(|other| !std::ptr::eq(*other, near) && other.meets(near));
+                    if let Some(other) = beside.or(pole) {
+                        let apart = Rational::from(&near.next - &other.next).abs();
+                        let apart = apart > Rational::from(&cell.to - &cell.from) / SHORTER;
+                        return Err(Obstacle {
+                            near,
+                            why: Why::Together,
+                            divide: apart || divide || other.leaves(&width, SHORTER),
+                        });
+                    }
+                    pole = Some(near);
+                    Some((look, strength))
+                }
+                None => None,
+            };
+            let rests = test.samples.iter().zip(&test.rows).enumerate();
+            let rests = rests.map(|(index, (sample, rows))| {
+                self.rest((number, test.first + index), sample, rows, lane, solution)
+            });
+            let rests = rests.collect::<Vec<_>>();
+            let (gains, beyond) = match (strength, &near.kind) {
+                (Some((look, strength)), _) => self.at_pole(look, strength, &rests, solution),
+                (None, Kind::Resolved(shape)) => {
+                    let gains = (0..dimension).map(|c| self.resolved(test, shape, &rests, c));
+                    (gains.collect(), vec![0.0; dimension])
+                }
+                (None, Kind::Close(_)) => unreachable!("a look for every such zero"),
+            };
+            let mut probes = [(); 2].map(|()| vec![0.0; dimension * count]);
+            let mut first = vec![0.0; dimension];
+            for (c, gain) in gains.iter().enumerate() {
+                let ((change, size), needed) = gain.solution;
                 if needed == 2 {
-                    unexplained[c] = worse(unexplained[c], size + unexplained[c]);
-                    if !near.resolved && ratio(unexplained[c], sizes[c]) > 0.1 * whole {
-                        return Err((near, c));
+                    add(&mut unexplained[c], size);
+                    if strength.is_some() && ratio(unexplained[c], sizes[c]) > 0.1 * whole {
+                        return Err(Obstacle {
+                            near,
+                            why: Why::Singular(c),
+                            divide: near.leaves(&width, 256),
+                        });
                     }
                 }
                 // What only the inherited errors explain is one of them.
                 let kind = usize::from(needed != 1);
-                jumps.sizes[kind][c] = worse(jumps.sizes[kind][c], size + jumps.sizes[kind][c]);
+                add(&mut jumps.sizes[kind][c], size);
+                add(&mut first[c], size);
                 // A factor for the whole jump keeps its direction among the functions, on
                 // which it depends how much the equations enlarge it.
                 let factor = |probe: usize| match (kind, carried.sum) {
@@ -1228,80 +1694,175 @@ impl Run<'_> {
                     _ => 0.0,
                 };
                 for probe in 0..count {
-                    probes[0][c * count + probe] += times(jump.0, factor(probe));
-                    probes[1][c * count + probe] += times(jump.1, factor(probe));
+                    let own = gain.probes.get(probe).map_or((0.0, 0.0), |change| change.0);
+                    let factor = factor(probe);
+                    probes[0][c * count + probe] = times(factor, change.0) + own.0;
+                    probes[1][c * count + probe] = times(factor, change.1) + own.1;
                 }
-                if !near.resolved {
-                    self.probe_jumps(near, &at, &away, rests, c, &mut probes, &mut jumps.sizes);
+                let of_probes = carried.errors(gain.probes.iter().map(|change| change.1));
+                for (total, size) in jumps.sizes.iter_mut().zip(of_probes) {
+                    add(&mut total[c], size);
+                    add(&mut first[c], size);
+                }
+            }
+            if strength.is_some() {
+                // The errors at the next point behind the zero.
+                let node = nodes.iter().position(|x| *x == near.around[1]);
+                let (node, n) = (node.unwrap_or(0), nodes.len());
+                let known = |c: usize| {
+                    let place = c * n + node;
+                    solution.inherited[place] + solution.defect[place] + solution.tail[c]
+                };
+                let too_large = |c: &usize| {
+                    let allowed = 0.1 * (known(*c) + first[*c]).max(whole * sizes[*c]);
+                    // Also if it is not a number.
+                    !(beyond[*c] <= allowed)
+                };
+                if let Some(function) = (0..dimension).find(too_large) {
+                    return Err(Obstacle {
+                        near,
+                        why: Why::Strong(function),
+                        divide: near.leaves(&width, SHORTER),
+                    });
+                }
+                for (c, change) in beyond.into_iter().enumerate() {
+                    add(&mut jumps.sizes[1][c], change);
+                    for probe in 0..PROBES {
+                        let weight = weight(Origin::Zero, number, place, 1 + c, PROBES + probe);
+                        probes[0][c * count + carried.boundary + probe] += change * weight;
+                    }
                 }
             }
             if probes.iter().flatten().any(|change| *change != 0.0) {
-                let (after, step) = step(&near.next);
-                let step = Jump {
-                    after,
-                    step,
+                jumps.close |= strength.is_some();
+                jumps.list.push(Jump {
+                    after: test.after.clone(),
+                    step: test.step.clone(),
                     probes,
-                };
-                jumps.list.push(step);
+                });
             }
         }
         Ok(jumps)
     }
 
-    /// The same jump of function `c` for every probe, which goes into `probes`, and the
-    /// errors that follow, into `sizes`.
-    #[allow(clippy::too_many_arguments)]
-    fn probe_jumps(
-        &self,
-        near: &Near,
-        at: &[usize],
-        away: &[Float],
-        rests: &[Rest],
-        c: usize,
-        probes: &mut Probes,
-        sizes: &mut [Vec<f64>; 2],
-    ) {
-        let count = self.carried.count();
-        let rest = |at: usize, probe: usize| {
-            let index = c * count + probe;
-            (rests[at].probes[0][index], rests[at].probes[1][index])
-        };
-        let mut moduli = Vec::with_capacity(count);
-        for probe in 0..count {
-            let parts = at.iter().zip(away).map(|(&at, away)| {
-                let (rest, exponent) = (rest(at, probe), rests[at].exponent);
-                let factor = match near.shape {
-                    None => Float::with_val(PLACE_BITS, away << exponent).to_f64(),
-                    Some(_) => super::arithmetic::scaled(1.0, exponent),
-                };
-                (times(factor, rest.0), times(factor, rest.1))
-            });
-            let (jump, size) = near.jump(&parts.collect::<Vec<_>>());
-            probes[0][c * count + probe] += jump.0;
-            probes[1][c * count + probe] += jump.1;
-            moduli.push(size);
+    /// Whether errors at the start of a cell `shorter` times shorter grow by more than the
+    /// probes show on the way to the next points, if solutions have this power of the
+    /// denominator.
+    fn lost_from_start(&self, cell: &Cell, near: &Near, power: usize, shorter: u32) -> bool {
+        let gap = Rational::from(&near.around[1] - &near.around[0]);
+        if power == 0 || Rational::from(&near.next - &cell.from) >= gap {
+            return false;
         }
-        for (sizes, error) in sizes
-            .iter_mut()
-            .zip(self.carried.errors(moduli.into_iter()))
-        {
-            sizes[c] = worse(sizes[c], sizes[c] + error);
+        let from_start = distance(&cell.from, &near.zero);
+        let more = Rational::from(&near.around[1] - &cell.from) / shorter;
+        let behind = distance(&Rational::from(&cell.from + more), &near.zero);
+        let power = if near.paired { 2 * power } else { power };
+        // Also if the zero is the start.
+        !(behind.ln() - from_start.ln() <= LARGEST_GROWTH.ln() / power as f64)
+    }
+
+    /// What a pole that the points do not resolve adds to every function, and an estimate of
+    /// what is beyond first order in the same errors.
+    fn at_pole(
+        &self,
+        look: &Look,
+        strength: &Strength,
+        rests: &[Rest],
+        solution: &Solution,
+    ) -> (Vec<Gain>, Vec<f64>) {
+        let (close, fit) = (&look.close, &look.fit);
+        let count = self.carried.count();
+        let entries = self.connection.pattern().entries();
+        let dimension = solution.scale.len();
+        // What errors of this size leave there.
+        let mut noise = rests[0].errors.clone();
+        for (entry, &(row, column)) in entries.iter().enumerate() {
+            let (row, column) = (row as usize, column as usize);
+            let rounding = times(strength.rounding[entry], solution.scale[column]);
+            for (noise, errors) in noise.iter_mut().zip(&rests[0].errors) {
+                add(
+                    &mut noise[row],
+                    times(strength.first[entry], errors[column]),
+                );
+                add(&mut noise[row], rounding);
+            }
+        }
+        let parts = (0..dimension).map(|c| {
+            let values = rests.iter().map(|rest| rest.solution[c].clone());
+            fit.parts(&values.collect::<Vec<_>>())
+        });
+        let parts = parts.collect::<Vec<_>>();
+        let mut beyond = close.beyond(strength, entries, &parts);
+        let exponents = rests.iter().map(|rest| rest.exponent).collect::<Vec<_>>();
+        let short = fit.short(&exponents);
+        let of_probe = |probe: usize| {
+            let parts = (0..dimension).map(|c| {
+                let index = c * count + probe;
+                let values = rests
+                    .iter()
+                    .map(|rest| (rest.probes[0][index], rest.probes[1][index]));
+                short.parts(&values.collect::<Vec<_>>())
+            });
+            parts.collect::<Vec<Parts>>()
+        };
+        let of_probes = (0..count).map(of_probe).collect::<Vec<_>>();
+        let more = of_probes
+            .iter()
+            .map(|parts| close.beyond(strength, entries, parts));
+        let more = more.collect::<Vec<_>>();
+        let gains = parts.iter().enumerate().map(|(c, parts)| {
+            let (jump, size) = close.change(parts);
+            let needed = (0..2).find(|kind| size <= noise[*kind][c]).unwrap_or(2);
+            let errors = self.carried.errors(more.iter().map(|more| more[c]));
+            add(&mut beyond[c], errors[0] + errors[1]);
+            Gain {
+                solution: ((jump, size), needed),
+                probes: of_probes
+                    .iter()
+                    .map(|parts| close.change(&parts[c]))
+                    .collect(),
+            }
+        });
+        let gains = gains.collect();
+        (gains, beyond)
+    }
+
+    /// What a singular point at a zero that the points resolve would add to a function. The
+    /// probes see that themselves.
+    fn resolved(&self, test: &Test<'_>, shape: &DefectShape, rests: &[Rest], c: usize) -> Gain {
+        let mut needed = 0;
+        let mut parts = Vec::with_capacity(rests.len());
+        for (sample, rest) in test.samples.iter().zip(rests) {
+            let away = distance(&sample.x, &test.near.zero);
+            let left = Complex::with_val(PLACE_BITS, &rest.solution[c] * &away);
+            let size = Float::with_val(PLACE_BITS, left.abs_ref());
+            let explained = |kind: &usize| {
+                let noise = Float::with_val(PLACE_BITS, &rest.noise[*kind][c] * &away);
+                size <= noise + rest.errors[*kind][c]
+            };
+            needed = needed.max((0..2).find(explained).unwrap_or(2));
+            let away = away.to_f64();
+            parts.push((left.real().to_f64() / away, left.imag().to_f64() / away));
+        }
+        Gain {
+            solution: (jump(shape, &parts), needed),
+            probes: Vec::new(),
         }
     }
 
-    /// The zeros of denominators to be tested in a cell, and where.
+    /// The zeros of denominators to be tested in a cell.
     fn near(&mut self, cell: &Cell, nodes: &[Rational], rate: f64) -> Vec<Near> {
-        const BITS: u32 = PLACE_BITS;
         let (from, to) = (&cell.from, &cell.to);
         let mut sorted = nodes.iter().collect::<Vec<_>>();
         sorted.sort_unstable();
-        let least = Float::with_val(BITS, Rational::from(to - from)) * AT_A_POLE;
         let mut gaps = None;
         let mut result = Vec::new();
-        let zeros = self.zeros.iter().flatten().collect::<BTreeSet<_>>();
-        for zero in &zeros {
+        let Some(zeros) = &self.zeros else {
+            return result;
+        };
+        for zero in zeros.keys() {
             let conjugate = (zero.0.clone(), Rational::from(-&zero.1));
-            let paired = zero.1 != 0 && zeros.contains(&conjugate);
+            let paired = zero.1 != 0 && zeros.contains_key(&conjugate);
             let next = (&zero.0).clamp(from, to);
             let above = sorted.partition_point(|x| *x <= next).min(sorted.len() - 1);
             let gap = Rational::from(sorted[above] - sorted[above - 1]);
@@ -1317,45 +1878,25 @@ impl Run<'_> {
             if paired && zero.1 < 0 {
                 continue;
             }
-            let beside = |x: &&Rational| {
-                let along = Float::with_val(BITS, Rational::from(*x - next)).abs();
-                along <= Float::with_val(BITS, &away * 4u32)
-            };
-            let shaped = resolved
-                || zero.1 != 0
-                    && away > least
-                    && (Float::with_val(BITS, &away * 16u32) >= gap
-                        || nodes[1..].iter().any(|x| beside(&x)));
-            let (places, shape, weight) = if shaped {
-                let gaps = gaps.get_or_insert_with(|| Gaps::new(cell, nodes));
-                let shape = defect_shape(gaps, zero);
-                // Twice, for what is not constant next to the pole.
-                (shape.places.clone(), Some(shape), 2.0)
-            } else {
-                // On the way the distance does not matter: the rest falls with it.
-                let step = if away < Float::with_val(BITS, &gap) >> 400 {
-                    gap / 8u32
-                } else {
-                    away.to_rational().expect("a finite distance")
-                };
-                let mut place = next.clone();
-                if zero.1 == 0 && *from <= zero.0 && zero.0 <= *to || nodes.contains(next) {
-                    place += &step;
-                    if place > *to {
-                        place = next - step;
-                    }
-                }
-                let both = if paired { 2.0 } else { 1.0 };
-                (vec![place], None, both * std::f64::consts::PI)
-            };
+            let gaps = gaps.get_or_insert_with(|| Gaps::new(cell, nodes));
+            let far = Rational::from(&away.to_rational().expect("a finite distance") * 3u32);
+            let left = |x: &&&Rational| ***x < *next && Rational::from(next - **x) >= far;
+            let right = |x: &&&Rational| ***x > *next && Rational::from(**x - next) >= far;
+            let around = [
+                sorted.iter().rev().find(left).map_or(from, |x| *x).clone(),
+                sorted.iter().find(right).map_or(to, |x| *x).clone(),
+            ];
             result.push(Near {
-                zero: (*zero).clone(),
+                zero: zero.clone(),
+                paired,
                 next: next.clone(),
                 away,
-                resolved,
-                places,
-                shape,
-                weight,
+                around,
+                kind: if resolved {
+                    Kind::Resolved(defect_shape(gaps, zero))
+                } else {
+                    Kind::Close(gaps.influence(zero, next))
+                },
             });
         }
         result
@@ -1625,7 +2166,13 @@ pub(super) fn transport_with(
         lost_bits: 0,
         zeros: match connection.points() {
             Some(_) => None,
-            None => connection.denominator_zeros(),
+            None => connection.denominator_zeros().map(|zeros| {
+                let mut orders = BTreeMap::new();
+                for zero in zeros {
+                    *orders.entry(zero).or_default() += 1;
+                }
+                orders
+            }),
         },
         tested: 0,
         left_out: Vec::new(),
@@ -1661,9 +2208,13 @@ pub(super) fn transport_with(
     // Largest values and driving terms on the way so far.
     let mut sizes = scales.clone();
     let mut work = Work::default();
+    let places = run.zeros.iter().flat_map(BTreeMap::keys);
+    let places = places
+        .map(|zero| (zero.0.to_f64(), zero.1.to_f64()))
+        .collect::<Vec<_>>();
     // The halves of a cell, the first one last.
     let split = |cell: &Cell| {
-        let [first, second] = halves(cell, &plan.zeros).map(|(cell, rate)| {
+        let [first, second] = halves(cell, &plan.zeros, &places).map(|(cell, rate)| {
             let points = first_points(rate, options);
             let rate = rate.min(LARGEST_RATE);
             PlannedCell { cell, rate, points }
@@ -1708,6 +2259,7 @@ pub(super) fn transport_with(
         }
     }
     let last = cells.last().expect("a way has at least one cell");
+    let ends = last.at(&last.cell.to);
     let dimension = source.dimension();
     let mut report = CollocationReport {
         samples: run.samples,
@@ -1736,7 +2288,7 @@ pub(super) fn transport_with(
         shortfall: None,
     };
     let target = 10_f64.powi(-(options.digits as i32));
-    for ((StartLane { point, .. }, lane), scales) in state.iter().zip(&last.lanes).zip(&scales) {
+    for ((point, lane), scales) in ends.iter().zip(&last.lanes).zip(&scales) {
         let scales = judged(scales, run.resolution());
         for (c, &scale) in scales.iter().enumerate() {
             let tail = ratio(lane.tail[c], scale);

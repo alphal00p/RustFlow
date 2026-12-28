@@ -672,21 +672,8 @@ pub(super) fn approximate_zeros(line: &[Gaussian]) -> Option<Vec<(Gaussian, f64)
 
 /// See [`approximate_zeros`].
 fn binary64_zeros(line: &[Gaussian]) -> Option<Vec<(Gaussian, f64)>> {
-    aberth_zeros(line, false)
-}
-
-/// The zeros of [`approximate_zeros`]; with `isolated` those whose disks are small
-/// next to their distances from each other instead of from the segment.
-fn aberth_zeros(line: &[Gaussian], isolated: bool) -> Option<Vec<(Gaussian, f64)>> {
     // Also when any of them is not a number.
-    let small = |zero: &Approximation| {
-        zero.radius
-            <= if isolated {
-                1e-3 * zero.nearest
-            } else {
-                DISTANCE_ACCURACY * zero.distance
-            }
-    };
+    let small = |zero: &Approximation| zero.radius <= DISTANCE_ACCURACY * zero.distance;
     let zeros = binary64_iteration(line)?;
     zeros
         .iter()
@@ -1063,24 +1050,37 @@ pub(crate) fn segment_zeros(
 #[cfg(feature = "native")]
 pub(crate) type KnownZeros = std::collections::HashMap<Vec<Gaussian>, Vec<Gaussian>>;
 
-/// The zeros of one polynomial from its exact coefficients of ascending powers,
-/// every zero once, those near the segment `[0, 1]` to several hundred bits; zeros
-/// on the segment are allowed. `None` if the root finder does not resolve them.
-/// Factors that several polynomials share are solved once: `known` keeps them.
+/// Zeros of [`line_zeros`] closer than this to the segment are polished.
 #[cfg(feature = "native")]
-pub(crate) fn line_zeros(line: Vec<Gaussian>, known: &mut KnownZeros) -> Option<Vec<Gaussian>> {
+const POLISHED_DISTANCE: f64 = 0.25;
+
+/// Bits at which they are polished.
+#[cfg(feature = "native")]
+const POLISHED_BITS: u32 = 2048;
+
+/// The zeros of one polynomial from its exact coefficients of ascending powers, every
+/// zero once with its multiplicity, those near the segment `[0, 1]` to more than 1200
+/// bits; zeros on the segment are allowed. `None` if the root finder does not resolve
+/// them. Factors that several polynomials share are solved once: `known` keeps them.
+#[cfg(feature = "native")]
+pub(crate) fn line_zeros(
+    line: Vec<Gaussian>,
+    known: &mut KnownZeros,
+) -> Option<Vec<(Gaussian, usize)>> {
     let line = trim(line);
     if line.len() < 2 {
         return Some(Vec::new());
     }
     if line.len() == 2 {
         let zero = quotient_of(&line[0], &line[1]);
-        return Some(vec![(-zero.0, -zero.1)]);
+        return Some(vec![((-zero.0, -zero.1), 1)]);
     }
-    // Good to a small fraction of the distance from the segment, or `None`.
-    if let Some(zeros) = binary64_zeros(&line) {
-        return Some(zeros.into_iter().map(|(zero, _)| zero).collect());
+    if let Some(zeros) = separate_zeros(&line) {
+        let zeros = near_ones_polished(&line, zeros)?;
+        return Some(zeros.into_iter().map(|zero| (zero, 1)).collect());
     }
+    // A zero next to the segment: the exact factors have simple zeros, and most of
+    // them are far away again.
     let variable = symbol!("symbolica_amflow::canonical_kernel_parameter");
     let exact = |zeros: Vec<C>| {
         zeros
@@ -1088,34 +1088,21 @@ pub(crate) fn line_zeros(line: Vec<Gaussian>, known: &mut KnownZeros) -> Option<
             .map(|zero| Some((zero.re.try_to_rational()?, zero.im.try_to_rational()?)))
             .collect::<Option<Vec<_>>>()
     };
-    // Simple zeros far enough from each other: Newton's iteration does the rest.
-    let refined = |line: &[Gaussian]| {
-        let zeros = aberth_zeros(line, true)?;
-        let p = Precision { bits: 512 };
-        let line = to_complex(p, line);
-        let polish =
-            |(zero, _): (Gaussian, f64)| polished(p, &line, Ring::rational(p, &zero.0, &zero.1));
-        exact(zeros.into_iter().map(polish).collect())
-    };
-    if let Some(zeros) = refined(&line) {
-        return Some(zeros);
-    }
-    // A zero next to the segment: the exact factors have simple zeros, and most of
-    // them are far away again.
     let mut result = Vec::new();
-    for factor in rational_factors(&line, variable) {
+    for (factor, multiplicity) in rational_factors(&line, variable) {
+        let mut add = |zeros: &[Gaussian]| {
+            result.extend(zeros.iter().map(|zero| (zero.clone(), multiplicity)));
+        };
         if factor.len() == 2 {
             let zero = quotient_of(&factor[0], &factor[1]);
-            result.push((-zero.0, -zero.1));
+            add(&[(-zero.0, -zero.1)]);
             continue;
         }
         if let Some(zeros) = known.get(&factor) {
-            result.extend_from_slice(zeros);
+            add(zeros);
             continue;
         }
-        let zeros = if let Some(zeros) = binary64_zeros(&factor) {
-            zeros.into_iter().map(|(zero, _)| zero).collect()
-        } else if let Some(zeros) = refined(&factor) {
+        let zeros = if let Some(zeros) = separate_zeros(&factor) {
             zeros
         } else {
             // Two zeros close to each other next to the segment need many bits.
@@ -1129,16 +1116,56 @@ pub(crate) fn line_zeros(line: Vec<Gaussian>, known: &mut KnownZeros) -> Option<
                 })?;
             exact(zeros)?
         };
-        result.extend_from_slice(&zeros);
+        let zeros = near_ones_polished(&factor, zeros)?;
+        add(&zeros);
         known.insert(factor, zeros);
     }
     Some(result)
 }
 
-/// Polynomials with simple zeros that together are those of `line`: its irreducible
-/// factors over the rationals if it is real, otherwise its square-free part.
+/// The zeros of a polynomial from binary64 arithmetic, if those near the segment are
+/// isolated and the others good to a small fraction of their distance from it.
 #[cfg(feature = "native")]
-fn rational_factors(line: &[Gaussian], variable: Symbol) -> Vec<Vec<Gaussian>> {
+fn separate_zeros(line: &[Gaussian]) -> Option<Vec<Gaussian>> {
+    let zeros = binary64_iteration(line)?;
+    let good = |z: &Approximation| {
+        z.radius
+            <= if z.distance > POLISHED_DISTANCE {
+                DISTANCE_ACCURACY * z.distance
+            } else {
+                1e-3 * z.nearest
+            }
+    };
+    let all = zeros.iter().all(good);
+    all.then(|| zeros.into_iter().map(|z| z.zero).collect())
+}
+
+/// These zeros of `line`, those near the segment after Newton's iteration. They are simple.
+#[cfg(feature = "native")]
+fn near_ones_polished(line: &[Gaussian], zeros: Vec<Gaussian>) -> Option<Vec<Gaussian>> {
+    let p = Precision {
+        bits: POLISHED_BITS,
+    };
+    let mut numeric = None;
+    let polish = |zero: Gaussian| {
+        if segment_distance(&zero) > POLISHED_DISTANCE {
+            return Some(zero);
+        }
+        let numeric = numeric.get_or_insert_with(|| to_complex(p, line));
+        // The first run can end where one more step matters for two zeros close to each
+        // other.
+        let zero = polished(p, numeric, Ring::rational(p, &zero.0, &zero.1));
+        let zero = polished(p, numeric, zero);
+        Some((zero.re.try_to_rational()?, zero.im.try_to_rational()?))
+    };
+    zeros.into_iter().map(polish).collect()
+}
+
+/// Polynomials with simple zeros that together are those of `line`, and their
+/// multiplicities there: its irreducible factors over the rationals if it is real,
+/// otherwise its square-free part, for which the largest multiplicity is given.
+#[cfg(feature = "native")]
+fn rational_factors(line: &[Gaussian], variable: Symbol) -> Vec<(Vec<Gaussian>, usize)> {
     use symbolica::poly::factor::Factorize;
     let real = line.iter().all(|c| c.1.is_zero());
     let polynomial = real.then(|| {
@@ -1155,20 +1182,26 @@ fn rational_factors(line: &[Gaussian], variable: Symbol) -> Vec<Vec<Gaussian>> {
         )
     });
     let Some(Ok(polynomial)) = polynomial else {
-        return vec![square_free(line)];
+        let mut multiplicity = 1;
+        let mut common = gcd(line, &derivative(line));
+        while common.len() > 1 {
+            multiplicity += 1;
+            common = gcd(&common, &derivative(&common));
+        }
+        return vec![(square_free(line), multiplicity)];
     };
     polynomial
         .numerator
         .factor()
         .into_iter()
         .filter(|(factor, _)| !factor.is_constant())
-        .map(|(factor, _)| {
+        .map(|(factor, multiplicity)| {
             let mut coefficients = vec![(Rational::zero(), Rational::zero()); line.len()];
             for term in &factor {
                 coefficients[term.exponents[0] as usize].0 =
                     Rational::from(term.coefficient.clone());
             }
-            trim(coefficients)
+            (trim(coefficients), multiplicity)
         })
         .collect()
 }

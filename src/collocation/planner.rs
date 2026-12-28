@@ -307,9 +307,27 @@ fn best_cell(from: Rational, to: Rational, zeros: &[(f64, f64)]) -> (Cell, f64) 
     best.expect("the linear variable is always possible")
 }
 
-/// Halves of a cell in its variable.
-pub(super) fn halves(cell: &Cell, zeros: &[(f64, f64)]) -> [(Cell, f64); 2] {
-    let middle = cell.point(0.5);
+/// About halves of a cell in its variable. The cut avoids the zeros of denominators,
+/// `places`: errors at the start of a cell next to one can grow by a large factor.
+pub(super) fn halves(cell: &Cell, zeros: &[(f64, f64)], places: &[(f64, f64)]) -> [(Cell, f64); 2] {
+    const PARTS: usize = 32;
+    let at = |part: usize| cell.point(part as f64 / PARTS as f64);
+    // Distance from the nearest zero over that of these points, at most 1, and less for
+    // points far from the middle.
+    let quality = |part: usize| {
+        let [low, x, high] = [part - 1, part, part + 1].map(|part| at(part).to_f64());
+        let step = 0.5 * (high - low);
+        let distances = places.iter().map(|z| (x - z.0).hypot(z.1) / step);
+        distances.fold(1.0, f64::min) - 0.02 * part.abs_diff(PARTS / 2) as f64
+    };
+    let best = (PARTS / 4 + 1..=PARTS * 3 / 4).fold(PARTS / 4, |best, part| {
+        if quality(part) > quality(best) {
+            part
+        } else {
+            best
+        }
+    });
+    let middle = at(best);
     [
         best_cell(cell.from.clone(), middle.clone(), zeros),
         best_cell(middle, cell.to.clone(), zeros),
@@ -372,6 +390,7 @@ pub fn plan(
     let connection = source.on_line(&line, &start.lanes)?;
     let mut cells = Vec::new();
     let mut waiting = vec![best_cell(Rational::new(), Rational::from(1), &zeros)];
+    let mut places = None;
     while let Some((cell, rate)) = waiting.pop() {
         // Stored points are not divided among cells.
         if rate < LEAST_RATE && connection.points().is_none() {
@@ -381,7 +400,13 @@ pub fn plan(
                     options.max_cells
                 )));
             }
-            let [first, second] = halves(&cell, &zeros);
+            let places = places.get_or_insert_with(|| {
+                let zeros = connection.denominator_zeros().unwrap_or_default();
+                let short =
+                    |zero: &(rug::Rational, rug::Rational)| (zero.0.to_f64(), zero.1.to_f64());
+                zeros.iter().map(short).collect::<Vec<_>>()
+            });
+            let [first, second] = halves(&cell, &zeros, places);
             waiting.extend([second, first]);
             continue;
         }

@@ -1588,13 +1588,13 @@ fn slowly_falling_coefficients_leave_a_larger_rest() {
 #[test]
 fn zeros_of_a_large_denominator_are_found_quickly() {
     // Degree 53 with a zero on the way, and a pair at the distance 1e-12 besides.
-    // Expected: every zero once, both exact places among them, in seconds.
+    // Expected: every zero as often as its order, both exact places among them, in seconds.
     let far = (0..26)
         .map(|k| format!("((x-{}/97)^2+{}/53)", 13 * k % 97, 1 + 7 * k % 11))
         .collect::<Vec<_>>()
         .join("*");
     let clock = std::time::Instant::now();
-    for (near, count) in [("(x-3/7)", 53), ("(x-3/7)^2*((x-2/5)^2+1/10^24)", 55)] {
+    for (near, count) in [("(x-3/7)", 53), ("(x-3/7)^2*((x-2/5)^2+1/10^24)", 56)] {
         let source = explicit(&[&[&format!("1/(({far}+1/7919)*{near})")]]);
         let line = Line {
             from: place(0),

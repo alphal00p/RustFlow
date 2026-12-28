@@ -51,8 +51,9 @@ impl Gap {
 /// The gaps of a cell.
 pub(super) struct Gaps<'a> {
     cell: &'a Cell,
-    /// Nodes at which the equations hold, in `t`.
+    /// Nodes at which the equations hold, in `t` and in `x`.
     zeros: Vec<f64>,
+    nodes: Vec<Rational>,
     list: Vec<Gap>,
 }
 
@@ -64,10 +65,12 @@ impl<'a> Gaps<'a> {
             .map(|x| (cell.position(x), x.clone()))
             .collect::<Vec<_>>();
         let zeros = sorted[1..].iter().map(|node| node.0).collect();
+        let points = nodes[1..].to_vec();
         sorted.sort_unstable_by(|a, b| a.1.cmp(&b.1));
         let mut gaps = Self {
             cell,
             zeros,
+            nodes: points,
             list: Vec::new(),
         };
         gaps.list = sorted
@@ -184,6 +187,111 @@ pub(super) fn defect_shape(gaps: &Gaps<'_>, zero: &(Rational, Rational)) -> Defe
     DefectShape {
         places: used.iter().map(|&gap| gaps[gap].middle.clone()).collect(),
         parts,
+    }
+}
+
+/// What a simple pole of the matrix with the residue 1 changes in the solution to first
+/// order because the points do not see it. The polynomial has the right derivative at the
+/// nodes `t_j` only, so this is the integral of `L(t) / (L(z) (t - z))` over the cell with
+/// `L(t) = prod_j (t - t_j)`. For a zero much closer to the way than the nodes its imaginary
+/// part is `pi`, from the way past the zero. The real part comes from the whole cell, and
+/// both grow without a bound the closer the zero is to a node.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Influence {
+    pub(super) whole: Pair,
+    /// Sums over the gaps of the moduli of both parts.
+    pub(super) moduli: Pair,
+}
+
+/// Points of the integral over one gap.
+const GAUSS: usize = 12;
+
+/// Points and weights of Gauss's rule on (-1, 1).
+fn gauss() -> [Pair; GAUSS] {
+    let n = GAUSS as f64;
+    std::array::from_fn(|i| {
+        let mut x = (std::f64::consts::PI * (i as f64 + 0.75) / (n + 0.5)).cos();
+        let mut slope = 0.0;
+        for _ in 0..100 {
+            let (mut last, mut value) = (1.0, x);
+            for k in 1..GAUSS {
+                let k = k as f64;
+                (last, value) = (value, ((2.0 * k + 1.0) * x * value - k * last) / (k + 1.0));
+            }
+            slope = n * (last - x * value) / (1.0 - x * x);
+            let step = value / slope;
+            x -= step;
+            if step.abs() < 1e-15 {
+                break;
+            }
+        }
+        (x, 2.0 / ((1.0 - x * x) * slope * slope))
+    })
+}
+
+impl Gaps<'_> {
+    /// `next` is the point of the cell next to the zero.
+    pub(super) fn influence(&self, zero: &(Rational, Rational), next: &Rational) -> Influence {
+        let length =
+            self.cell.variable(&self.cell.to, 128) - self.cell.variable(&self.cell.from, 128);
+        let rate = (Float::with_val(64, self.cell.slope(next)) / length).to_f64();
+        let imaginary = zero.1.to_f64() * rate;
+        let at_next = self.cell.position(next);
+        let beside = (Rational::from(next - &zero.0)).to_f64() * rate;
+        // `t - z` of a node. Next to the zero positions in binary64 are not enough.
+        let from_zero = |t: f64, x: &Rational| {
+            let near = Rational::from(x - &zero.0).to_f64() * rate;
+            let real = if near.abs() < 1e-5 {
+                near
+            } else {
+                t - at_next + beside
+            };
+            (real, -imaginary)
+        };
+        // Logarithm and angle of `L(z)`.
+        let mut at_zero = (0.0, 0.0);
+        for (t, x) in self.zeros.iter().zip(&self.nodes) {
+            let (re, im) = from_zero(*t, x);
+            at_zero.0 += re.hypot(im).ln();
+            at_zero.1 += (-im).atan2(-re);
+        }
+        let rule = gauss();
+        let mut result = Influence {
+            whole: (0.0, 0.0),
+            moduli: (0.0, 0.0),
+        };
+        for gap in &self.list {
+            let [low, high] = [&gap.ends[0], &gap.ends[1]].map(|(t, x)| from_zero(*t, x));
+            let half = 0.5 * gap.step();
+            let near = low.0 <= 0.0 && high.0 >= 0.0 || low.0.abs().min(high.0.abs()) < 4.0 * half;
+            let mut part = (0.0, 0.0);
+            if near {
+                part.0 += (high.0.hypot(high.1) / low.0.hypot(low.1)).ln();
+                part.1 += high.1.atan2(high.0) - low.1.atan2(low.0);
+            }
+            for (point, weight) in rule {
+                let along = half * (1.0 + point);
+                let t = gap.ends[0].0 + along;
+                let size = self.zeros.iter().map(|node| (t - node).abs().ln());
+                let above = self.zeros.iter().filter(|node| **node > t).count();
+                let size = (size.sum::<f64>() - at_zero.0).exp();
+                let size = if above % 2 == 0 { size } else { -size };
+                // L(t) / L(z), minus 1 where the pole is taken by itself.
+                let (mut re, im) = (size * at_zero.1.cos(), -size * at_zero.1.sin());
+                if near {
+                    re -= 1.0;
+                }
+                let (x, y) = (low.0 + along, low.1);
+                let factor = weight * half / (x * x + y * y);
+                part.0 += factor * (re * x + im * y);
+                part.1 += factor * (im * x - re * y);
+            }
+            result.whole.0 += part.0;
+            result.whole.1 += part.1;
+            result.moduli.0 += part.0.abs();
+            result.moduli.1 += part.1.abs();
+        }
+        result
     }
 }
 

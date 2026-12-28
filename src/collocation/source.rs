@@ -579,28 +579,50 @@ fn times_coordinate(polynomial: &OnLine, [from, step]: &[(Rational, Rational); 2
     result
 }
 
-/// The zeros of polynomials on a line; those that vanish on the whole line have
-/// none. `None` if one of them is not resolved.
-fn zeros(polynomials: impl IntoIterator<Item = OnLine>) -> Option<Vec<(Rational, Rational)>> {
+/// Bits after the binary point of the zeros, so that equal zeros of different polynomials
+/// and the two of a conjugate pair are equal numbers.
+const ZERO_BITS: u32 = 1100;
+
+/// The zeros of the denominators on a line, each as often as the order of the pole there.
+/// A denominator is a product of polynomials with powers; polynomials that vanish on the
+/// whole line have no zeros. `None` if those of one polynomial are not resolved.
+fn zeros(
+    denominators: impl IntoIterator<Item = Vec<(OnLine, usize)>>,
+) -> Option<Vec<(Rational, Rational)>> {
     let number = |value: Rational| {
         let (numerator, denominator) = value.into_numer_denom();
         let whole = |value| SymbolicaInteger::from(MultiPrecisionInteger::from(value));
         symbolica::prelude::Rational::from((whole(numerator), whole(denominator)))
     };
-    let mut result = Vec::new();
+    let rounded =
+        |value: &symbolica::prelude::Rational| (rational(value) << ZERO_BITS).round() >> ZERO_BITS;
+    let mut orders = BTreeMap::<_, usize>::new();
     let mut known = crate::algebraic::KnownZeros::default();
-    for polynomial in polynomials {
-        let line = polynomial
-            .into_iter()
-            .map(|(re, im)| (number(re), number(im)))
-            .collect::<Vec<_>>();
-        if line.iter().all(|c| c.0.is_zero() && c.1.is_zero()) {
-            continue;
+    for denominator in denominators {
+        let mut in_product = BTreeMap::<_, usize>::new();
+        for (polynomial, power) in denominator {
+            let line = polynomial
+                .into_iter()
+                .map(|(re, im)| (number(re), number(im)))
+                .collect::<Vec<_>>();
+            if line.iter().all(|c| c.0.is_zero() && c.1.is_zero()) {
+                continue;
+            }
+            for (zero, multiplicity) in crate::algebraic::line_zeros(line, &mut known)? {
+                let zero = (rounded(&zero.0), rounded(&zero.1));
+                *in_product.entry(zero).or_default() += power * multiplicity;
+            }
         }
-        let zeros = crate::algebraic::line_zeros(line, &mut known)?;
-        result.extend(zeros.iter().map(|z| (rational(&z.0), rational(&z.1))));
+        for (zero, order) in in_product {
+            let largest = orders.entry(zero).or_default();
+            *largest = order.max(*largest);
+        }
     }
-    Some(result)
+    let all = orders.into_iter();
+    Some(
+        all.flat_map(|(zero, order)| std::iter::repeat_n(zero, order))
+            .collect(),
+    )
 }
 
 impl LineConnection for RationalLine<'_> {
@@ -620,14 +642,15 @@ impl LineConnection for RationalLine<'_> {
             .flat_map(|system| system.entries.iter().map(|entry| &system.polys[entry.den]))
             .collect::<BTreeSet<_>>();
         zeros(polynomials.into_iter().map(|polynomial| {
-            polynomial.iter().rev().fold(OnLine::new(), |sum, c| {
+            let on_line = polynomial.iter().rev().fold(OnLine::new(), |sum, c| {
                 let mut sum = match sum.is_empty() {
                     true => vec![(Rational::new(), Rational::new())],
                     false => times_coordinate(&sum, &coordinate),
                 };
                 sum[0].0 += c;
                 sum
-            })
+            });
+            vec![(on_line, 1)]
         }))
     }
 
@@ -1198,28 +1221,34 @@ fn in_parameter<N: Number>(
 }
 
 impl ConnectionLine<'_> {
-    /// The denominators, those of the radicands included, on the line with the
-    /// value `lane` of a parameter that is a variable.
-    fn denominators(&self, lane: &Rational) -> Vec<OnLine> {
-        let factors = self
-            .products
-            .iter()
-            .filter(|(_, below)| *below)
-            .flat_map(|(powers, _)| powers.iter().map(|(factor, _)| *factor));
-        let radicands = self
-            .connection
-            .roots
-            .iter()
-            .flat_map(|root| match &root.radicand {
-                Radicand::Real { factors, .. } => &factors[..],
-                Radicand::Complex { .. } => &[],
-            })
-            .filter(|(_, power)| *power < 0)
-            .map(|(factor, _)| *factor);
-        let factors = factors.chain(radicands).collect::<BTreeSet<_>>();
+    /// The factors of the denominators, those of the radicands included, on the line with
+    /// the value `lane` of a parameter that is a variable, and powers that no product of an
+    /// entry exceeds. Half a power from a root counts as one.
+    fn denominators(&self, lane: &Rational) -> Vec<(OnLine, usize)> {
+        let mut factors = BTreeMap::<usize, usize>::new();
+        for (powers, _) in self.products.iter().filter(|(_, below)| *below) {
+            for &(factor, power) in powers {
+                let largest = factors.entry(factor).or_default();
+                *largest = (power as usize).max(*largest);
+            }
+        }
+        for root in &self.connection.roots {
+            let below = match &root.radicand {
+                Radicand::Real { factors, .. } => {
+                    let below = factors.iter().filter(|(_, power)| *power < 0);
+                    below
+                        .map(|&(factor, power)| (factor, power.unsigned_abs()))
+                        .collect()
+                }
+                Radicand::Complex { denominator, .. } => denominator.clone(),
+            };
+            for (factor, power) in below {
+                *factors.entry(factor).or_default() += power.div_ceil(2) as usize;
+            }
+        }
         let products = &self.connection.table.products;
         let mut needed = vec![false; products.len() + 1];
-        for &factor in &factors {
+        for &factor in factors.keys() {
             for (monomial, _) in &self.connection.factors[factor].terms {
                 needed[*monomial as usize] = true;
             }
@@ -1245,7 +1274,7 @@ impl ConnectionLine<'_> {
         }
         factors
             .into_iter()
-            .map(|factor| {
+            .map(|(factor, power)| {
                 let mut sum = OnLine::new();
                 for (monomial, c) in &self.connection.factors[factor].terms {
                     let (monomial, c) = (&monomials[*monomial as usize], integer(c));
@@ -1257,7 +1286,7 @@ impl ConnectionLine<'_> {
                         sum.1 += Rational::from(&value.1 * &c);
                     }
                 }
-                sum
+                (sum, power)
             })
             .collect()
     }
@@ -1275,7 +1304,7 @@ impl LineConnection for ConnectionLine<'_> {
     fn denominator_zeros(&self) -> Option<Vec<(Rational, Rational)>> {
         let none = [Rational::new()];
         let lanes = if self.inside { &self.lanes[..] } else { &none };
-        zeros(lanes.iter().flat_map(|lane| self.denominators(lane)))
+        zeros(lanes.iter().map(|lane| self.denominators(lane)))
     }
 
     fn sample(&self, x: &Rational, bits: u32, out: &mut SampleValues) -> Result<SampleReport> {
