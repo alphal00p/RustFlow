@@ -91,7 +91,8 @@ certain integers `c_i` up to 41 the estimate was `10^4` times too small, for 14 
 times. So the errors of the start values of up to 64 functions are not estimated in this way,
 and for more `StartErrors::SumOfModuli` in the options carries them one by one too. This is the
 largest error that start values with the stated errors can cause, up to the accuracy of
-the solutions in binary64 and except for false poles, see below. Its cost is one more
+the solutions in binary64 and except next to zeros of denominators close to the way, whose
+changes are estimates, see below. Its cost is one more
 right-hand side for every function. The errors of the cells are always estimated.
 
 At a single point of the check the defect can vanish by chance: one in 6000 random equations
@@ -101,6 +102,46 @@ needed; the default is 2.
 The estimates are of first order. If the errors of a cell reach a tenth of the solution, or
 if the coefficients do not fall, **no error is known**: the transport then divides the way or
 takes more digits, and if this does not help it is refused and gives no number.
+
+**The stated error belongs to the written value, provided the points resolve the true solution.**
+The true solution is one of those that the errors of the start values allow, and it can need
+many more points than the one that belongs to the written start values. For
+`y1' = p (y1 - y2)`, `y2' = 0` with `p = 10 d / ((x - 2/5)^2 + d^2)` the solution `y1 = y2 = 1` is a
+constant, but for `d = 1/300` an error of `y1` grows by `4e13` on the way from 0 to 1. If the
+points do not show this growth, the stated error is too small by any factor, and a repeat with
+more points has no reason to show it. `error_growth` in the report says whether the growth of the
+equations between the points was tested:
+
+| `error_growth` | Source | Meaning |
+|---|---|---|
+| `Tested` | `ExplicitSource`; all zeros of the denominators are known | the points show the growth in every cell to a tenth, and the stated errors can be too small by this tenth |
+| `NotTested` | all others | the stated errors hold if the points resolve the true solution; this is taken from the user |
+
+With `require_tested_growth` a transport that cannot be `Tested` is refused. For the test a
+cell counts as solved only if
+
+* one solution for an error of each function of a coupled block leaves so little of the equations
+  at the points of the check that further errors of this size, at any point of the cell, change
+  the end by less than a tenth of what the errors of the start do;
+* the same holds for the last coefficients of the derivatives that four sets of errors of the
+  functions before a block cause in it.
+
+This costs samples only where the solution is smoother than its neighbours, mostly next to
+poles of the matrix that are not declared. A cell whose points do not show the growth is divided
+early, and a way on which this does not help is refused. The test is an estimate; what lies so
+close to the way that no point sees it is left to the test of the zeros below.
+
+`value_test` in the report belongs to the written values only. With the option `repeat` the
+transport is solved a second time, with at least 60 % more points in every cell, which takes
+about four times as long. The values and errors are always those of the first transport:
+
+| `value_test` | Meaning |
+|---|---|
+| `TestedByRepeat` | no value changed by more than a tenth of its stated error |
+| `NotSettled` | a value did, and `target_met` is false |
+| `NotTested` | no repeat was asked for, which is the default, or there were not enough points for it |
+
+A repeat says nothing about the growth of errors.
 
 If the target is missed at the end although every cell was good by itself, the transport
 is repeated, at most twice, with more digits everywhere: as many as the errors of the cells
@@ -123,6 +164,8 @@ gives up. `shortfall` in the report then says what is left to do:
 | `StartValues` | errors of the start values, enlarged on the way | give start values with `start_digits` digits |
 | `Points` | the errors still fell when the points ran out | raise `max_points` or `max_cells`, or declare the missing wall |
 | `Samples` | noise of the samples or rounding | raise `guard_digits`; if the supplier does not follow the requested bits, better samples |
+| `ClosePoles` | the errors are small enough, but the zeros of the denominators were not found | go another way, or choose other functions; more digits do not help |
+| `Unsettled` | the errors are small enough, but a value changed in the repeat, see `value_test` | raise `reserve_digits`, or give the matrix as rational functions |
 
 A way on which the polynomials do not converge at all is refused with an error that names
 the place: a singular point is missing among the walls, the samples are worse than asked
@@ -133,6 +176,8 @@ for, or the options allow too few points or cells.
 * **A start value that is wrong in a way the equations allow.** Such an error is
   another solution, and no check on the line finds it. Use a second start, or a
   relation that is not part of the equations.
+* **Errors of the start values that grow between the points, if the source does not know its
+  denominators.** The report then says `NotTested` in `error_growth`, see above.
 * **Lanes exchanged everywhere.** Two lanes exchanged in one sample leave a defect.
   Exchanged in all samples, or in the start values together with their labels, they
   do not. Every boundary therefore carries its lane values and the identity of its
@@ -140,29 +185,75 @@ for, or the options allow too few points or cells.
 * **Singular points in a gap between two points, if the source does not know its
   denominators.** A true branch point that is no wall shows itself as missing
   convergence only if it is farther from the way than the points around it are from each
-  other. A pair of poles at the distance `1e-12` changes the solution by a finite factor
-  and leaves no trace at the points. `ExplicitSource` therefore gives the zeros of its
-  denominators, and the transport takes a sample next to each one that is so close:
-  a singular point is refused with its place, and a false pole is no obstacle. What the
-  equations leave next to a zero can also come from the errors of the solution, its start
-  values included, times the large matrix. Then the two cannot be told apart, and the whole
-  change that a singular point of this strength would make enters the errors, of this
-  function and of those that follow from it. Next to a false pole the errors can therefore
-  be larger than elsewhere; more digits or better start values make them smaller. The errors
-  that come into a cell excite the same poles, and this is carried too. A singular point whose
-  rest is cancelled by the error of the solution to many digits would be missed. In 24000
-  random systems with such a zero, two thirds of them singular, no error was above the stated
-  one where the target was met, and two, by at most one percent, where it was not. Another
-  0.4 % were refused although they had no singular point or named none.
-  Farther zeros that can limit the rate of the cell are tested too, for the errors only: one
-  sample where the defect is largest, a second one for a pair of conjugate zeros, whose
-  parts can cancel at one place, and the integral of the shape through them. A zero at
-  the distance `1e-12` of an end or less counts as a pole there. For a function, stored
-  samples, an unreduced linear system and other suppliers that do not give their zeros
-  `denominator_zeros` in the report is `None`: then all singular points must be declared as
-  walls, and **a singular point between two samples that is not declared is not noticed**.
-  Essential singularities whose residue is hidden under the error of the solution
-  times the matrix are not found either.
+  other. A pair of poles closer than that changes the solution by a finite factor, and at
+  the points it leaves little. As a rule of thumb, a pair `c d / ((x - a)^2 + d^2)` at the
+  distance `d` multiplies the solution by `exp(pi c)`, but among `N` points its trace is only
+  of the order `N^2 c d`: about `4e3 c d` for 75 points. So with 24 digits a pair with `c d`
+  below about `3e-28` passes, and at the distance `1e-28` this is a factor of `10^4`.
+  `close_poles` in the report says whether this was tested. It has to be read together
+  with `target_met`:
+
+  | `close_poles` | Source | `target_met` |
+  |---|---|---|
+  | `Tested` | `ExplicitSource`; all zeros of the denominators are known | as the errors say |
+  | `NotTested` | functions, stored samples, an unreduced linear system: `denominator_zeros` in the report is `None` | as the errors say, if there is no such pair; declare all singular points as walls |
+  | `ZerosNotFound` | `ExplicitSource`, but the search for the zeros failed | false |
+
+  **A singular point between two samples that is not declared is not noticed** in the last
+  two cases.
+
+`ExplicitSource` gives the zeros of its denominators with their orders. A zero that is farther
+from the way than the points around it are from each other needs no test: the points show it.
+Next to every other one the transport takes 16 samples or more, at places in an interval of
+six times its distance from the way, and asks two questions.
+
+**Are all solutions regular there?** Then the points lose nothing, however large the matrix is
+and however it mixes the functions, and the pole is a false one.
+
+* The matrix without its small denominator is a polynomial through 14 of the places. The
+  others test it: two, or more if the denominators vanish there with a higher order. Next to
+  the zero, with `s` the distance from it, the equations are `s y' = (B_0 + B_1 s + ...) y`, and a
+  regular solution `y_0 + y_1 s + ...` obeys `(k - B_0) y_k = B_1 y_(k-1) + ... + B_k y_0`. If
+  these equations have as many solutions as there are functions, all of them are regular. The
+  test goes up to `k = 4`.
+* The numbers have errors, so that conditions hold up to a rest only. The change that the rest
+  can make behind the zero has to be below a hundredth of the target, together for all zeros.
+* Another zero in the same gap between two points, or next to it, is taken into account with its
+  own factor, if it is known.
+* Regular solutions next to a matrix with a pole of second or higher order are not recognised.
+  Six of twelve systems made for this were refused; other functions help, for which the
+  pole of the matrix is simple. The same holds for powers above the fourth.
+
+**If not, what does it change?** To first order this is an integral over the pole, which
+follows from the same samples.
+
+* A singular point that the errors of the solution do not explain is refused with its place.
+* What the equations leave next to a zero can also come from the errors of the solution, its
+  start values included, times the large matrix. Then the two cannot be told apart, and
+  the change that a singular point of this strength would make enters the errors, of this
+  function and of those that follow from it. More digits or better start values make them
+  smaller. The errors that come into a cell excite the same poles, and this is carried too.
+* If the matrix next to the zero is `M d / ((x - a)^2 + d^2)`, `y` is multiplied by `exp(pi M)` on
+  the way past it, and so are its errors. What is beyond first order is estimated by a sum of
+  moduli, without cancellations. It enters the errors if it is at most a tenth of what is
+  known already or of the target; for one function this is `pi |M|` below 0.1 to 0.2.
+  **Otherwise the errors are not known**: the cell is divided if this can help, and if not
+  the way is refused with the place of the zero.
+* Only one such zero is allowed in a cell, and none that is not regular next to it.
+* A pole that is not simple is refused, unless the cell can be divided until the points
+  show it.
+
+All this is an estimate and no proof. What stays hidden: a pole of higher order than its
+denominator shows, if its numerator vanishes at all places of the test; a singular point whose
+rest is cancelled by the error of the solution to many digits; essential singularities whose
+residue is below the error of the solution times the matrix.
+
+Farther zeros that can limit the rate of the cell are tested too, for the errors only: one
+sample where the defect is largest, a second one for a pair of conjugate zeros, whose
+parts can cancel at one place, and the integral of the shape through them. A zero at
+the distance `1e-12` of an end or less counts as a pole there. A pole just outside the way,
+next to its start or its end, changes the solution up to the first point by the logarithm of
+the distances, and the errors contain this.
 
 ## When to use it
 
@@ -180,8 +271,8 @@ for, or the options allow too few points or cells.
 core, 16 digits): per value the collocation was faster than `AlgebraicKernel` with one
 value on two segments; on the third the difference was within the variation of the times.
 These times, and the factor 2.5 to 3.3, are of the first version. The present one tests the
-zeros of denominators and carries more errors; it takes more samples in some cases, and has
-not been measured in full.
+zeros of denominators and carries more errors; it takes more samples in some cases, sixteen or
+more for every zero that the points do not resolve, and has not been measured in full.
 
 A wall *on* the way must be declared; one next to it can cost more samples declared than
 not, because the way is divided there.

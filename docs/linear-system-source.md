@@ -186,6 +186,15 @@ size. **What it finds out about its errors is an estimate and not a bound.**
   its loss. An entry that is small in its row, a cancellation, and a chain of small
   pivots that each lose a little are all contained, because the elimination itself
   carries them.
+* **These changes can cancel, but hardly ever to many bits.** Every change has 64 random
+  bits, 47 of them below the last place, when a number is used in its row and in the entries
+  of the matrix. The numbers of a finished pivot row are rounded to the last place and made
+  odd: else one of them could be equal to its true value, if that is a short binary number,
+  and hide a loss of any size. The replay for the value is always at least one limb longer.
+  Where the two agree by 32 bits more than the shorter one has, this counts as an accident
+  and not as a loss of zero, and both are repeated with longer and with other random
+  numbers. The random numbers differ from point to point, and with the number of bits that
+  are asked for.
 * **The length follows from the loss**, with a margin of 20 bits. The loss at
   three points of the line, in the middle and near both ends, only serves to guess the
   first length. If the measured loss asks for more, the sample is repeated with
@@ -212,9 +221,11 @@ reported as a pole or refused. `SampleReport::lost_bits` is always 0.
 A random number can be small by accident, and then the loss of an entry comes out too small. In
 811000 entries of random systems, of wide rows and of chains of 5 to 34 small pivots
 the true rounding exceeded the measured loss by `m` bits or more in a fraction of at
-most `0.15 * 2^-m`; the largest excess was 16 bits. With the margin of 20 bits about one entry
-in `10^7` has a last bit that is wrong, and one in `10^10` ten of them. In a long
-calculation with very many entries single misses are therefore to be expected.
+most `0.15 * 2^-m`; the largest excess was 16 bits. If this law goes on, then with the margin
+of 20 bits about one entry in `10^7` has a last bit that is wrong, and one in `10^10` ten of
+them. So many entries were not tested. The largest loss of all entries and lanes counts, so
+one that is alone with its loss is the least protected. In a long calculation with very
+many entries single misses are therefore to be expected.
 What sees them:
 
 * **In a transport, the test of the equations.** An entry that is wrong at one point
@@ -222,15 +233,20 @@ What sees them:
   and so enters the stated errors. In 3000 random transports with one wrong entry in one
   sample, each with a relative error between `10^12` and `10^-8` times the target, 543
   results were wrong by more than the target, and none of these stated that the
-  target was met. The stated errors were too small in 10, by up to 15 times. The samples
-  also have more bits than the target needs, `guard_digits`.
+  target was met. The stated errors were too small in 10, by up to 15 times. This holds
+  for a miss at one point. Misses at different points are independent, because the random
+  numbers of a replay depend on the point; only the rows that are formed once for the
+  whole line have the same ones everywhere. The samples also have more bits than the target
+  needs, `guard_digits`.
 * **In `reduce_words` and `all_values`, nothing.** They compute at one point. If a
-  number matters, compute it again with at least 64 bits more and compare. Where the first
-  value is wrong, the second one is then computed with longer numbers, for every
-  miss below 84 bits. In 14461 words of random systems the loss was made too small on
+  number matters, compute it again with at least 64 bits more and compare. The second
+  value then usually has longer numbers, and its loss is measured with other random changes
+  also where it has not. In 14461
+  words of random systems the loss was made too small on
   purpose, by 21 to 60 bits, in every run. 565 of 34177 entries came out wrong by more
   than two units of the last requested bit, and the run with 64 bits more showed
   all of them. With 16 more, 114 stayed hidden: the length was the same and so were the bits.
+  A miss of more than 84 bits could stay hidden also with 64 more.
   Another `RecordOptions::seed` does not help. It gave the same bits in all 14461 cases,
   because the random changes of a replay do not depend on it. `all_values` takes the
   number of bits from the precision of the values in the boundary, so give it the
@@ -256,6 +272,10 @@ is above the target. The values are given all the same, with their errors in
 | `StartValues` | The equations enlarge the errors of the start values. More points do not help. | Start values with `start_digits` digits; `required_start_digits` finds this number beforehand with a few samples. Or accept the stated errors. |
 | `Samples` | Rounding, or errors of the samples. The transport has already repeated itself with longer numbers, which this source follows. | More `guard_digits`. |
 | `Points` | The errors still fell when the points ran out. | More `max_points` or `max_cells`; another way, if a singular point is near. |
+
+`Shortfall::ClosePoles` does not occur here: it belongs to sources that have the
+denominators but did not find their zeros. `Shortfall::Unsettled` comes only with the option
+`repeat`, if a value changes with more points.
 
 All errors are estimates. If a number matters, compare: a transport with other
 digits, or from another start.
@@ -287,12 +307,22 @@ the choices of the record: two records of one system describe the same functions
 * The denominators of the derivatives must be coefficients of the system. A zero
   of one, or of a pivot, is reported as a pole of the sample.
 * **Without known walls a transport is not protected between two samples.** The source
-  does not know the zeros of its denominators (`CollocationReport::denominator_zeros` is
-  `None`). A singular point of the functions that is not among the `walls` and lies in
-  a gap between two points of the transport is not noticed, and the stated errors do not
-  contain what it changes. Give every singular surface that you know, also those that
+  does not know the zeros of its denominators (`CollocationReport::close_poles` is
+  `NotTested`, in words "close pairs of poles not tested", and `denominator_zeros` is
+  `None`). `target_met` holds only if there is no such pair. A singular point of the
+  functions that is not among the `walls` and lies in a gap between two points of the
+  transport is not noticed, and the stated errors do not contain what it changes. As a rule
+  of thumb, a pair of poles
+  `c d / ((x - a)^2 + d^2)` multiplies the solution by `exp(pi c)` and leaves a trace of
+  the order `N^2 c d` among `N` points: at 24 digits and 75 points one with `c d` below
+  about `3e-28` passes. Give every singular surface that you know, also those that
   you believe to be far from the way. If you know none, compare with a transport on
   another way.
+* **The growth of the equations between the points is not tested**, for the same reason:
+  `CollocationReport::error_growth` is `NotTested`. The stated error belongs to the written
+  value, provided the points resolve the true solution. If the given start values belong to a
+  smooth solution and the true ones, within their errors, do not, the stated errors can be too
+  small by any factor. The option `repeat` tests the values with more points, and not this.
 * The free unknowns must suffice for the derivatives, see below.
 * A relation is found only if the equations contain it. Functions that depend on
   each other by equations that are not given stay in the matrix.
@@ -303,7 +333,7 @@ the choices of the record: two records of one system describe the same functions
 | --- | --- | --- |
 | the equations do not reduce unknowns to the free ones | With all equations used, the derivatives still contain the unknown that is named. The equations need not be wrong; they, or the functions, are too few. | Add equations that contain it, or make it a function of the connection with its own derivatives. |
 | other rows at two random points; a denominator vanishes at a random number | An accident of the random numbers. | Another `RecordOptions::seed`. |
-| the pivot of an unknown vanishes at the point of the control; the elimination divides by a number that vanishes on the whole line | The record is good, but its elimination does not exist at this point, on this line or for the lane that is named. | Leave the value of the parameter out, go another way, or record the equations in another order. |
+| the pivot of an unknown vanishes at the point of the control; the elimination divides by a number that vanishes on the whole line, or at the point of a word | The record is good, but its elimination does not exist at this point, on this line or for the lane that is named. | Leave the value of the parameter out, go another way, take another point, or record the equations in another order. |
 | the record does not reproduce its equations | Something was left out that does not vanish, for example a coefficient that the first prime divides. | Use no sample of this record. Record with another seed; the same error once more is an error of the module. |
 | two ways to compute the matrix do not agree | The limbs and ordinary numbers give different matrices. | An error of the module. More digits do not help. |
 | an entry of the matrix is not zero, but too far below the other numbers of its elimination | Even 64 limbs do not suffice at any point that was tried. | Normalise the unknowns to similar size, or choose another line. |
@@ -311,7 +341,7 @@ the choices of the record: two records of one system describe the same functions
 | a start value is not finite | A value given to `start` is infinite or no number. | Correct it. |
 | the equations do not reduce the word to the free unknowns | This word contains an open unknown that does not cancel. | Exact factors, more equations with the unknown that is named, or it as a function of the connection. |
 | the record did not keep an unknown for words | The word contains an unknown that `RecordOptions::words` did not name. | Record once more with its name. |
-| the record does not reproduce the words modulo a prime, or a pivot vanishes at the point | The control of the words failed. | Another point; if it fails there too, another seed. |
+| the record does not reproduce the words modulo a prime | The control of the words failed. | Another point; if it fails there too, another seed. |
 
 A sample that reports a pole is no refusal: a pivot or a denominator vanishes at
 this point only, and the transport takes a point next to it.
