@@ -214,8 +214,9 @@ pub trait LineConnection: Sync {
     /// Which entries can differ from zero, the same at every point.
     fn pattern(&self) -> &BlockPattern;
 
-    /// The only points `0 < x <= 1` at which samples exist, if the supplier
-    /// cannot take others.
+    /// The only points `0 <= x <= 1` at which samples exist, if the supplier
+    /// cannot take others. The start `x = 0` is no point of a polynomial, but a sample
+    /// there tells whether the matrix has a pole at the start.
     fn points(&self) -> Option<&[Rational]> {
         None
     }

@@ -396,10 +396,11 @@ fn an_error_of_a_sample_names_its_point() {
         "failing",
         BlockPattern::new(1, vec![(0, 0)]).unwrap(),
         vec![],
-        |_: &Line, _: &LaneSet, x: &Rational, _, _: &mut SampleValues| {
+        |_: &Line, _: &LaneSet, x: &Rational, bits, out: &mut SampleValues| {
             if *x == 1 {
                 return Err(Error::Numerical("no value".into()));
             }
+            out.set_real(0, 0, &Float::new(bits))?;
             Ok(SampleReport::default())
         },
     );

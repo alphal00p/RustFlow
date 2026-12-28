@@ -533,6 +533,13 @@ fn representable(exponents: &[Option<i32>], options: &CollocationOptions) -> Res
     Ok(())
 }
 
+/// The refusal of a supplier that did not take the samples it was asked for.
+fn count_of_reports(count: usize, asked: usize) -> Error {
+    Error::InvalidInput(format!(
+        "the supplier reports {count} samples instead of {asked}"
+    ))
+}
+
 /// Maximum that keeps a failure visible.
 fn worse(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
@@ -587,17 +594,24 @@ impl Run<'_> {
         }
         let entries = self.connection.pattern().entries().len();
         let lanes = self.plan.lanes.values.len();
+        let mut values = [SampleValues::new(entries, lanes, self.bits)?];
         let reports = self.connection.sample_many(
             std::slice::from_ref(&start),
             self.bits,
             1,
             self.context,
-            &mut [SampleValues::new(entries, lanes, self.bits)?],
+            &mut values,
         )?;
-        if reports.iter().any(|report| report.pole) {
+        let [report] = reports[..] else {
+            return Err(count_of_reports(reports.len(), 1));
+        };
+        if report.pole {
             return refused();
         }
-        Ok(())
+        // The values are not used, but a sample that nobody took shows no pole.
+        values[0]
+            .check(entries, lanes, self.bits)
+            .map_err(|error| super::at_point(error, &start))
     }
 
     /// Samples at `points`, or next to those at which the matrix has a pole.
@@ -637,11 +651,7 @@ impl Run<'_> {
                 &mut values,
             )?;
             if reports.len() != asked.len() {
-                return Err(Error::InvalidInput(format!(
-                    "the supplier reports {} samples instead of {}",
-                    reports.len(),
-                    asked.len()
-                )));
+                return Err(count_of_reports(reports.len(), asked.len()));
             }
             let mut poles = Vec::new();
             let width = Rational::from(&cell.to - &cell.from);
