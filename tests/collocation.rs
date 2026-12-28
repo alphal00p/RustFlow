@@ -1784,6 +1784,33 @@ fn a_target_is_not_met_if_the_zeros_of_the_denominators_are_not_found() {
 }
 
 #[test]
+fn a_pole_just_outside_the_way_changes_the_solution_up_to_the_first_point() {
+    // y' = w / (x + s) y and the same behind the end: y(1) = ((1 + s) / s)^w, a change by up
+    // to 27 w and not by pi w. Expected: refused, or no true error above the stated one.
+    let mut bad = Vec::new();
+    for (w, digits) in [(3e-12, 10), (4e-13, 10), (3e-8, 6), (4e-9, 6), (2e-17, 15)] {
+        for s in [2e-12, 1e-9, 1e-6, 1e-4, 1e-2] {
+            let [w, s] = [w, s].map(|x| Rational::from_f64(x).unwrap());
+            let long = |x: Rational| Float::with_val(BITS, x);
+            let grown = long(Rational::from(&s + 1u32) / &s).ln() * long(w.clone());
+            let exact = Complex::with_val(BITS, (grown.exp(), 0));
+            for form in [format!("x+({s})"), format!("1+({s})-x")] {
+                let source = explicit(&[&[&format!("({w})/({form})")]]);
+                let Ok(result) = carried(&source, &[1.0], digits) else {
+                    continue;
+                };
+                let error = difference(&result.boundary.values[0][0], &exact);
+                let stated = result.boundary.errors[0][0];
+                if error > stated {
+                    bad.push(format!("{form}, {digits} digits: {error:.2e} {stated:.2e}"));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
 fn a_supplier_without_values_at_the_start_is_refused_by_place() {
     // The matrix 1/2 (x + 1) of a supplier that sets nothing at x = 0 and reports no pole
     // there. Expected: refused as at any other point, since nobody has looked at the start.

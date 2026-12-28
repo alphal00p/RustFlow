@@ -124,3 +124,94 @@ fn a6_inexact_start_values_next_to_a_false_pole() {
         assert!(t.is_ok(), "start values good to {good} digits: {}", t.err().unwrap());
     }
 }
+
+// Findings of a further review, as they were given.
+
+/// Angle of the way past the pair at `at`.
+fn angle(at: Rational, d: Rational) -> Float {
+    fl(&((q(1, 1) - at.clone()) / d.clone())).atan() + fl(&(at / d)).atan()
+}
+fn constant() -> Vec<&'static str> { vec!["0"; 5] }
+
+#[test]
+fn b1_a_rest_that_vanishes_between_the_poles() {
+    let mut bad = vec![];
+    for (digits, e) in [(6, 12), (10, 16), (16, 30)] {
+        let u = "(x-2/5)^2";
+        let entry = format!("1/10^{e}*{u}/({u}+1/10^{})^2", 2 * e);
+        let s = explicit(&[&[&entry]], &[]);
+        // integral of d u^2/(u^2+d^2)^2 = (atan(s) - s/(1+s^2))/2 with s = u/d
+        let half = |s: Rational| {
+            let rational = s.clone() / (q(1, 1) + s.clone() * s.clone());
+            (fl(&s).atan() - fl(&rational)) / 2u32
+        };
+        let exact = (half(q(3, 5) / ten(-e)) + half(q(2, 5) / ten(-e))).exp(); // 4.810477...
+        bad.extend(honest(&format!("{digits} digits, d 1e-{e}"), go(&s, &start(&s, vec![cr(q(1, 1))], 300), &opt(digits)), &[c(exact)]));
+    }
+    none(bad);
+}
+
+#[test]
+fn b2a_the_growth_past_a_pair_is_exponential() {
+    let mut bad = vec![];
+    for (k, good, e) in [(4i32, 18, 4), (10, 20, 6), (10, 20, 9), (10, 20, 12)] {
+        let p = format!("{k}/10^{e}/((x-2/5)^2+1/10^{})", 2 * e);
+        let m = format!("-{p}");
+        let s = explicit(&[&[&p, &m], &["0", "0"]], &[]);
+        let st = start(&s, vec![cr(q(1, 1) + ten(-good)), cr(q(1, 1))], good as u32);
+        let grown = (angle(q(2, 5), ten(-e)) * k).exp() * fl(&ten(-good)); // k 10, d 1e-6: 4.403e-7
+        let exact = [c(Float::with_val(B, 1) + grown), cr(q(1, 1))];
+        bad.extend(honest(&format!("residue {k}, d 1e-{e}"), go(&s, &st, &opt(16)), &exact));
+    }
+    none(bad);
+}
+
+#[test]
+fn b2b_errors_that_pass_a_pair_twice() {
+    let p = "1000/10^6/((x-2/5)^2+1/10^12)";
+    let m = format!("-{p}");
+    let zero = constant();
+    let s = explicit(&[&["0", "0", "0", p, &m], &[p, "0", &m, "0", "0"], &zero, &zero, &zero], &[]);
+    let one = || cr(q(1, 1));
+    let st = start(&s, vec![one(), one(), one(), cr(q(1, 1) + ten(-16)), one()], 16);
+    let f = angle(q(2, 5), ten(-6));
+    let y1 = Float::with_val(B, &f * fl(&ten(-13))) + 1u32;
+    let y2 = Float::with_val(B, &f * &f) / 2u32 * fl(&ten(-10)) + 1u32; // 1 + 4.9348e-10
+    none(honest("two steps", go(&s, &st, &opt(10)), &[c(y1), c(y2)]));
+}
+
+#[test]
+fn b2c_a_jump_below_the_target_meets_another_pair() {
+    let mut bad = vec![];
+    for at in ["2/5", "3/5"] {
+        let first = "1/10^30/((x-2/5)^2+1/10^60)";
+        let less = format!("-(1-1/10^18)*{first}");
+        let second = format!("10^6/10^30/((x-{at})^2+1/10^60)");
+        let minus = format!("-{second}");
+        let zero = constant();
+        let s = explicit(&[&["0", "0", "0", first, &less], &[&second, "0", &minus, "0", "0"], &zero, &zero, &zero], &[]);
+        let f = angle(q(2, 5), ten(-30));
+        let y1 = Float::with_val(B, &f * fl(&ten(-18))) + 1u32;
+        // Same place: f^2/2 (exact). Other place: pi^2 up to a relative 1e-28.
+        let square = Float::with_val(B, &f * &f) / if at == "2/5" { 2u32 } else { 1u32 };
+        let y2 = square * fl(&ten(-12)) + 1u32; // 1 + 4.9348e-12, 1 + 9.8696e-12
+        bad.extend(honest(at, go(&s, &start(&s, vec![cr(q(1, 1)); 5], 300), &opt(16)), &[c(y1), c(y2)]));
+    }
+    none(bad);
+}
+
+#[test]
+fn b3_an_error_that_dies_out_hides_a_jump() {
+    let p = "1/10^30/((x-2/5)^2+1/10^60)";
+    let m = format!("-{p}");
+    let zero = constant();
+    let s = explicit(&[&["0", "0", "0", p, &m], &["1", "-60", "-1", "0", "0"], &zero, &zero, &zero], &[]);
+    let big = || q(10_000_000, 1);
+    let mut st = start(&s, vec![cr(big()), cr(q(1, 1)), cr(big()), cr(big()), cr(big() - q(2, 1) * ten(-12))], 300);
+    st.errors = vec![vec![0.0, 1e-8, 0.0, 1e-11, 1e-11]];
+    let jump = angle(q(2, 5), ten(-30)) * fl(&(q(2, 1) * ten(-12)));
+    let decay = |x: Rational| fl(&(q(-60, 1) * x)).exp();
+    // y2(1) = e^-60 + jump (1 - e^-36)/60 = 1.0472e-13
+    let y2 = decay(q(1, 1)) + Float::with_val(B, &jump * (Float::with_val(B, 1) - decay(q(3, 5)))) / 60u32;
+    none(honest("decay", go(&s, &st, &opt(16)), &[c(fl(&big()) + jump), c(y2)]));
+}
