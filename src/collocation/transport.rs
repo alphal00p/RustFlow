@@ -42,8 +42,16 @@ const LARGEST_GROWTH: f64 = 1e10;
 const MOST_BITS: u32 = 1024;
 
 /// Bits by which what is left of the conditions for regular solutions has to be below the
-/// share of a zero in the target: the equations can make more of it later.
+/// share of a zero in the target, with all that the equations make of it up to the end of the
+/// way.
 const FURTHER: u32 = 40;
+
+/// Attempts to reach this with more bits, and the largest growth for which there is another one.
+const ATTEMPTS: usize = 3;
+const LARGEST_GROWTH_LEFT: f64 = 1e150;
+
+/// Bits by which the samples try to stay below it.
+const MARGIN: u32 = 10;
 
 /// How much shorter cells can become to leave a zero of a denominator behind.
 const SHORTER: u32 = 1 << 12;
@@ -438,6 +446,9 @@ struct Run<'a> {
     tested: usize,
     /// Stored points at which the matrix has a pole.
     left_out: Vec<Rational>,
+    /// Bits beyond [`FURTHER`] by which what is left next to a zero has to be smaller there,
+    /// because it grows on the way.
+    further: u32,
     /// Whether the matrix was asked for a pole at the start.
     start_tested: bool,
     carried: Carried,
@@ -497,8 +508,13 @@ impl Near {
 /// What the samples next to a zero show of all solutions in one lane.
 enum Seen {
     /// All solutions are regular, and the points lose nothing there. The highest power of the
-    /// small denominator in a solution, and how much every function can change.
-    Regular { power: usize, changes: Vec<f64> },
+    /// small denominator in a solution, how much every function can change, and the same in
+    /// units of what is allowed.
+    Regular {
+        power: usize,
+        changes: Vec<f64>,
+        parts: Vec<f64>,
+    },
     /// The matrix has a pole there, or something that cannot be told from one. Whether these
     /// samples cannot get better but by shorter cells, and whether it is a simple one.
     Pole { sharp: bool, simple: bool },
@@ -618,6 +634,8 @@ struct Jumps {
     sizes: [Vec<f64>; 2],
     /// The same for the probes, by place.
     list: Vec<Jump>,
+    /// What is left next to regular solutions, in units of what is allowed.
+    left: Vec<Jump>,
 }
 
 /// A sample and the point at which it was taken.
@@ -641,6 +659,8 @@ struct Solved {
     /// Zeros of denominators next to which all solutions of a lane are regular, with the
     /// highest power of the distance in a solution of every block by itself.
     regular: Vec<(usize, (Rational, Rational), Vec<usize>)>,
+    /// See [`Jumps::left`], by lane.
+    left: Vec<Vec<Jump>>,
     /// Whether the points ran out while the errors still fell.
     short: bool,
 }
@@ -1023,6 +1043,7 @@ impl Run<'_> {
                     reserve,
                     short,
                     regular: Vec::new(),
+                    left: Vec::new(),
                 })))
             };
             // Without this the coefficients tell nothing about the rest, and neither
@@ -1319,6 +1340,7 @@ impl Run<'_> {
                 solution.probes.clone_from(&again.probes);
             }
             solved.cell.jumps.push(jumps.list);
+            solved.left.push(jumps.left);
         }
         if solved.own > 0.0 {
             solved.own = solved.own.max(self.quality(&solved.cell.lanes, scales).own);
@@ -1333,11 +1355,13 @@ impl Run<'_> {
     /// change by more: the denominator is smaller there than at the points around it. The
     /// samples get enough bits to bring `left` times this ratio far below the target of a cell,
     /// see [`FURTHER`], divided by the number of zeros. If this fails, the zero counts as a
-    /// pole.
+    /// pole. What the equations make of it later is found by [`Run::follow`].
     fn looks(&mut self, cell: &Cell, near: &[Near], sizes: &[Vec<f64>]) -> Result<Vec<Look>> {
         const ROUNDS: usize = 3;
         let zeros = self.zeros.as_ref().map_or(1, |zeros| zeros.len().max(1));
-        let share = 0.01 * self.target() / zeros as f64 * 0.5_f64.powi(FURTHER as i32);
+        let allowed = 0.01 * self.target() / zeros as f64 * 0.5_f64.powi(FURTHER as i32);
+        let limit = allowed * 0.5_f64.powi(self.further as i32);
+        let wish = limit * 0.5_f64.powi(MARGIN as i32);
         let near = near.iter().filter_map(|near| match &near.kind {
             Kind::Close => Some(near),
             Kind::Resolved(_) => None,
@@ -1362,11 +1386,12 @@ impl Run<'_> {
                 let (mut more, mut shorter) = (0, false);
                 for (lane, seen) in view.lanes.iter().enumerate() {
                     match change(&views, index, lane) {
-                        Some(change) if change <= share => {}
+                        Some(change) if change <= wish => {}
                         Some(change) if seen.rounded => {
-                            let missing = (change / share).get_exp().unwrap_or(0);
+                            let missing = (change / wish).get_exp().unwrap_or(0);
                             more = more.max(missing.max(0) as u32 + 10);
                         }
+                        Some(change) if change <= limit => {}
                         // A real zero on the way has no length of its own.
                         Some(_) => shorter |= near[index].away.is_zero(),
                         // A pole, or a zero that these bits do not show to be none.
@@ -1396,13 +1421,15 @@ impl Run<'_> {
         let looks = views.iter().enumerate().map(|(index, view)| {
             let seen = sizes.iter().enumerate().map(|(lane, sizes)| {
                 let change = change(&views, index, lane);
-                if let Some(change) = change.as_ref().filter(|change| **change <= share)
+                if let Some(change) = change.as_ref().filter(|change| **change <= limit)
                     && let Solutions::Regular { power, .. } = view.lanes[lane].solutions
                 {
+                    let part = Float::with_val(53, change / allowed).to_f64();
                     let change = change.to_f64();
                     return Seen::Regular {
                         power,
                         changes: sizes.iter().map(|size| size * change).collect(),
+                        parts: sizes.iter().map(|size| size * part).collect(),
                     };
                 }
                 Seen::Pole {
@@ -1448,7 +1475,8 @@ impl Run<'_> {
         more: u32,
         sizes: &[Vec<f64>],
     ) -> Result<View> {
-        let bits = self.bits + 2 * close.depth().ceil() as u32 + 64 + FURTHER + more;
+        let bits = self.bits + 2 * close.depth().ceil() as u32 + 64 + FURTHER + MARGIN;
+        let bits = bits + self.further + more;
         let bits = bits.min(MOST_BITS);
         let (samples, _) = self.samples(cell, &close.places, false, bits)?;
         self.samples += samples.len();
@@ -1623,12 +1651,20 @@ impl Run<'_> {
         let mut jumps = Jumps {
             sizes: [(); 2].map(|()| vec![0.0; dimension]),
             list: Vec::new(),
+            left: Vec::new(),
         };
         for (place, test) in tests.iter().enumerate() {
             let near = test.near;
             let shape = match (&near.kind, test.look.map(|look| &look.seen[lane])) {
                 (Kind::Resolved(shape), _) => shape,
-                (Kind::Close, Some(Seen::Regular { power, changes })) => {
+                (
+                    Kind::Close,
+                    Some(Seen::Regular {
+                        power,
+                        changes,
+                        parts,
+                    }),
+                ) => {
                     if self.lost_from_start(cell, near, *power, 1) {
                         return Err(Obstacle {
                             near,
@@ -1636,18 +1672,23 @@ impl Run<'_> {
                             divide: !self.lost_from_start(cell, near, *power, SHORTER),
                         });
                     }
-                    // However small it is here, the equations can make it larger later.
-                    let mut probes = self.no_probes(dimension);
-                    for (c, change) in changes.iter().enumerate() {
-                        add(&mut jumps.sizes[1][c], *change);
-                        self.own_probes(&mut probes, (number, place), c, *change);
+                    for (total, change) in jumps.sizes[1].iter_mut().zip(changes) {
+                        add(total, *change);
                     }
-                    if changes.iter().any(|change| *change != 0.0) {
-                        jumps.list.push(Jump {
-                            after: test.after.clone(),
-                            step: test.step.clone(),
-                            probes,
-                        });
+                    // However small it is here, the equations can make it larger later.
+                    let lists = [(&mut jumps.list, changes), (&mut jumps.left, parts)];
+                    for (list, sizes) in lists {
+                        let mut probes = self.no_probes(dimension);
+                        for (c, size) in sizes.iter().enumerate() {
+                            self.own_probes(&mut probes, (number, place), c, *size);
+                        }
+                        if sizes.iter().any(|size| *size != 0.0) {
+                            list.push(Jump {
+                                after: test.after.clone(),
+                                step: test.step.clone(),
+                                probes,
+                            });
+                        }
                     }
                     continue;
                 }
@@ -1745,6 +1786,65 @@ impl Run<'_> {
             parts.push((left.real().to_f64() / away, left.imag().to_f64() / away));
         }
         (jump(shape, &parts), needed)
+    }
+
+    /// What the equations of a cell make of the changes that are left next to its zeros and
+    /// next to those before it, in units of what is allowed: for the next cell, and the
+    /// largest one over the size of its function. `start` has the values at the start, and
+    /// `scales` are the sizes before the cell.
+    fn follow(
+        &self,
+        number: usize,
+        solved: &mut Solved,
+        before: Option<Start>,
+        start: &Start,
+        scales: &[Vec<f64>],
+    ) -> Result<(Start, f64)> {
+        let none = self.no_probes(self.connection.pattern().dimension());
+        let mut before = before.into_iter().flatten();
+        let start = start.iter().map(|lane| {
+            let nothing = vec![0.0; lane.point.values.len()];
+            StartLane {
+                point: Point {
+                    values: lane.point.values.clone(),
+                    inherited: nothing.clone(),
+                    defect: nothing,
+                },
+                probes: before
+                    .next()
+                    .map_or_else(|| none.clone(), |lane| lane.probes),
+            }
+        });
+        let start = start.collect::<Vec<_>>();
+        let mut left = std::mem::take(&mut solved.left);
+        left.resize_with(start.len(), Vec::new);
+        let SolvedCell { cell, nodes, .. } = &solved.cell;
+        let lanes = self.solve(
+            number,
+            cell,
+            nodes,
+            &solved.after,
+            &solved.samples,
+            &start,
+            &left,
+        )?;
+        let mut largest = 0.0;
+        for (solution, scales) in lanes.iter().zip(scales) {
+            let sizes = solution.scale.iter().zip(scales).map(|(a, b)| a.max(*b));
+            let sizes = judged(&sizes.collect::<Vec<_>>(), self.resolution());
+            let errors = largest_errors(solution);
+            for (c, size) in sizes.iter().enumerate() {
+                largest = worse(largest, ratio(errors[0][c] + errors[1][c], *size));
+            }
+        }
+        let mut followed = SolvedCell {
+            cell: cell.clone(),
+            nodes: nodes.clone(),
+            words: self.words,
+            lanes,
+            jumps: left,
+        };
+        Ok((followed.end(number, self.carried), largest))
     }
 
     /// Refuse stored points that do not resolve a zero of a denominator.
@@ -2062,6 +2162,56 @@ pub(super) fn transport_with(
     long: bool,
     reserve: f64,
 ) -> Result<(LaneTransport, f64, bool)> {
+    let mut further = 0;
+    let mut samples = 0;
+    let mut followed = Followed::default();
+    let mut last = f64::INFINITY;
+    for _ in 0..ATTEMPTS {
+        let (mut result, own, known);
+        (result, own, known, followed) =
+            attempt(source, start, plan, context, long, reserve, further)?;
+        samples += result.report.samples;
+        if followed.largest <= 1.0 {
+            result.report.samples = samples;
+            return Ok((result, own, known));
+        }
+        // With a lower limit a zero needs more bits, or counts as a pole.
+        if !(followed.largest <= LARGEST_GROWTH_LEFT && followed.largest < 0.5 * last) {
+            break;
+        }
+        last = followed.largest;
+        further += followed.largest.log2().ceil() as u32 + 4;
+    }
+    let mut zeros = followed.zeros;
+    zeros.dedup();
+    let zeros = zeros
+        .iter()
+        .map(|zero| format!("x = {:.6e}", zero.0.to_f64()));
+    Err(Error::Unsupported(format!(
+        "what the test of a zero of a denominator leaves open can grow too much up to the end of the way, by a factor of {:.1e} over what is allowed, so that the errors there are not known; the zeros are at {}; choose another way, or functions for which the matrix has no pole there",
+        followed.largest,
+        zeros.collect::<Vec<_>>().join(", ")
+    )))
+}
+
+/// What the changes that are left next to zeros with regular solutions grow to.
+#[derive(Default)]
+struct Followed {
+    /// The largest one on the way in units of what is allowed.
+    largest: f64,
+    zeros: Vec<(Rational, Rational)>,
+}
+
+/// One transport with this number of bits for [`Run::further`].
+fn attempt(
+    source: &dyn ConnectionSource,
+    start: &LaneBoundary,
+    plan: &CollocationPlan,
+    context: &RunContext,
+    long: bool,
+    reserve: f64,
+    further: u32,
+) -> Result<(LaneTransport, f64, bool, Followed)> {
     validate(source, start, plan)?;
     let options = &plan.options;
     let connection = source.on_line(&plan.line, &plan.lanes)?;
@@ -2102,6 +2252,7 @@ pub(super) fn transport_with(
         },
         tested: 0,
         left_out: Vec::new(),
+        further,
         start_tested: true,
         carried,
     };
@@ -2146,6 +2297,8 @@ pub(super) fn transport_with(
     let mut short = false;
     let mut largest_own = 0.0;
     let mut known = true;
+    let mut left: Option<Start> = None;
+    let mut followed = Followed::default();
     // Largest values and driving terms on the way so far.
     let mut sizes = scales.clone();
     let mut work = Work::default();
@@ -2186,6 +2339,17 @@ pub(super) fn transport_with(
                         )));
                     }
                     error_growth = ErrorGrowth::BeyondBinary64;
+                }
+                if left.is_some() || solved.left.iter().any(|left| !left.is_empty()) {
+                    if solved.left.iter().any(|left| !left.is_empty()) {
+                        let zeros = solved.regular.iter().map(|(_, zero, _)| zero.clone());
+                        followed.zeros.extend(zeros);
+                    }
+                    let before = left.take();
+                    let (next, largest) =
+                        run.follow(cells.len(), &mut solved, before, &state, &scales)?;
+                    followed.largest = worse(followed.largest, largest);
+                    left = Some(next);
                 }
                 known &= run.estimates_hold(&solved.cell, &mut sizes);
                 for lane in &solved.cell.lanes {
@@ -2314,5 +2478,5 @@ pub(super) fn transport_with(
         solution,
         report,
     };
-    Ok((result, largest_own, known))
+    Ok((result, largest_own, known, followed))
 }
