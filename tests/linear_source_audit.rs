@@ -1198,3 +1198,21 @@ fn random_changes_that_cancel() {
     println!("at least {least:.0} bits more than asked for");
     assert!(bad.is_empty(), "\n{}", bad.join("\n"));
 }
+
+/// Functions of the size 1e-300 with 32 digits: their errors are below the range of binary64, and
+/// zero would mean that the values are exact.
+#[test]
+fn an_error_below_the_range_of_binary64_is_not_zero() {
+    let src = related().record().unwrap();
+    let small = Float::with_val(300, 10).pow(-300);
+    let y = [1, 2, 3].map(|k| Complex::with_val(300, (Float::with_val(300, &small * k), 0))).to_vec();
+    let (at, l) = (point(&unit_way()[0]), lanes(vec![q(1, 10)]));
+    let (start, report) = src.start(&at, &l, &[y.clone()], 32).unwrap();
+    assert!(!report.stated_too_much(), "{report:?}");
+    let all = src.all_values(&start).unwrap();
+    let supplied = LaneBoundary::supplied(&src, at, l, vec![y[..2].to_vec()], 32);
+    for errors in [&start.errors, &all.errors, &supplied.errors] {
+        println!("{errors:?}");
+        assert!(errors.iter().flatten().all(|&e| e > 0.0 && e < 1e-300), "{errors:?}");
+    }
+}
