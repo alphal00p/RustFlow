@@ -88,6 +88,17 @@ fn ratio(result: &LaneTransport, exact: &[Float]) -> f64 {
     ratios.fold(0.0, f64::max)
 }
 
+/// The stated errors with room for their own rounding: a sum of moduli can be exactly the true
+/// error.
+fn rounded(result: Result<LaneTransport>) -> Result<LaneTransport> {
+    result.map(|mut result| {
+        result.boundary.errors[0]
+            .iter_mut()
+            .for_each(|error| *error *= 1.0 + 1e-9);
+        result
+    })
+}
+
 /// Refused, or with errors that cover the truth.
 fn honest(bad: &mut Vec<String>, name: &str, result: Result<LaneTransport>, exact: &[Float]) {
     match result {
@@ -271,6 +282,36 @@ fn poles_of_higher_order_do_not_pass_as_simple_ones() {
 }
 
 #[test]
+fn errors_grow_between_a_start_next_to_a_false_pole_and_the_first_point() {
+    // y1' = p (y1 - y2), y2' = 0: y1 - y2 = e ((x + s) / s)^k for p = k / (x + s), or
+    // e ((x^2 + s^2) / s^2)^(k/2) for the pair. Expected: refused, or the errors cover it.
+    let mut bad = Vec::new();
+    let error = ten(-30);
+    for s in [-3, -6, -9, -12] {
+        for (power, half) in [(2, 1), (4, 2), (8, 4)] {
+            let s = ten(s);
+            let real = format!("{power}/(x+({s}))");
+            let pair = format!("{power}*x/(x^2+({s})^2)");
+            let real_growth: Rational = (Rational::from(&s + 1u32) / &s).pow(power);
+            let pair_growth: Rational =
+                ((Rational::from(&s * &s) + 1u32) / Rational::from(&s * &s)).pow(half);
+            for (entry, growth) in [(real, real_growth), (pair, pair_growth)] {
+                let minus = format!("-{entry}");
+                let start = [Rational::from(&error + 1u32), one()];
+                let exact = [
+                    long(&(Rational::from(&error * &growth) + 1u32)),
+                    long(&one()),
+                ];
+                let result = run(&[&[&entry, &minus], &["0", "0"]], &start, 30, 16);
+                let name = format!("{entry}, growth {:.1e}", growth.to_f64());
+                honest(&mut bad, &name, result, &exact);
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
 fn an_error_that_grows_between_two_poles_meets_the_second_one() {
     // y1 gets a jump of pi 1e-18 at the first pair, y6' = y1 - y3 and y7' = y6 - y3 integrate
     // it, and the second pair acts on y7 - y3 with the strength 1e5: with one point in the
@@ -428,6 +469,132 @@ fn every_lane_has_its_own_false_pole() {
             }
         }
     }
+}
+
+/// `y1' = p (y1 - y2)`, `y2' = 0` with `p = c d / ((x - 2/5)^2 + d^2)`.
+fn growing(c: u32, d: &Rational) -> [String; 2] {
+    let entry = format!("{c}*({d})/((x-2/5)^2+({d})^2)");
+    [entry.clone(), format!("-{entry}")]
+}
+
+#[test]
+fn errors_grow_although_the_solution_is_constant() {
+    // y1 = y2 = 1, but errors a, b of the start values become b + G (a - b) with
+    // G = exp(c (atan(3/5/d) + atan(2/5/d))): the points that a constant needs say nothing about
+    // G. Expected: refused, or an error between that of one wrong start value and ten
+    // times this.
+    let mut bad = Vec::new();
+    for below in [10, 30, 100, 300, 1000] {
+        for c in [1, 3, 10] {
+            for good in [20, 24, 30] {
+                let d = Rational::from((1, below));
+                let [plus, minus] = growing(c, &d);
+                let growth = (angle(&two_fifths(), &d) * c).exp().to_f64();
+                let result = run(&[&[&plus, &minus], &["0", "0"]], &[one(), one()], good, 16);
+                let name = format!("d {d}, c {c}, {good} digits");
+                match result {
+                    Ok(result) => {
+                        let stated = result.boundary.errors[0][0].to_f64();
+                        let one = growth * 10_f64.powi(-(good as i32));
+                        println!(
+                            "{name}: {stated:.2e} for {one:.2e}, {}",
+                            result.report.samples
+                        );
+                        // The working digits have errors too.
+                        if !(stated >= one && stated <= 10.0 * one + 1e-16) {
+                            bad.push(format!("{name}: stated {stated:.1e}, one error {one:.1e}"));
+                        }
+                    }
+                    result => honest(&mut bad, &name, result, &[]),
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn start_errors_that_cancel_or_grow_together() {
+    // y1' = y3' = p (y1 - y2), y5' = p (y4 - y6), and the others are constant. Equal errors of y1
+    // and y2 cancel, opposite ones add up, and y3 takes those of both.
+    // Expected: for every pattern of signs the stated errors cover the true ones.
+    let mut bad = Vec::new();
+    for below in [10, 100, 1000] {
+        let d = Rational::from((1, below));
+        let [plus, minus] = growing(6, &d);
+        let zero = ["0"; 6];
+        let rows: [&[&str]; 6] = [
+            &[&plus, &minus, "0", "0", "0", "0"],
+            &zero,
+            &[&plus, &minus, "0", "0", "0", "0"],
+            &zero,
+            &["0", "0", "0", &plus, "0", &minus],
+            &zero,
+        ];
+        let growth = (angle(&two_fifths(), &d) * 6u32).exp();
+        let whole = angle(&two_fifths(), &d) * 6u32;
+        for pattern in 0..64_u32 {
+            // The start values with these errors, given as if they were right to 24 digits.
+            let error = |i: u32| ten(-24) * if pattern >> i & 1 == 0 { 1 } else { -1 };
+            let start = (0..6).map(|i| one() + error(i)).collect::<Vec<_>>();
+            let apart = long(&Rational::from(&start[0] - &start[1]));
+            let grown = Float::with_val(BITS, &apart * &growth);
+            let exact = [
+                Float::with_val(BITS, &grown + &start[1]),
+                long(&start[1]),
+                Float::with_val(BITS, &grown - &apart) + &start[2],
+                long(&start[3]),
+                long(&Rational::from(&start[3] - &start[5])) * &whole + &start[4],
+                long(&start[5]),
+            ];
+            if pattern % 7 == 0 || pattern == 1 || pattern == 2 {
+                let result = run(&rows, &start, 24, 16);
+                honest(
+                    &mut bad,
+                    &format!("d {d}, signs {pattern:06b}"),
+                    result,
+                    &exact,
+                );
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn a_bad_start_value_of_a_function_that_is_met_easily() {
+    // y1 = y2 = 1 with 40 digits, and y3' = p y3 starts at 0 with an error of its own only: it is
+    // no part of the solution, and y4' = p y3 takes it. Expected: the errors of y3 and y4 cover
+    // G 10^-20 and (G - 1) 10^-20.
+    let mut bad = Vec::new();
+    for below in [10, 100, 1000] {
+        let d = Rational::from((1, below));
+        let [plus, _] = growing(6, &d);
+        let zero = ["0"; 4];
+        let rows: [&[&str]; 4] = [
+            &zero,
+            &zero,
+            &["0", "0", &plus, "0"],
+            &["0", "0", &plus, "0"],
+        ];
+        let lanes = lanes(&[(1, 101)]);
+        let source = explicit(&[matrix(&rows)], &lanes);
+        let start = [1, 1, 0, 1].map(|y| Complex::with_val(BITS, y));
+        let mut start = LaneBoundary::supplied(&source, point(0), lanes, vec![start.to_vec()], 40);
+        start.errors[0][2] = 1e-20;
+        let options = CollocationOptions::default();
+        let plan = plan(&source, &start, &point(1), &options).unwrap();
+        let growth = (angle(&two_fifths(), &d) * 6u32).exp();
+        let exact = [
+            long(&one()),
+            long(&one()),
+            Float::with_val(BITS, &growth * long(&ten(-20))),
+            (growth - 1u32) * long(&ten(-20)) + 1u32,
+        ];
+        let result = transport(&source, &start, &plan, &RunContext::default());
+        honest(&mut bad, &format!("d {d}"), rounded(result), &exact);
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }
 
 /// The largest true error over the stated one for complex functions.
@@ -713,5 +880,118 @@ fn regular_solutions_behind_a_pole_of_second_order() {
         }
     }
     println!("{refused} of {all} refused");
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A matrix of rational numbers over `x - 2/5` and `(x - 2/5)^2 + d^2`, given at points only: row,
+/// column, constant, residue at 2/5 and height of the peak.
+fn at_points(dimension: usize, entries: &[(u32, u32, i64, i64, i64)], d: Rational) -> SampleSource {
+    let pattern = BlockPattern::new(dimension, entries.iter().map(|e| (e.0, e.1)).collect());
+    let entries = entries.to_vec();
+    let write =
+        move |_: &Line, lanes: &LaneSet, x: &Rational, bits: u32, out: &mut SampleValues| {
+            let s = Rational::from(x - two_fifths());
+            let peak = Rational::from(&d / (Rational::from(&s * &s) + Rational::from(&d * &d)));
+            for (entry, &(_, _, constant, residue, height)) in entries.iter().enumerate() {
+                let value =
+                    Rational::from(residue) / &s + Rational::from(&peak * height) + constant;
+                for lane in 0..lanes.values.len() {
+                    out.set_real(entry, lane, &Float::with_val(bits, &value))?;
+                }
+            }
+            Ok(SampleReport::default())
+        };
+    SampleSource::new("points", pattern.unwrap(), vec![], write)
+}
+
+fn go(
+    source: &dyn ConnectionSource,
+    start: Vec<Complex>,
+    good: u32,
+    digits: u32,
+) -> Result<LaneTransport> {
+    let start = LaneBoundary::supplied(source, point(0), lanes(&[(1, 101)]), vec![start], good);
+    let options = CollocationOptions {
+        digits,
+        ..Default::default()
+    };
+    let plan = plan(source, &start, &point(1), &options)?;
+    transport(source, &start, &plan, &RunContext::default())
+}
+
+#[test]
+fn errors_that_reach_a_function_through_a_coupling() {
+    // y1 = y2 = y3 = 1 with y2' = c p (y1 - y3): the errors e and -e of y1 and y3 change y2 by 2 e c
+    // times the integral of p, for which a constant solution needs no points. The formula knows
+    // the zeros of p: the stated error is the true one, up to the tenth that the points may leave
+    // open. Points alone know nothing: the error can be too small, and the report says so.
+    let mut bad = Vec::new();
+    for c in [1_i64, 1000, 1_000_000] {
+        for below in [3, 10, 30, 100, 1000] {
+            let d = Rational::from((1, below));
+            let error = Float::with_val(BITS, angle(&two_fifths(), &d) * c) * long(&ten(-20));
+            let exact = [
+                long(&(one() + ten(-20))),
+                (error * 2u32) + long(&(one() + ten(-20))),
+                long(&(one() - ten(-20))),
+            ];
+            let start = || vec![Complex::with_val(BITS, 1); 3];
+            let source = at_points(3, &[(1, 0, 0, 0, c), (1, 2, 0, 0, -c)], d.clone());
+            let result = go(&source, start(), 20, 16).unwrap();
+            println!(
+                "points, c {c}, d {d}: error over the stated one {:.3}",
+                ratio(&result, &exact)
+            );
+            let entry = format!("{c}*({d})/((x-2/5)^2+({d})^2)");
+            let zero = ["0"; 3];
+            let rows: [&[&str]; 3] = [&zero, &[&entry, "0", &format!("-{entry}")], &zero];
+            let mut result = run(&rows, &[one(), one(), one()], 20, 16);
+            if let Ok(result) = &mut result {
+                println!(
+                    "formula, c {c}, d {d}: error over the stated one {:.3}",
+                    ratio(result, &exact)
+                );
+                result.boundary.errors[0]
+                    .iter_mut()
+                    .for_each(|error| *error *= 1.1);
+            }
+            honest(&mut bad, &format!("formula, c {c}, d {d}"), result, &exact);
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn a_pole_on_the_way_where_only_the_wanted_solution_is_regular() {
+    // y1' = (y2 - y1) / (x - 2/5) with y1 = y2 = 1, and y3 = 1, y4' = y3 with y4 = x - 2/5 and
+    // y5' = y4 / (x - 2/5) with y5 = x. Errors of the start values do not keep this: with them y1
+    // has a pole and y5 a logarithm. The true solution has neither, so the target is met.
+    let mut bad = Vec::new();
+    let entries = [
+        (0, 0, 0, -1, 0),
+        (0, 1, 0, 1, 0),
+        (3, 2, 1, 0, 0),
+        (4, 3, 0, 1, 0),
+    ];
+    for digits in [16, 24] {
+        for signs in 0..32_u32 {
+            let source = at_points(5, &entries, one());
+            let exact = [one(), one(), one(), -two_fifths(), Rational::new()];
+            let start = exact.iter().enumerate().map(|(i, value)| {
+                let error = ten(-(digits as i32) - 8) * if signs >> i & 1 == 0 { 1 } else { -1 };
+                Complex::with_val(BITS, long(&(value + error * Rational::from((9, 25)))))
+            });
+            let end = [one(), one(), one(), Rational::from((3, 5)), one()].map(|y| long(&y));
+            if signs % 5 == 0 {
+                let result = go(&source, start.collect(), digits + 8, digits);
+                met(
+                    &mut bad,
+                    &format!("{digits} digits, signs {signs:05b}"),
+                    result,
+                    &end,
+                );
+            }
+        }
+    }
     assert!(bad.is_empty(), "{bad:#?}");
 }
