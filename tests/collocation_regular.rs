@@ -999,6 +999,56 @@ fn a_pole_on_the_way_where_only_the_wanted_solution_is_regular() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
+#[test]
+fn a_weak_pole_counts_for_the_functions_that_follow() {
+    // y1' = w d / ((x - 2/5)^2 + d^2) y3 with d = 1e-30 and y3 = 1: y1 rises next to 2/5 by
+    // pi w, far below the target of 1e-16. y2' = K' (y1 - y3) makes pi w (K(1) - K(2/5)) of it,
+    // in the same cell with K = k x, and in later ones with K = k / 10^8 / (101/100 - x)^4.
+    let mut bad = Vec::new();
+    let d = ten(-30);
+    for (w, k) in [(-19, 4), (-19, 6), (-20, 8), (-22, 12)] {
+        let pole = format!("1/10^{}/((x-2/5)^2+1/10^60)", 30 - w);
+        // Integral of atan(u / d).
+        let u = [Rational::from((3, 5)), two_fifths()];
+        let part = |u: &Rational| long(u) * long(&Rational::from(u / &d)).atan();
+        let whole = part(&u[0]) - part(&u[1]) + long(&Rational::from(&u[1] / &d)).atan();
+        let later = |x: Rational| ten(-8) / Rational::from((Rational::from((101, 100)) - x).pow(4));
+        let later = later(one()) - later(two_fifths());
+        let pi = Float::with_val(BITS, Constant::Pi);
+        let rises = [
+            ("the same cell", format!("10^{k}"), whole),
+            (
+                "a later one",
+                format!("4*10^{}/(101/100-x)^5", k - 8),
+                pi * long(&later),
+            ),
+        ];
+        for (place, slope, rise) in rises {
+            let back = format!("-{slope}");
+            let rows: [&[&str]; 3] = [&["0", "0", &pole], &[&slope, "0", &back], &["0", "0", "0"]];
+            let y1: Float = angle(&two_fifths(), &d) * long(&ten(w)) + 1;
+            let y2: Float = rise * long(&ten(w + k)) + 1;
+            let result = run(&rows, &[one(), one(), one()], 300, 16);
+            if let Ok(result) = &result {
+                println!(
+                    "w 1e{w}, k 1e{k}, {place}: {} cells, ratio {:.1e}, target met {}",
+                    result.report.cells,
+                    ratio(result, &[y1.clone(), y2.clone(), long(&one())]),
+                    result.report.target_met
+                );
+            }
+            let exact = [y1, y2, long(&one())];
+            honest(
+                &mut bad,
+                &format!("w 1e{w}, k 1e{k}, {place}"),
+                result,
+                &exact,
+            );
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
 /// `y' = a y` from `y = 1` with points only, where `a` is 1 and at points outside `usual` larger
 /// by `more`. Without `usual` all points are noted in `asked`.
 fn with_surprises(
