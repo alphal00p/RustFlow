@@ -432,6 +432,8 @@ struct Run<'a> {
     lost_bits: u32,
     /// Zeros of the denominators, if the source knows them.
     zeros: Option<BTreeMap<(Rational, Rational), usize>>,
+    /// The same next to which it has no samples, because its points are stored.
+    unseen: Vec<(Rational, Rational)>,
     /// How many of them had a test of their own.
     tested: usize,
     /// Stored points at which the matrix has a pole.
@@ -1745,6 +1747,25 @@ impl Run<'_> {
         (jump(shape, &parts), needed)
     }
 
+    /// Refuse stored points that do not resolve a zero of a denominator.
+    fn all_seen(&self, cell: &Cell, nodes: &[Rational]) -> Result<()> {
+        let mut sorted = nodes.iter().collect::<Vec<_>>();
+        sorted.sort_unstable();
+        for zero in &self.unseen {
+            let next = (&zero.0).clamp(&cell.from, &cell.to);
+            let above = sorted.partition_point(|x| *x <= next).min(sorted.len() - 1);
+            let away = distance(next, zero);
+            if away < Rational::from(sorted[above] - sorted[above - 1]) {
+                return Err(Error::Unsupported(format!(
+                    "a zero of a denominator of the matrix at x = {:.6e}, at the distance {:.1e} from the way, is closer to the way than the stored points to each other, and there are no samples that show what it does; take a source that can be asked for samples, or choose another way",
+                    zero.0.to_f64(),
+                    away.to_f64()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// The zeros of denominators to be tested in a cell.
     fn near(&mut self, cell: &Cell, nodes: &[Rational], rate: f64) -> Vec<Near> {
         let (from, to) = (&cell.from, &cell.to);
@@ -2065,6 +2086,10 @@ pub(super) fn transport_with(
         reserve,
         samples: 0,
         lost_bits: 0,
+        unseen: match connection.points() {
+            Some(_) => connection.denominator_zeros().unwrap_or_default(),
+            None => Vec::new(),
+        },
         zeros: match connection.points() {
             Some(_) => None,
             None => connection.denominator_zeros().map(|zeros| {
@@ -2142,6 +2167,7 @@ pub(super) fn transport_with(
         match run.cell(cells.len(), &planned, &state, &scales, may_split)? {
             Outcome::Split => waiting.extend(split(&planned.cell)),
             Outcome::Solved(mut solved) => {
+                run.all_seen(&solved.cell.cell, &solved.cell.nodes)?;
                 if run.near_zeros(cells.len(), &mut solved, &state, &scales, may_split)? {
                     waiting.extend(split(&planned.cell));
                     continue;

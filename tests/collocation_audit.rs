@@ -8,7 +8,7 @@ use symbolica::prelude::*;
 use symbolica_amflow::collocation::*;
 use symbolica_amflow::kinematics::KinematicSystem;
 use symbolica_amflow::patch_kernel::RationalSystem;
-use symbolica_amflow::{Result, RunContext};
+use symbolica_amflow::{Error, Result, RunContext};
 
 const B: u32 = 1600;
 fn atom(t: &str) -> Atom { Atom::parse(t, "collocation_audit", Default::default()).unwrap() }
@@ -175,13 +175,14 @@ fn p4_a_sample_with_missing_entries() {
     let r = supplier(|b, o| { for l in 0..2 { o.set_real(0, l, &Float::with_val(b, 1))?; } Ok(()) });
     assert!(r.expect("no panic").is_err(), "entry 1 was never written");
 }
-/// R1. One false pole among 60 stored points.
+/// R1. One false pole among 60 stored points. The points cannot show whether it is one: refused, with the place.
 #[test]
 fn r1_a_table_with_a_false_pole() {
     let s = explicit(&[&["1/(x-1/2)", "-1/(x-1/2)"], &["0", "0"]]);
     let line = Line { from: pt(q(0, 1)), to: pt(q(1, 1)) };
     let t = TabulatedSource::record(&s, &line, &lanes(1), (1..=60).map(|i| q(i, 60)).collect(), 200).unwrap();
-    assert!(go(&t, &start(&t, vec![c(fl(&q(1, 2))), one()], 60), &opt(8)).unwrap().report.target_met);
+    let r = go(&t, &start(&t, vec![c(fl(&q(1, 2))), one()], 60), &opt(8));
+    assert!(matches!(&r, Err(Error::Unsupported(why)) if why.contains("x = 5.000000e-1")), "{r:?}");
 }
 /// R2. 1e20 (1 - 3 eps)/(1 + x) at eps = 1/3 is zero.
 #[test]

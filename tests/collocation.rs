@@ -1369,21 +1369,48 @@ fn a_growth_beyond_the_bits_has_no_known_error() {
 
 #[test]
 fn stored_points_with_a_pole_are_left_out_and_reported() {
-    // y_1' = (y_1 - y_2)/(x - 1/2) is regular for y_1 = x + 1/2, y_2 = 1.
-    let source = explicit(&[&["1/(x-1/2)", "-1/(x-1/2)"], &["0", "0"]]);
+    // y_1' = (y_1 - y_2)/(x - 1/2) is regular for y_1 = x + 1/2, y_2 = 1. A function only says
+    // that there is a pole at the point 1/2, which is then left out. The formula knows the zero,
+    // and no stored point shows what it does. Expected: refused with the place.
+    let pattern = BlockPattern::new(2, vec![(0, 0), (0, 1)]).unwrap();
+    let points = SampleSource::new(
+        "false pole",
+        pattern,
+        vec![],
+        |_: &Line, _: &LaneSet, x: &Rational, bits, out: &mut SampleValues| {
+            let away = Rational::from(x - q(1, 2));
+            let mut report = SampleReport::default();
+            report.pole = away == 0;
+            if !report.pole {
+                let value = Float::with_val(bits, away.recip());
+                out.set_real(0, 0, &value)?;
+                out.set_real(1, 0, &-value)?;
+            }
+            Ok(report)
+        },
+    );
+    let formula = explicit(&[&["1/(x-1/2)", "-1/(x-1/2)"], &["0", "0"]]);
     let line = Line {
         from: place(0),
         to: place(1),
     };
-    let points = (1..=60).map(|i| q(i, 60)).collect();
-    let table = TabulatedSource::record(&source, &line, &lanes(1), points, 200).unwrap();
-    let start = [q(1, 2), q(1, 1)].map(|value| Float::with_val(BITS, value));
-    let start = real_start(&table, place(0), &start);
-    let result = run(&table, &start, &place(1), &options(8)).unwrap();
+    let go = |source: &dyn ConnectionSource| {
+        let points = (1..=60).map(|i| q(i, 60)).collect();
+        let table = TabulatedSource::record(source, &line, &lanes(1), points, 200).unwrap();
+        let start = [q(1, 2), q(1, 1)].map(|value| Float::with_val(BITS, value));
+        let start = real_start(&table, place(0), &start);
+        run(&table, &start, &place(1), &options(8))
+    };
+    let result = go(&points).unwrap();
     assert!(result.report.target_met);
     assert_eq!(result.report.left_out, [q(1, 2)]);
     let exact = Complex::with_val(BITS, q(3, 2));
     assert!(difference(&result.boundary.values[0][0], &exact) <= result.boundary.errors[0][0]);
+    let refused = go(&formula);
+    let Err(Error::Unsupported(why)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(why.contains("x = 5.000000e-1"), "{why}");
 }
 
 #[test]

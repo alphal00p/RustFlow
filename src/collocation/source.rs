@@ -1402,11 +1402,14 @@ pub struct TabulatedSource {
     bits: u32,
     points: Vec<Rational>,
     samples: Vec<(SampleValues, SampleReport)>,
+    zeros: Option<Vec<(Rational, Rational)>>,
 }
 
 impl TabulatedSource {
     /// Take the samples of `source` at `points` of `line` with `bits` bits. The
-    /// table has the identity and the walls of `source`. The start of the line is
+    /// table has the identity and the walls of `source`, and the zeros of its denominators,
+    /// if it knows them: the transport refuses one that the points do not resolve, since the
+    /// table has no samples next to it. The start of the line is
     /// stored too, if `source` can say whether it has a pole there: the transport
     /// refuses to start at a pole.
     pub fn record(
@@ -1451,6 +1454,7 @@ impl TabulatedSource {
             bits,
             points,
             samples,
+            zeros: connection.denominator_zeros(),
         })
     }
 }
@@ -1487,6 +1491,10 @@ impl LineConnection for TabulatedLine<'_> {
 
     fn points(&self) -> Option<&[Rational]> {
         Some(&self.0.points)
+    }
+
+    fn denominator_zeros(&self) -> Option<Vec<(Rational, Rational)>> {
+        self.0.zeros.clone()
     }
 
     fn sample(&self, x: &Rational, bits: u32, out: &mut SampleValues) -> Result<SampleReport> {
