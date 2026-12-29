@@ -8,7 +8,7 @@
 //! shared Frobenius treatment exposed by [`AlgebraicSystem::prepare_frobenius`].
 mod analytic_origin;
 mod canonical;
-mod connection;
+pub(crate) mod connection;
 mod frobenius;
 mod kernel;
 mod prepared;
@@ -43,6 +43,8 @@ pub use kernel::{
     AlgebraicKernel, CanonicalKernel, ImaginaryDirection, KernelDiagnostics, KernelRequest,
     KernelSolution, PathPrescription, PlannedCrossing, PlannedPath, SideRule,
 };
+#[cfg(feature = "native")]
+pub(crate) use kernel::{KnownZeros, line_zeros, segment_zeros};
 use std::collections::{BTreeMap, BTreeSet};
 use symbolica::prelude::*;
 

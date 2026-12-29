@@ -1,0 +1,541 @@
+//! The matrix on one line, and rows for given linear combinations at one point.
+use super::coefficient::{Coefficient, OnLine, evaluate};
+use super::lengths::{MOST, Plan, Rounded, Values, agreement, rounded};
+use super::limbs::LIMB_BITS;
+use super::loss::{Lengths, Unknown};
+use super::program::{Program, Target};
+use super::{Random, SystemSource};
+use crate::collocation::{
+    BlockPattern, ConnectionSource, ExactPoint, LaneSet, Line, LineConnection, SampleReport,
+    SampleValues, Wall, at_point, parallel,
+};
+use crate::{Error, Result, RunContext};
+use rug::{Float, Rational};
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+/// The most bits that a request may ask for.
+const MOST_BITS: u32 = 1 << 20;
+/// Points at which the loss is measured to guess the lengths for a line, in the
+/// middle and near both ends. The others of a list are used if there is a pole at
+/// the first.
+const POINTS: [[(u32, u32); 3]; 3] = [
+    [(377, 610), (144, 377), (1597, 1974)],
+    [(1, 300), (2, 377), (5, 987)],
+    [(299, 300), (375, 377), (982, 987)],
+];
+
+const POLE: SampleReport = SampleReport {
+    lost_bits: 0,
+    pole: true,
+};
+
+/// A linear combination of unknowns: every unknown with one factor for all
+/// lanes, or with one for each.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Word(pub Vec<(u32, Vec<Rational>)>);
+
+/// A word in terms of the free unknowns.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LaneRow {
+    /// `values[free][lane]`.
+    pub values: Vec<Vec<Float>>,
+}
+
+/// The matrix of a [`SystemSource`] on one line.
+pub(super) struct SystemLine<'a> {
+    source: &'a SystemSource,
+    pub plan: Plan<'a>,
+    /// The coefficients that depend on the point.
+    moving: Vec<(u32, OnLine)>,
+    /// The coefficients of the derivatives: sums of quotients.
+    derived: Vec<(u32, Vec<(OnLine, OnLine)>)>,
+    /// Entries that vanish at every point, for all lanes of the first entry, then
+    /// of the next.
+    zero: Vec<bool>,
+    /// Why there are no samples: a pivot vanishes at every point in some lane.
+    special: Option<String>,
+    /// The loss from which the lengths are guessed.
+    guess: OnceLock<std::result::Result<u32, String>>,
+}
+
+/// Refuse a number of bits beyond any use.
+fn check_bits(bits: u32) -> Result<()> {
+    if bits > MOST_BITS {
+        return Err(Error::Limit(format!(
+            "a linear system gives at most {MOST_BITS} bits, not {bits}"
+        )));
+    }
+    Ok(())
+}
+
+impl SystemSource {
+    /// Start and step of a line in the order of the variables.
+    pub(super) fn way(&self, line: &Line) -> Result<(Vec<Rational>, Vec<Rational>)> {
+        let (mut from, mut step) = (vec![], vec![]);
+        for variable in &self.variables {
+            let missing = || Error::InvalidInput(format!("a point has no value for {variable}"));
+            let start = line.from.0.get(variable).ok_or_else(missing)?;
+            let end = line.to.0.get(variable).ok_or_else(missing)?;
+            if start.1 != 0 || end.1 != 0 {
+                return Err(Error::Unsupported(
+                    "a linear system is sampled at real points only".into(),
+                ));
+            }
+            from.push(start.0.clone());
+            step.push(Rational::from(&end.0 - &start.0));
+        }
+        Ok((from, step))
+    }
+
+    fn check_lanes(&self, lanes: &LaneSet) -> Result<()> {
+        if lanes.parameter != self.parameter || lanes.values.is_empty() {
+            return Err(Error::InvalidInput(format!(
+                "the lanes must be values of {}",
+                self.parameter
+            )));
+        }
+        Ok(())
+    }
+
+    fn plan<'a>(
+        &self,
+        program: &'a Program,
+        coefficients: &[OnLine],
+        lanes: usize,
+        numbers: usize,
+    ) -> Plan<'a> {
+        let fixed = |(number, on_line): (usize, &OnLine)| {
+            let first =
+                |polynomial: &Vec<Rational>| polynomial.first().cloned().unwrap_or_default();
+            on_line
+                .is_fixed()
+                .then(|| (number as u32, on_line.0.iter().map(first).collect()))
+        };
+        let fixed = coefficients.iter().enumerate().filter_map(fixed).collect();
+        Plan::new(program, fixed, lanes, numbers)
+    }
+
+    /// The target of a word. Its factors get the numbers from `next` on and go
+    /// to `numbers`. The error says why the word cannot be reduced.
+    fn target(
+        &self,
+        word: &Word,
+        columns: &std::collections::HashMap<u32, u32>,
+        lanes: usize,
+        next: usize,
+        numbers: &mut Values,
+    ) -> Result<Target> {
+        let kept = |unknown: u32| {
+            Error::InvalidInput(format!(
+                "the record did not keep unknown {unknown} for words"
+            ))
+        };
+        let (mut terms, mut factors) = (vec![], vec![]);
+        for (unknown, values) in &word.0 {
+            let column = *columns.get(unknown).ok_or_else(|| kept(*unknown))?;
+            if values.len() != 1 && values.len() != lanes {
+                return Err(Error::InvalidInput(
+                    "a word needs one factor for all lanes or one for each".into(),
+                ));
+            }
+            let number = (next + numbers.len() + factors.len()) as u32;
+            factors.push((number, values.clone()));
+            terms.push((column, number));
+        }
+        let target = self.stored.program.reduction(terms);
+        let target = target.map_err(|column| kept(self.stored.unknowns[column as usize]))?;
+        numbers.extend(factors);
+        Ok(target)
+    }
+
+    /// Rows for `words` in terms of the free unknowns at one point, good to
+    /// `bits` bits relative to every value: what the elimination gives for the
+    /// coefficients of an amplitude, for example. The words may contain the free
+    /// unknowns, those named in [`RecordOptions::words`](super::RecordOptions)
+    /// and all that they need.
+    ///
+    /// A word need not reduce term by term. What the equations leave of its
+    /// unknowns may contain [others](super::RecordReport::open) than the free
+    /// ones if these cancel in the word. This is decided modulo a prime with the
+    /// exact numbers of the point, the lane and the word, for every lane; so the
+    /// factors must be exact, a rounded one does not cancel. The same replay
+    /// controls that the record left out nothing that the words need.
+    ///
+    /// The result has one item for every word, in the same order: its row, or
+    /// the reason why this word is refused. The other words do not suffer.
+    pub fn reduce_words(
+        &self,
+        at: &ExactPoint,
+        lanes: &LaneSet,
+        words: &[Word],
+        bits: u32,
+    ) -> Result<Vec<Result<LaneRow>>> {
+        self.check_lanes(lanes)?;
+        check_bits(bits)?;
+        let line = Line {
+            from: at.clone(),
+            to: at.clone(),
+        };
+        let (from, step) = self.way(&line)?;
+        let stored = &self.stored;
+        let known = &stored.unknowns[..stored.program.known()];
+        let columns = known.iter().copied().zip(0..).collect();
+        let (start, count) = (stored.coefficients.len(), lanes.values.len());
+        // The numbers of the words are values that belong to the point.
+        let mut numbers = vec![];
+        let mut targets: Vec<Result<Target>> = words
+            .iter()
+            .map(|word| self.target(word, &columns, count, start, &mut numbers))
+            .collect();
+        let good = |targets: &[Result<Target>]| -> Vec<Target> {
+            targets.iter().flatten().cloned().collect()
+        };
+        let coefficients: Vec<OnLine> = stored
+            .coefficients
+            .iter()
+            .map(|coefficient| coefficient.on_line(&from, &step, &lanes.values))
+            .collect();
+        let all = start + numbers.len();
+
+        // Which columns stay, exactly.
+        let program = stored.program.with_targets(&good(&targets));
+        let plan = self.plan(&program, &coefficients, count, all);
+        let random = Random::new(stored.seed);
+        let mut exact = vec![];
+        for lane in 0..count {
+            let here = plan.exact(lane, &numbers, Some(&random));
+            let here = here.ok_or_else(super::unlucky)?;
+            if let Some(row) = here.zero_pivot {
+                let why = self.no_pivot(row, "at the point", &lanes.values[lane]);
+                return Err(Error::Numerical(why));
+            }
+            if !here.complete {
+                return Err(Error::Numerical(
+                    "the record does not reproduce the words modulo a prime".into(),
+                ));
+            }
+            exact.push(here.zero);
+        }
+        let (mut next, mut zero) = (0.., vec![]);
+        let open = stored.program.pivots + stored.program.free;
+        for result in &mut targets {
+            let Ok(target) = result else { continue };
+            let mut own = vec![];
+            target.entries.retain(|_| {
+                let entry = next.next().expect("a counter has no end");
+                let lanes = exact.iter().map(|zero: &Vec<bool>| zero[entry]);
+                let stays = lanes.clone().any(|zero| !zero);
+                own.extend(lanes.filter(|_| stays));
+                stays
+            });
+            if let Some(&column) = target
+                .entries
+                .last()
+                .filter(|&&column| column as usize >= open)
+            {
+                *result = Err(Error::Reduction(format!(
+                    "the equations do not reduce the word to the free unknowns, unknown {} stays",
+                    stored.unknowns[column as usize]
+                )));
+            } else {
+                zero.extend(own);
+            }
+        }
+
+        let program = stored.program.with_targets(&good(&targets));
+        let mut plan = self.plan(&program, &coefficients, count, all);
+        // No row is used for other bits. The rows with random changes shall be others then.
+        plan.bits = bits;
+        let settled = plan.settle(&numbers, &zero, bits, Lengths::new(bits, 0), None);
+        let settled = settled.map_err(|unknown| match unknown {
+            Unknown::Pivot(_) => Error::Accuracy(
+                "the point is too close to one where a pivot of the elimination vanishes".into(),
+            ),
+            Unknown::Entry(_, lane) => Error::Accuracy(format!(
+                "a factor of a word is not zero, but too far below the other numbers of the \
+                 elimination for {} = {}",
+                lanes.parameter, lanes.values[lane]
+            )),
+        })?;
+        let values = settled.values;
+        let mut values = values.chunks(count);
+        let mut row = |target: Target| {
+            let mut row = vec![vec![Float::new(LIMB_BITS); count]; stored.program.free];
+            for (column, values) in target.entries.iter().zip(&mut values) {
+                row[*column as usize - stored.program.pivots] = values.to_vec();
+            }
+            LaneRow { values: row }
+        };
+        Ok(targets
+            .into_iter()
+            .map(|target| target.map(&mut row))
+            .collect())
+    }
+
+    pub(super) fn line<'a>(&'a self, line: &Line, lanes: &LaneSet) -> Result<SystemLine<'a>> {
+        self.check_lanes(lanes)?;
+        let (from, step) = self.way(line)?;
+        let stored = &self.stored;
+        let on_line = |coefficient: &Coefficient| coefficient.on_line(&from, &step, &lanes.values);
+        let coefficients: Vec<OnLine> = stored.coefficients.iter().map(on_line).collect();
+        let first = stored.coefficients.len() as u32;
+        let derived = (first..).zip(&stored.derived).map(|(number, terms)| {
+            let mut sums = std::collections::BTreeMap::<u32, OnLine>::new();
+            for &(variable, numerator, denominator) in terms {
+                let sum = sums.entry(denominator).or_insert(OnLine(vec![vec![]]));
+                sum.add(&step[variable as usize], &coefficients[numerator as usize]);
+            }
+            let quotient = |(denominator, numerator): (u32, OnLine)| {
+                (numerator, coefficients[denominator as usize].clone())
+            };
+            (number, sums.into_iter().map(quotient).collect())
+        });
+        let derived: Vec<_> = derived.collect();
+        let numbers = coefficients.len() + derived.len();
+        let plan = self.plan(&stored.program, &coefficients, lanes.values.len(), numbers);
+        let mut line = SystemLine {
+            source: self,
+            plan,
+            moving: (0..)
+                .zip(coefficients)
+                .filter(|(_, on_line)| !on_line.is_fixed())
+                .collect(),
+            derived,
+            zero: vec![],
+            special: None,
+            guess: OnceLock::new(),
+        };
+        // Exact statements at a random point of the line hold on the whole line.
+        let random = Random::new(stored.seed);
+        let x = Rational::from((random.integer(&[5]) >> 2 | 1, 1_u64 << 62));
+        let values = line.values(&x).ok_or_else(|| {
+            Error::InvalidInput(
+                "a denominator of the derivatives vanishes on the whole line".into(),
+            )
+        })?;
+        let mut zero = vec![];
+        for (lane, value) in lanes.values.iter().enumerate() {
+            let exact = line.plan.exact(lane, &values, None);
+            let exact = exact.ok_or_else(super::unlucky)?;
+            if let Some(row) = exact.zero_pivot {
+                let why = self.no_pivot(row, "on the whole line", value);
+                if lane == 0 {
+                    // Neither can the record be controlled on this line.
+                    return Err(Error::Numerical(why));
+                }
+                line.special.get_or_insert(why);
+            }
+            zero.push(exact.zero);
+        }
+        self.control_on_way(&from, &step, &x, &lanes.values[0])?;
+        let entries = 0..line.plan.entries();
+        line.zero = entries
+            .flat_map(|entry| zero.iter().map(move |lane| lane[entry]))
+            .collect();
+        Ok(line)
+    }
+
+    /// The message for a pivot that vanishes, by its row in the program.
+    fn no_pivot(&self, row: usize, place: &str, lane: &Rational) -> String {
+        let lane = format!(" for {} = {lane}", self.parameter);
+        format!(
+            "the elimination divides by a number that vanishes {place}{lane}, the pivot of unknown \
+             {}: the record is good, but not there; leave this value of the parameter out, go \
+             another way, or record the equations in another order",
+            self.stored.unknowns[row]
+        )
+    }
+}
+
+impl SystemLine<'_> {
+    /// Exact values of everything that depends on the point; `None` at a zero of
+    /// a denominator.
+    pub(super) fn values(&self, x: &Rational) -> Option<Values> {
+        let mut out: Values = vec![];
+        for (number, on_line) in &self.moving {
+            let lanes = on_line.0.iter();
+            out.push((*number, lanes.map(|lane| evaluate(lane, x)).collect()));
+        }
+        let mut quotients = std::collections::HashMap::<&OnLine, Vec<Rational>>::new();
+        for (number, terms) in &self.derived {
+            let mut sum = vec![Rational::new()];
+            for (numerator, denominator) in terms {
+                if !quotients.contains_key(denominator) {
+                    let lanes = denominator.0.iter().map(|lane| evaluate(lane, x));
+                    let values: Vec<Rational> = lanes.collect();
+                    if values.iter().any(|value| *value == 0) {
+                        return None;
+                    }
+                    quotients.insert(denominator, values);
+                }
+                let denominators = &quotients[denominator];
+                let lanes = numerator.0.len().max(denominators.len());
+                if sum.len() < lanes {
+                    sum.resize(lanes.max(self.plan.lanes), sum[0].clone());
+                }
+                for (lane, sum) in sum.iter_mut().enumerate() {
+                    let numerator = evaluate(numerator.lane(lane), x);
+                    *sum += numerator / &denominators[lane.min(denominators.len() - 1)];
+                }
+            }
+            out.push((*number, sum));
+        }
+        Some(out)
+    }
+
+    /// The loss at points of the line that do not depend on the samples: the middle
+    /// one of three. It serves to guess lengths and is no statement on any sample.
+    ///
+    /// At the first of them one lane is also computed with ordinary numbers: a fault
+    /// of the arithmetic with limbs, which its own lengths may share, is seen.
+    fn guess(&self) -> Result<u32> {
+        if let Some(why) = &self.special {
+            return Err(Error::Numerical(why.clone()));
+        }
+        let guess = self.guess.get_or_init(|| {
+            let mut found = vec![];
+            let mut why = "the matrix has a pole at every point that was tried on this line".into();
+            for points in POINTS {
+                for point in points {
+                    let Some(at) = self.values(&Rational::from(point)) else {
+                        continue;
+                    };
+                    let guess = Lengths::new(0, 0);
+                    let settled = match self.plan.settle(&at, &self.zero, 0, guess, None) {
+                        Err(Unknown::Pivot(_)) => continue,
+                        Err(Unknown::Entry(entry, lane)) => {
+                            why = self.too_small(entry, lane);
+                            continue;
+                        }
+                        Ok(settled) => settled,
+                    };
+                    if found.is_empty() && settled.limbs <= MOST {
+                        let (limbs, lane) = (settled.limbs, settled.loss.1);
+                        let other = self.plan.second_opinion(limbs, lane, &rounded(&at, limbs));
+                        let values = settled.values.iter().skip(lane).step_by(self.plan.lanes);
+                        let mut pairs = values.zip(&other).filter(|pair| !pair.0.is_zero());
+                        if pairs.any(|(value, other)| agreement(value, other) < settled.good) {
+                            return Err("two ways to compute the matrix do not agree".into());
+                        }
+                    }
+                    found.push(settled.guess);
+                    break;
+                }
+            }
+            found.sort_unstable();
+            found.get(found.len() / 2).copied().ok_or(why)
+        });
+        guess.clone().map_err(Error::Accuracy)
+    }
+
+    /// Why an entry cannot be computed.
+    fn too_small(&self, entry: usize, lane: usize) -> String {
+        let (row, column) = self.source.pattern.entries()[entry];
+        format!(
+            "entry ({row}, {column}) of the matrix is not zero in lane {lane}, but too far below the \
+             other numbers of its elimination"
+        )
+    }
+}
+
+impl ConnectionSource for SystemSource {
+    fn identity(&self) -> &str {
+        &self.stored.identity
+    }
+
+    fn dimension(&self) -> usize {
+        self.stored.program.free
+    }
+
+    fn walls(&self) -> &[Wall] {
+        &self.walls
+    }
+
+    fn on_line<'a>(&'a self, line: &Line, lanes: &LaneSet) -> Result<Box<dyn LineConnection + 'a>> {
+        Ok(Box::new(self.line(line, lanes)?))
+    }
+}
+
+impl LineConnection for SystemLine<'_> {
+    fn pattern(&self) -> &BlockPattern {
+        &self.source.pattern
+    }
+
+    /// Not known. The matrix has a pole where a pivot vanishes, and a pivot is only
+    /// ever a number at one point. The denominators of the derivatives alone would
+    /// promise too much.
+    fn denominator_zeros(&self) -> Option<Vec<(Rational, Rational)>> {
+        None
+    }
+
+    fn sample(&self, x: &Rational, bits: u32, out: &mut SampleValues) -> Result<SampleReport> {
+        let (points, out) = (std::slice::from_ref(x), std::slice::from_mut(out));
+        self.together(points, bits, out).map(|reports| reports[0])
+    }
+
+    /// Lanes that do not fill a vector share it with those of other points.
+    fn sample_many(
+        &self,
+        points: &[Rational],
+        bits: u32,
+        threads: usize,
+        context: &RunContext,
+        out: &mut [SampleValues],
+    ) -> Result<Vec<SampleReport>> {
+        if points.len() != out.len() {
+            return Err(Error::InvalidInput(
+                "every point needs its own values".into(),
+            ));
+        }
+        let most = points.len().div_ceil(threads.max(1)).max(1);
+        let together = self.plan.points_together().min(most);
+        let groups = points.chunks(together).zip(out.chunks_mut(together));
+        let groups: Vec<_> = groups.map(Mutex::new).collect();
+        let reports = parallel::map(threads, groups.len(), |index| {
+            context.cancellation.check()?;
+            let mut group = groups[index].lock().unwrap_or_else(PoisonError::into_inner);
+            let (points, out) = &mut *group;
+            self.together(points, bits, out)
+        });
+        let reports = reports.into_iter().collect::<Result<Vec<_>>>()?;
+        Ok(reports.into_iter().flatten().collect())
+    }
+}
+
+impl SystemLine<'_> {
+    /// Samples at a few points in one replay. Every point is judged by itself, so
+    /// its numbers do not depend on the others.
+    fn together(
+        &self,
+        points: &[Rational],
+        bits: u32,
+        out: &mut [SampleValues],
+    ) -> Result<Vec<SampleReport>> {
+        check_bits(bits)?;
+        let lengths = Lengths::new(bits, self.guess()?);
+        let mut reports = vec![POLE; points.len()];
+        let regular: Vec<(usize, Values)> = points
+            .iter()
+            .enumerate()
+            .filter_map(|(point, x)| Some((point, self.values(x)?)))
+            .collect();
+        let round = |(_, at): &(usize, Values)| rounded(at, lengths.value);
+        let at: Vec<Rounded> = regular.iter().map(round).collect();
+        let at: Vec<&Rounded> = at.iter().collect();
+        let values = self.plan.tables(lengths.value, None, &at);
+        let disturbed = self.plan.tables(lengths.disturbed, Some(bits), &at);
+        for ((point, at), first) in regular.iter().zip(values.into_iter().zip(disturbed)) {
+            let settled = self.plan.settle(at, &self.zero, bits, lengths, Some(first));
+            // On the line all entries can be computed, so one that is unknown here is
+            // next to a pole, though the longest numbers do not suffice to tell.
+            let Ok(settled) = settled else { continue };
+            let lanes = self.plan.lanes;
+            for (index, value) in settled.values.iter().enumerate() {
+                let set = out[*point].set_real(index / lanes, index % lanes, value);
+                set.map_err(|error| at_point(error, &points[*point]))?;
+            }
+            reports[*point] = SampleReport::default();
+        }
+        Ok(reports)
+    }
+}

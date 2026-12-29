@@ -2657,3 +2657,96 @@ fn approximate_zeros_keep_their_distances_from_the_segment() {
     ];
     check(&near, rational(1, 1), false, "near");
 }
+
+#[cfg(feature = "native")]
+#[test]
+fn close_zeros_of_an_irreducible_polynomial_rebuild_it() {
+    use super::singular::{KnownZeros, line_zeros};
+    // (x^3 + x - 1/3)^2 + (x + 1)/10^k: pairs of zeros at about 10^(-k/2).
+    for k in [20_u32, 60, 200] {
+        let small = &Rational::one() / &Rational::from(10_i64).pow(u64::from(k));
+        let cube = [(-1, 3), (1, 1), (0, 1), (1, 1)].map(Rational::from);
+        let mut line = vec![(Rational::zero(), Rational::zero()); 7];
+        for (i, a) in cube.iter().enumerate() {
+            for (j, b) in cube.iter().enumerate() {
+                line[i + j].0 = &line[i + j].0 + &(a * b);
+            }
+        }
+        for coefficient in &mut line[..2] {
+            coefficient.0 = &coefficient.0 + &small;
+        }
+        let mut known = KnownZeros::default();
+        let zeros = line_zeros(line.clone(), &mut known).unwrap();
+        assert_eq!(line_zeros(line.clone(), &mut known).unwrap(), zeros);
+        assert_eq!((zeros.len(), known.len()), (6, 1), "{k}");
+        assert!(zeros.iter().all(|zero| zero.1 == 1), "{k}");
+        let p = Precision { bits: 1200 };
+        let value = |x: &(Rational, Rational)| Ring::rational(p, &x.0, &x.1);
+        let mut product = vec![p.i(1)];
+        for (zero, _) in &zeros {
+            let zero = value(zero);
+            let mut next = vec![p.zero(); product.len() + 1];
+            for (i, c) in product.iter().enumerate() {
+                next[i + 1] = p.add(&next[i + 1], c);
+                next[i] = p.sub(&next[i], &p.mul(c, &zero));
+            }
+            product = next;
+        }
+        let bound = p.tolerance(k + 15);
+        for (found, wanted) in product.iter().zip(&line) {
+            assert!(p.norm(&p.sub(found, &value(wanted))) < bound, "{k}");
+        }
+    }
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn zeros_of_a_line_come_with_their_multiplicity() {
+    use super::singular::{KnownZeros, line_zeros};
+    type Gaussian = (Rational, Rational);
+    let rational = |n: i64, d: i64| Rational::from((n, d));
+    let product = |a: &[Gaussian], b: &[Gaussian]| {
+        let zero = (Rational::zero(), Rational::zero());
+        let mut result = vec![zero; a.len() + b.len() - 1];
+        for (i, a) in a.iter().enumerate() {
+            for (j, b) in b.iter().enumerate() {
+                let to = &mut result[i + j];
+                to.0 = &to.0 + &(&(&a.0 * &b.0) - &(&a.1 * &b.1));
+                to.1 = &to.1 + &(&(&a.0 * &b.1) + &(&a.1 * &b.0));
+            }
+        }
+        result
+    };
+    let real = |n: i64, d: i64| (rational(n, d), Rational::zero());
+    let small = rational(1, 10_000_000_000);
+    // (x - 1/2)^3 (x - 1/3 - i e)^2 (x - 1/3 + i e)^2 (x + 2), and the same with other powers
+    // for the two zeros next to each other, times a complex number.
+    for (first, second) in [(2, 2), (3, 1), (1, 4)] {
+        let zeros = [
+            (real(1, 2), 3),
+            ((rational(1, 3), small.clone()), first),
+            ((rational(1, 3), -small.clone()), second),
+            (real(-2, 1), 1),
+        ];
+        let mut line = vec![(rational(2, 7), rational(-5, 3))];
+        for (zero, multiplicity) in &zeros {
+            for _ in 0..*multiplicity {
+                let factor = [(-zero.0.clone(), -zero.1.clone()), real(1, 1)];
+                line = product(&line, &factor);
+            }
+        }
+        let found = line_zeros(line, &mut KnownZeros::default()).unwrap();
+        assert_eq!(found.len(), zeros.len(), "{first} {second}: {found:?}");
+        for (zero, multiplicity) in &zeros {
+            // The last one is far from the segment and not polished.
+            let digits = if zero.0.is_negative() { 6 } else { 300 };
+            let bound = &Rational::one() / &Rational::from(10_i64).pow(digits);
+            let same = |found: &&(Gaussian, usize)| {
+                (&found.0.0 - &zero.0).abs() < bound && (&found.0.1 - &zero.1).abs() < bound
+            };
+            let found = found.iter().find(same).expect("every zero is found");
+            // Of complex lines only the largest one of a factor may be known.
+            assert!(found.1 >= *multiplicity, "{first} {second}: {found:?}");
+        }
+    }
+}

@@ -17,6 +17,8 @@ mod bubble;
 #[cfg(feature = "automatic")]
 pub mod cache;
 mod coefficient;
+#[cfg(feature = "native")]
+pub mod collocation;
 #[cfg(feature = "automatic")]
 pub mod common_mass;
 pub mod contour;
@@ -57,6 +59,8 @@ pub mod kinematic_derivative;
 pub mod kinematics;
 #[cfg(feature = "automatic")]
 pub mod linear;
+#[cfg(feature = "native")]
+pub mod linear_source;
 pub mod local_coordinates;
 #[cfg(feature = "automatic")]
 mod massless_banana;
