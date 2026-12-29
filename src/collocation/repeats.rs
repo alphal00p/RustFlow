@@ -5,8 +5,10 @@ use super::transport::Start;
 use crate::{Error, Result};
 use rug::Complex;
 
-/// Least factor from the points of a cell to those of the repeat.
-const MORE_POINTS: f64 = 1.6;
+/// Least number of new points of a cell in the repeat, over those that the transport has seen.
+const NEW_POINTS: f64 = 0.6;
+/// Points that only test the equations in the repeat. Its errors are not used.
+pub(super) const REPEAT_CHECKS: usize = 2;
 /// Largest change of a value in the repeat, over its stated error.
 const LARGEST_CHANGE: f64 = 0.1;
 
@@ -44,13 +46,18 @@ impl std::fmt::Display for ErrorGrowth {
     }
 }
 
-/// Whether the values were compared with those of a repeat with at least 60 % more points in
+/// Whether the values were compared with those of a repeat with at least 60 % new points in
 /// every cell, see [`super::CollocationOptions::repeat`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ValueTest {
     /// No value changed by more than a tenth of its stated error.
-    TestedByRepeat,
+    TestedByRepeat {
+        /// Points of the solution in the repeat at which the transport had not seen the matrix,
+        /// those of its test included: the least number of all cells. Without such points a
+        /// repeat tests nothing.
+        new_points: usize,
+    },
     /// A value changed by more than that, and `target_met` is false.
     NotSettled,
     /// The transport reached its end, but the repeat failed on the way, for this reason. It
@@ -72,7 +79,12 @@ impl ValueTest {
 impl std::fmt::Display for ValueTest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::TestedByRepeat => "tested by a repeat",
+            Self::TestedByRepeat { new_points } => {
+                return write!(
+                    f,
+                    "tested by a repeat with at least {new_points} new points in every cell"
+                );
+            }
             Self::NotSettled => "not settled",
             Self::RepeatFailed(why) => {
                 return write!(f, "not settled: the repeat failed: {why}");
@@ -85,8 +97,9 @@ impl std::fmt::Display for ValueTest {
 
 /// The repeat of a transport that goes along with it.
 pub(super) enum Repeat {
-    /// Its values and errors at the end of the last cell.
-    At(Start),
+    /// Its values and errors at the end of the last cell, and the least number of new points of
+    /// a cell so far.
+    At(Start, usize),
     /// There is none, or no longer one.
     Ended(ValueTest),
 }
@@ -105,15 +118,17 @@ impl Repeat {
     }
 }
 
-/// Number of points for the repeat of a cell with `count` of them.
-pub(super) fn more_points(count: usize) -> usize {
-    (count as f64 * MORE_POINTS).ceil() as usize
+/// Number of points for the solution in the repeat of a cell in which the transport has seen the
+/// matrix at `seen` points, those of its test included: all of these, and new ones. Only the new
+/// ones can show something else.
+pub(super) fn more_points(seen: usize) -> usize {
+    seen + (seen as f64 * NEW_POINTS).ceil() as usize
 }
 
 /// Compares the values at the end of the way with those of the repeat, if there are any.
 pub(super) fn compare(first: &Start, repeat: Repeat) -> ValueTest {
-    let repeat = match repeat {
-        Repeat::At(end) => end,
+    let (repeat, new_points) = match repeat {
+        Repeat::At(end, new_points) => (end, new_points),
         Repeat::Ended(why) => return why,
     };
     let settled = first.iter().zip(&repeat).all(|(first, repeat)| {
@@ -131,7 +146,7 @@ pub(super) fn compare(first: &Start, repeat: Repeat) -> ValueTest {
             })
     });
     if settled {
-        ValueTest::TestedByRepeat
+        ValueTest::TestedByRepeat { new_points }
     } else {
         ValueTest::NotSettled
     }

@@ -27,10 +27,11 @@ sum_j D_ij y(x_j) - A(x_i) y(x_i) = 0,   i = 1 ... N,   y(x_0) given.
   `r < 0.4`, and starts with `(digits + reserve_digits)/r` points. They are nested
   (Leja order, exact fractions): more points reuse all samples.
   The reserve that a system needs hardly depends on the digits, but much on the system:
-  2 to 27 in the tests, more with more false poles. The default is 9. Too few points cost
+  2 to 29 in the tests, more with more false poles. The default is 9. Too few points cost
   another solution of the equations, too many cost samples. For many transports of one
   system give the `reserve_digits` of the first report, and 3 more, to the next plans; the
-  report is up to 9 too large where the points went beyond the need.
+  report is up to 13 too large where the points went beyond the need, so it says how many
+  points to plan and is no measure of precision.
 * **Walls** are the true singular surfaces, polynomials with exact coefficients. An
   exact test refuses a way that meets one and names it.
 * **Solution.** Coupled blocks are solved one after the other. The factors are in
@@ -95,9 +96,17 @@ the solutions in binary64 and except next to zeros of denominators close to the 
 changes are estimates, see below. Its cost is one more
 right-hand side for every function. The errors of the cells are always estimated.
 
-At a single point of the check the defect can vanish by chance: one in 6000 random equations
-had an error above the stated one with one such point, none with two. At least two are
-needed; the default is 2.
+**The defect is seen at the points of the check only, and the largest one can lie between them.**
+With one such point one in 6000 random equations had an error above the stated one, with two
+none. But next to a weak pole that the points of the cell just resolve two are not enough: if the
+polynomials have not picked it up, nearly its whole effect is missing in the solution, and it is
+chance whether a check sees that. In 80 random systems with a pair of zeros next to which a
+solution is as small as the sixth power of the distance, the true error was up to 5.8 times the
+stated one with two points, 2.9 times with 8 and still 2.1 times with 16; it was above the stated
+one in six, three and one of them. Such pairs are refused now, or the cell is divided until its
+points resolve them; then the largest ratio is 0.007. At least two points are needed; the default
+is 16. **More of them make a miss rarer and do not exclude it.** Stored samples give these points
+from their own, so that a table needs 19 points, or fewer with a smaller `check_points`.
 
 The estimates are of first order. If the errors of a cell reach a tenth of the solution, or
 if the coefficients do not fall, **no error is known**: the transport then divides the way or
@@ -139,13 +148,14 @@ early, and a way on which this does not help is refused. The test is an estimate
 close to the way that no point sees it is left to the rule for the zeros below.
 
 `value_test` in the report belongs to the written values only. With the option `repeat` the
-transport is solved a second time, with at least 60 % more points in every cell. This takes the
-samples at the further points and a second solution with more unknowns. The values and errors
-are always those of the first transport:
+transport is solved a second time. Every cell then takes all points of the first transport, those
+that only tested it included, and at least 60 % as many new ones: only at new points can the
+matrix show something else. This takes the samples there and a second solution with more
+unknowns. The values and errors are always those of the first transport:
 
 | `value_test` | Meaning |
 |---|---|
-| `TestedByRepeat` | no value changed by more than a tenth of its stated error |
+| `TestedByRepeat` | no value changed by more than a tenth of its stated error; `new_points` is the least number of new points of a cell |
 | `NotSettled` | a value did, and `target_met` is false |
 | `RepeatFailed` | the transport reached its end, but its repeat did not: a pole at a further stored point, or samples or a solution that failed with more points. The reason is given, and `target_met` is false |
 | `TooFewPoints` | the source has stored points, and too few of them for a repeat; `target_met` is the same as without the option |
@@ -218,7 +228,7 @@ for, or the options allow too few points or cells.
 
   If only the statement is missing and the errors are small enough, `target_met` is false with
   the shortfall `ClosePoles`. Then `value_test` can still say `TestedByRepeat`: with the option
-  `repeat` and at least 60 % more points no value changed. This is a test of the values and no
+  `repeat` and at least 60 % as many new points no value changed. This is a test of the values and no
   replacement: it does not see a pole between the points of both runs.
 
   `nothing_nearer` is a statement about the matrix, in units of the length of the way, that

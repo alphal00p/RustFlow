@@ -189,7 +189,8 @@ fn random_errors_are_covered(in_samples: bool, divided: bool) {
     assert_eq!(cells > 1, divided);
     // Samples that cannot become better are no reason to divide a cell: at most
     // two passes with all points. The first version took 2126 and 5687 samples.
-    assert!(cells <= 3 && samples <= 2 * 122 * cells);
+    let all = options(20).max_points + options(20).check_points;
+    assert!(cells <= 3 && samples <= 2 * all * cells);
 }
 
 // Expected of the next four: the factor 8 on the largest of four random solves,
@@ -273,8 +274,8 @@ fn exact_input_reaches_many_digits_over_several_cells() {
 fn the_reserve_of_one_transport_plans_the_next() {
     // Expected: with the reserve that a transport to 24 digits reports, and three
     // digits for the unevenness of the errors, the first points are enough for
-    // 16, 24 and 32 digits; with 15 digits less they are not. (The
-    // report is up to 9 digits too large where rounding stopped the gain.)
+    // 16, 24 and 32 digits; with 20 digits less they are not. (The
+    // report is up to 13 digits too large where rounding stopped the gain.)
     for system in systems() {
         let source = system.source(system.walls());
         let mut start = system.start(&source, &lanes(1), 60);
@@ -301,8 +302,8 @@ fn the_reserve_of_one_transport_plans_the_next() {
                 report.samples
             );
             assert_eq!(report.samples, first);
-            let (report, first) = transport(digits, reserve.saturating_sub(15));
-            assert!(reserve < 15 || report.samples > first);
+            let (report, first) = transport(digits, reserve.saturating_sub(20));
+            assert!(reserve < 20 || report.samples > first);
         }
     }
 }

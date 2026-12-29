@@ -1373,55 +1373,89 @@ fn with_options(
     transport(source, start, &plan, &RunContext::default())
 }
 
-#[test]
-fn a_repeat_with_more_points_tests_the_values() {
-    // y' = y. The points that only the repeat takes show the same matrix, or a larger one. The
-    // values and errors must be those of a transport without a repeat, bit by bit.
-    let once = CollocationOptions {
+/// The options of a transport of `y' = y` in one cell of `points` points or a few more, tested at
+/// `check_points` others.
+fn one_cell(points: usize, check_points: usize) -> CollocationOptions {
+    let source = with_surprises(None, one(), Arc::default());
+    let start = exponential(&source);
+    let options = |reserve_digits| CollocationOptions {
         digits: 16,
         max_cells: 2,
         nothing_nearer: Some(0.2),
+        reserve_digits,
+        check_points,
         ..Default::default()
     };
-    let twice = CollocationOptions {
-        repeat: true,
-        ..once.clone()
+    let first = |options: &CollocationOptions| {
+        let plan = plan(&source, &start, &point(1), options).unwrap();
+        plan.points(0).len() - check_points
     };
-    let asked = Arc::new(Mutex::new(Vec::new()));
-    let source = with_surprises(None, one(), asked.clone());
-    let start = |source: &dyn ConnectionSource| {
-        let values = vec![vec![Complex::with_val(BITS, 1)]];
-        LaneBoundary::supplied(source, point(0), lanes(&[(1, 101)]), values, 20)
-    };
-    let first = with_options(&source, &start(&source), &once).unwrap();
-    assert_eq!(first.report.value_test, ValueTest::NotTested);
-    assert!(first.report.target_met);
-    let usual = asked.lock().unwrap().clone();
-    // The stated error is about 3e-20.
-    let cases = [
-        (Rational::new(), ValueTest::TestedByRepeat),
-        (ten(-24), ValueTest::TestedByRepeat),
-        (ten(-19), ValueTest::NotSettled),
-        (ten(-3), ValueTest::NotSettled),
-    ];
-    for (more, expected) in cases {
-        let source = with_surprises(Some(usual.clone()), more.clone(), asked.clone());
-        let result = with_options(&source, &start(&source), &twice).unwrap();
-        let report = &result.report;
-        println!(
-            "{more}: {}, {} samples after {}",
-            report.value_test, report.samples, first.report.samples
-        );
-        assert_eq!(report.value_test, expected, "{more}");
-        assert_eq!(report.target_met, expected == ValueTest::TestedByRepeat);
-        assert_eq!(
-            report.shortfall,
-            (!report.target_met).then_some(Shortfall::Unsettled)
-        );
-        assert_eq!(result.boundary.values, first.boundary.values);
-        assert_eq!(result.boundary.errors, first.boundary.errors);
-        assert_eq!(report.error_growth, ErrorGrowth::NotTested);
-        assert!(report.samples * 10 >= first.report.samples * 15);
+    let options = (0..80)
+        .map(options)
+        .find(|options| first(options) >= points);
+    let options = options.unwrap();
+    assert!(first(&options) <= points + 2);
+    options
+}
+
+/// `y = 1` at `x = 0`, good to 20 digits.
+fn exponential(source: &dyn ConnectionSource) -> LaneBoundary {
+    let values = vec![vec![Complex::with_val(BITS, 1)]];
+    LaneBoundary::supplied(source, point(0), lanes(&[(1, 101)]), values, 20)
+}
+
+#[test]
+fn a_repeat_with_new_points_tests_the_values() {
+    // y' = y. The points that only the repeat takes show the same matrix, or a larger one. The
+    // values and errors must be those of a transport without a repeat, bit by bit. With many
+    // points for the test and few for the solution the repeat must not take those of the test
+    // for new ones. The stated error is about 3e-20.
+    for (points, check_points) in [(21, 2), (21, 16), (30, 2), (30, 16), (50, 2), (50, 16)] {
+        let once = one_cell(points, check_points);
+        let twice = CollocationOptions {
+            repeat: true,
+            ..once.clone()
+        };
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let source = with_surprises(None, one(), asked.clone());
+        let first = with_options(&source, &exponential(&source), &once).unwrap();
+        assert_eq!(first.report.value_test, ValueTest::NotTested);
+        assert!(first.report.target_met && first.report.cells == 1);
+        // With the start of the way, which is tested but is no point of the transport.
+        let usual = asked.lock().unwrap().clone();
+        let seen = first.report.samples;
+        for (more, settled) in [
+            (Rational::new(), true),
+            (ten(-24), true),
+            (ten(-19), false),
+            (ten(-3), false),
+        ] {
+            let name = format!("{points} points, {check_points} for the test, change {more}");
+            asked.lock().unwrap().clear();
+            let source = with_surprises(Some(usual.clone()), more, asked.clone());
+            let result = with_options(&source, &exponential(&source), &twice).unwrap();
+            let report = &result.report;
+            println!("{name}: {}, {} samples", report.value_test, report.samples);
+            let asked = asked.lock().unwrap();
+            let new = asked.iter().filter(|x| !usual.contains(x)).count();
+            // Two of the new points test the repeat.
+            assert!((new - 2) * 10 >= seen * 6, "{name}: {new} new points");
+            assert_eq!(report.samples, seen + new, "{name}");
+            let expected = if settled {
+                ValueTest::TestedByRepeat {
+                    new_points: new - 2,
+                }
+            } else {
+                ValueTest::NotSettled
+            };
+            assert_eq!(report.value_test, expected, "{name}");
+            assert_eq!(report.target_met, settled, "{name}");
+            let shortfall = (!settled).then_some(Shortfall::Unsettled);
+            assert_eq!(report.shortfall, shortfall, "{name}");
+            assert_eq!(result.boundary.values, first.boundary.values);
+            assert_eq!(result.boundary.errors, first.boundary.errors);
+            assert_eq!(report.error_growth, ErrorGrowth::NotTested);
+        }
     }
 }
 
@@ -1443,15 +1477,17 @@ fn stored_points_that_run_out_leave_the_values_untested() {
         LaneBoundary::supplied(source, point(0), lanes(&[(1, 101)]), values, 20)
     };
     let plan = plan(&source, &start(&source), &point(1), &options).unwrap();
-    for (extra, expected) in [
-        (60, ValueTest::TestedByRepeat),
-        (0, ValueTest::TooFewPoints),
-    ] {
+    for (extra, enough) in [(60, true), (0, false)] {
         let points = plan.points(extra);
         let table =
             TabulatedSource::record(&source, &line, &lanes(&[(1, 101)]), points, 256).unwrap();
         let result = with_options(&table, &start(&table), &options).unwrap();
-        assert_eq!(result.report.value_test, expected, "{extra}");
+        let test = result.report.value_test;
+        if enough {
+            assert!(matches!(test, ValueTest::TestedByRepeat { new_points } if new_points >= 20));
+        } else {
+            assert_eq!(test, ValueTest::TooFewPoints);
+        }
         assert!(result.report.target_met);
     }
 }

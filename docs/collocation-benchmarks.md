@@ -57,6 +57,10 @@ integrals have not been measured with the present version.
 The difference is the price of the test of zeros, which finds singular points between the
 samples, and of the error solutions, which keep errors from cancelling in the estimate.
 
+**These times are from before the default of `check_points` went from 2 to 16.** Every cell takes
+14 samples more since then. Three transports of one cell with a matrix from unreduced equations
+took 52, 62 and 101 samples instead of 38, 48 and 85, and 27, 18 and 10 % more CPU time.
+
 ## Systems in one variable
 
 Loaded machine, one core, 20 digits, one value of epsilon:

@@ -7,7 +7,7 @@ use super::planner::{
     halves,
 };
 use super::regular::Solutions;
-use super::repeats::{ErrorGrowth, Repeat, ValueTest, compare, more_points};
+use super::repeats::{ErrorGrowth, REPEAT_CHECKS, Repeat, ValueTest, compare, more_points};
 use super::solver::{
     Carried, Check, Jump, LARGEST_OPEN, Layout, Origin, PROBE_SEED, PROBES, Probes, Problem,
     Solution, Work, first_probes, ratio, solve, weight, worse,
@@ -174,7 +174,7 @@ pub struct CollocationReport {
     /// promise by the rule of the plan less those that they reached. It belongs
     /// to the equations and hardly depends on the requested digits, so it serves
     /// the next transports of the same system; three digits more cover its
-    /// unevenness. Too large, by up to nine digits in tests, where noise or
+    /// unevenness. Too large, by up to 13 digits in tests, where noise or
     /// rounding stopped the gain.
     pub reserve_digits: f64,
     /// Zeros of denominators of the matrix that lie closer to the way than the
@@ -1173,26 +1173,28 @@ impl Run<'_> {
         }
     }
 
-    /// Solve a cell again with at least 60 % more points, from the end of the cell before in this
-    /// repeat. `points` are those that have `samples`, the first `count` of them those of the
-    /// solution. The repeat ends if there are not so many points or they cannot be solved.
+    /// Solve a cell again with all its `points`, which have `samples`, and at least 60 % as many
+    /// new ones, from the end of the cell before in this repeat, in which no cell had less than
+    /// `fewest` new ones. The repeat ends if there are not so many points or they cannot be
+    /// solved.
     fn again(
         &mut self,
         number: usize,
         cell: &Cell,
-        (mut points, count): (Vec<Rational>, usize),
+        mut points: Vec<Rational>,
         mut samples: Vec<SampleValues>,
-        start: &Start,
+        (start, fewest): (&Start, usize),
     ) -> Result<Repeat> {
         self.context.cancellation.check()?;
-        let count = more_points(count);
-        let all = count + self.plan.options.check_points;
+        let seen = samples.len();
+        let count = more_points(seen);
+        let all = count + REPEAT_CHECKS;
         let more = cell_points(cell, self.connection, &self.left_out, all);
         points.extend(more.into_iter().skip(points.len()));
         if points.len() < all {
             return Ok(Repeat::Ended(ValueTest::TooFewPoints));
         }
-        let missing = samples.len()..all;
+        let missing = seen..all;
         let (new, poles) = match self.samples(cell, &points[missing.clone()], true, self.bits) {
             Ok(samples) => samples,
             Err(error) => return Repeat::failed(error),
@@ -1237,7 +1239,8 @@ impl Run<'_> {
             lanes,
             jumps: Vec::new(),
         };
-        Ok(Repeat::At(solved.end(number, self.carried)))
+        let end = solved.end(number, self.carried);
+        Ok(Repeat::At(end, fewest.min(count - seen)))
     }
 
     /// Look at every zero of a denominator that is closer to the cell than the points around
@@ -2375,7 +2378,7 @@ fn attempt(
     let mut state = begin();
     // The repeat goes along with the transport, so that it can use its samples.
     let mut repeat = if options.repeat {
-        Repeat::At(begin())
+        Repeat::At(begin(), usize::MAX)
     } else {
         Repeat::Ended(ValueTest::NotTested)
     };
@@ -2477,8 +2480,9 @@ fn attempt(
                 reserve_digits = reserve_digits.max(reserve);
                 slowest = slowest.min(rate);
                 state = cell.end(cells.len(), run.carried);
-                if let Repeat::At(from) = &repeat {
-                    let points = ([&cell.nodes[1..], &after].concat(), cell.nodes.len() - 1);
+                if let Repeat::At(from, fewest) = &repeat {
+                    let points = [&cell.nodes[1..], &after].concat();
+                    let from = (from, *fewest);
                     repeat = run.again(cells.len(), &cell.cell, points, samples, from)?;
                 }
                 for (lane, scales) in cell.lanes.iter().zip(&mut scales) {

@@ -69,11 +69,13 @@
   report says whether the zeros were known and tested. No target counts as met if they were not found, or if the source does not
   state them: functions, stored samples without them, an unreduced linear system. For such a source the option
   `nothing_nearer` states that no singular point is nearer to the way than a distance, and the target rests on it.
+  Every cell tests the equations at 16 further points (`check_points`). They can miss the largest defect, fewer of them
+  more often.
   The errors of the start values of up to 64 functions are carried one by one. The stated error
   belongs to the written value, provided the points resolve the true solution: `error_growth` says whether the growth of the
   equations between the points was tested, which needs a source with known denominators, and `require_tested_growth` refuses
-  otherwise. `value_test` says whether the values were tested by a `repeat` with at least 60 % more points, an option that is
-  off by default; no target counts as met if a value changes in the repeat or the repeat fails.
+  otherwise. `value_test` says whether the values were tested by a `repeat` with at least 60 % as many new points, an
+  option that is off by default; no target counts as met if a value changes in the repeat or the repeat fails.
   The other engines are unchanged and do not use it.
 - Complex paths in the algebraic kernel (`docs/complex-paths.md`): `AlgebraicKernel::transport_path` takes points with
   Gaussian rational coordinates. A complex segment is restricted exactly (Gaussian integer polynomials in the segment

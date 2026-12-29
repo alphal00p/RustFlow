@@ -59,8 +59,9 @@ pub struct CollocationOptions {
     pub reserve_digits: u32,
     /// Largest number of points of one cell, up to 1000.
     pub max_points: usize,
-    /// Points of every cell at which the equations are tested only, from 2 to 1000: at a
-    /// single one the defect can vanish by chance.
+    /// Points of every cell at which the equations are tested only, from 2 to 1000. The largest
+    /// defect can lie between them. With fewer points it is missed more often, and the
+    /// stated errors are too small then.
     pub check_points: usize,
     /// Largest number of cells of the way, up to 10000.
     pub max_cells: usize,
@@ -77,10 +78,10 @@ pub struct CollocationOptions {
     /// farther away. Without it no target counts as met for such a source, since a singular
     /// point between two points can change the solution by any amount without a trace.
     pub nothing_nearer: Option<f64>,
-    /// Repeat the transport once, with at least 60 % more points in every cell, and compare
-    /// the values, see [`super::ValueTest`]. The values and errors stay those of the first
-    /// transport. This takes the samples at the further points and a second solution with more
-    /// unknowns.
+    /// Repeat the transport once, with all points of every cell, those of the test included,
+    /// and at least 60 % as many new ones, and compare the values, see [`super::ValueTest`].
+    /// The values and errors stay those of the first transport. This takes the samples at the
+    /// new points and a second solution with more unknowns.
     pub repeat: bool,
     /// Worker threads, up to 1024. The result does not depend on them, bit by bit.
     pub threads: usize,
@@ -93,7 +94,7 @@ impl Default for CollocationOptions {
             guard_digits: 10,
             reserve_digits: 9,
             max_points: 120,
-            check_points: 2,
+            check_points: 16,
             max_cells: 16,
             start_errors: StartErrors::Estimated,
             require_tested_growth: false,
@@ -449,7 +450,8 @@ pub fn plan(
             let available = stored.iter().filter(|x| **x > 0 && **x <= 1).count();
             if available < options.check_points + 3 {
                 return Err(Error::InvalidInput(format!(
-                    "{available} stored points are too few for a transport"
+                    "{available} stored points are too few for a transport with {} points that only test the equations; take fewer of these with the option check_points",
+                    options.check_points
                 )));
             }
             points = points.min(available - options.check_points);
