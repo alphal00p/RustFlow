@@ -175,7 +175,7 @@ gives up. `shortfall` in the report then says what is left to do:
 | `StartValues` | errors of the start values, enlarged on the way | give start values with `start_digits` digits |
 | `Points` | the errors still fell when the points ran out | raise `max_points` or `max_cells`, or declare the missing wall |
 | `Samples` | noise of the samples or rounding | raise `guard_digits`; if the supplier does not follow the requested bits, better samples |
-| `ClosePoles` | the errors are small enough, but the zeros of the denominators were not found | go another way, or choose other functions; more digits do not help |
+| `ClosePoles` | the errors are small enough, but nobody knows whether a singular point lies between the points, see `close_poles` | if the source states no zeros: give the matrix as rational functions, or state with `nothing_nearer` that there is none. If the zeros were not found: go another way, or choose other functions. More digits do not help |
 | `Unsettled` | the errors are small enough, but a value changed in the repeat, or the repeat failed, see `value_test` | raise `reserve_digits`, or give the matrix as rational functions |
 
 A way on which the polynomials do not converge at all is refused with an error that names
@@ -207,11 +207,25 @@ for, or the options allow too few points or cells.
   | `close_poles` | Source | `target_met` |
   |---|---|---|
   | `Tested` | `ExplicitSource`; all zeros of the denominators are known | as the errors say |
-  | `NotTested` | functions, stored samples, an unreduced linear system: `denominator_zeros` in the report is `None` | as the errors say, if there is no such pair; declare all singular points as walls |
+  | `Resolved` | samples of an `ExplicitSource` stored with `TabulatedSource::record`: no zero is closer to the way than the stored points to each other | as the errors say |
+  | `NotTested` | functions, other stored samples, an unreduced linear system: `denominator_zeros` in the report is `None`, and nothing was tested | false |
+  | `Stated` | the same, but the option `nothing_nearer` states that there is no singular point nearer to the way than a given distance | as the errors say, if the statement is true; nobody has tested it |
   | `ZerosNotFound` | `ExplicitSource`, but the search for the zeros failed | false |
 
   **A singular point between two samples that is not declared is not noticed** in the last
-  two cases.
+  three cases. **The refusals below do not protect such a source**: they need the zeros. So the
+  errors behind a false pole can be stated too small there as well, without a word.
+
+  If only the statement is missing and the errors are small enough, `target_met` is false with
+  the shortfall `ClosePoles`. Then `value_test` can still say `TestedByRepeat`: with the option
+  `repeat` and at least 60 % more points no value changed. This is a test of the values and no
+  replacement: it does not see a pole between the points of both runs.
+
+  `nothing_nearer` is a statement about the matrix, in units of the length of the way, that
+  only its author can make: from the known singular surfaces, for instance. Walls are
+  excepted, since they are tested exactly. The transport uses it only to divide the way until
+  the points are closer to each other than the distance. If it is not true, the values can be
+  wrong by any factor.
 
 `ExplicitSource` gives the zeros of its denominators with their orders. A zero that is farther
 from the way than the points around it are from each other needs no such test: the points show it.

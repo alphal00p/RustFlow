@@ -78,9 +78,11 @@ pub enum Shortfall {
     /// `guard_digits` if the supplier follows the requested bits, otherwise it
     /// has to give better samples.
     Samples,
-    /// The errors are below the target, but the zeros of the denominators were not
-    /// found, see [`ClosePoles::ZerosNotFound`]: more digits do not help, another way or
-    /// other functions can.
+    /// The errors are below the target, but nobody knows whether a singular point lies between
+    /// the points. See [`ClosePoles::ZerosNotFound`]: more digits do not help, another way or
+    /// other functions can. See [`ClosePoles::NotTested`]: give the matrix as rational
+    /// functions, or state that there is none with
+    /// [`super::CollocationOptions::nothing_nearer`].
     ClosePoles,
     /// The values changed in a repeat with more points, or it failed, see
     /// [`ValueTest::NotSettled`] and [`ValueTest::RepeatFailed`]: more `reserve_digits`, the
@@ -95,17 +97,38 @@ pub enum Shortfall {
 pub enum ClosePoles {
     /// All zeros are known, and those next to the way were tested.
     Tested,
-    /// The supplier cannot know the zeros. `target_met` holds if there is no such pair.
+    /// The points are stored. All zeros are known, and the points are closer to each other
+    /// than to every one of them.
+    Resolved,
+    /// The source states no zeros. `target_met` rests on a statement of the caller that nobody
+    /// has tested, see [`super::CollocationOptions::nothing_nearer`].
+    Stated,
+    /// The source states no zeros, and the caller has not stated that there is none next to
+    /// the way, or stored points are too far apart for the statement. Nothing was tested, and
+    /// `target_met` is false.
     NotTested,
     /// The supplier has the denominators, but did not find their zeros. Then `target_met`
     /// is false.
     ZerosNotFound,
 }
 
+impl ClosePoles {
+    /// Whether nobody knows what lies between the points.
+    fn open(self) -> bool {
+        matches!(self, Self::NotTested | Self::ZerosNotFound)
+    }
+}
+
 impl std::fmt::Display for ClosePoles {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Tested => "close pairs of poles tested",
+            Self::Resolved => {
+                "no close pairs of poles: the stored points are closer to each other than to every zero of a denominator"
+            }
+            Self::Stated => {
+                "close pairs of poles not tested: that there is none rests on the statement of the caller alone"
+            }
             Self::NotTested => {
                 "close pairs of poles not tested: the source states no zeros of its denominators that the transport could look at, and the values can be wrong by any amount without a sign of it if there is such a pair"
             }
@@ -178,11 +201,12 @@ pub struct CollocationReport {
     /// transport uses the same weights.
     pub probe_seed: u64,
     /// Whether the sum of the three errors of every function is below the
-    /// target. It is false as well if the zeros of the denominators were not found, see
-    /// `close_poles`, or if a repeat did not settle the values, see `value_test`. The errors
+    /// target. It is false as well if nobody knows whether a singular point lies between the
+    /// points, see `close_poles`, or if a repeat did not settle the values, see
+    /// `value_test`. The errors
     /// are estimates, so this is no proof. An error of the start values
     /// that is larger than stated and that the equations allow stays invisible, and so
-    /// does a close pair of poles if `close_poles` says that none was tested.
+    /// does a close pair of poles if `close_poles` says that a statement was not true.
     pub target_met: bool,
     /// Whether the growth of the equations between the points was tested. The stated errors
     /// belong to the values, provided the points resolve the true solution.
@@ -685,6 +709,16 @@ struct Solved {
 enum Outcome {
     Solved(Box<Solved>),
     Split,
+}
+
+/// The largest distance of two neighbours among these points and the ends of the cell.
+fn largest_gap(cell: &Cell, nodes: &[Rational]) -> f64 {
+    let ends = [&cell.from, &cell.to];
+    let mut sorted = nodes.iter().chain(ends).collect::<Vec<_>>();
+    sorted.sort_unstable();
+    let gaps = sorted.windows(2);
+    let gaps = gaps.map(|pair| Rational::from(pair[1] - pair[0]).to_f64());
+    gaps.fold(0.0, f64::max)
 }
 
 /// Sizes on which the errors of a lane are judged.
@@ -2316,6 +2350,15 @@ fn attempt(
             "the source does not know the zeros of its denominators, so that the growth of the equations between the points cannot be tested, as the options require; give the matrix as rational functions".into(),
         ));
     }
+    let mut close_poles = match &run.zeros {
+        Some(_) => ClosePoles::Tested,
+        None if connection.has_denominators() => ClosePoles::ZerosNotFound,
+        None if connection.points().is_some() && connection.denominator_zeros().is_some() => {
+            ClosePoles::Resolved
+        }
+        None if options.nothing_nearer.is_some() => ClosePoles::Stated,
+        None => ClosePoles::NotTested,
+    };
     run.regular_start()?;
     let begin = || {
         let lanes = start.values.iter().zip(&start.errors);
@@ -2372,6 +2415,19 @@ fn attempt(
             Outcome::Split => waiting.extend(split(&planned.cell)),
             Outcome::Solved(mut solved) => {
                 run.all_seen(&solved.cell.cell, &solved.cell.nodes)?;
+                // Whether points as far apart as these would see everything beyond the distance.
+                let apart = largest_gap(&solved.cell.cell, &solved.cell.nodes);
+                if close_poles == ClosePoles::Stated
+                    && !options
+                        .nothing_nearer
+                        .is_some_and(|distance| apart <= distance)
+                {
+                    if may_split && connection.points().is_none() {
+                        waiting.extend(split(&planned.cell));
+                        continue;
+                    }
+                    close_poles = ClosePoles::NotTested;
+                }
                 if run.near_zeros(cells.len(), &mut solved, &state, &scales, may_split)? {
                     waiting.extend(split(&planned.cell));
                     continue;
@@ -2452,11 +2508,7 @@ fn attempt(
         lost_digits: f64::from(run.lost_bits) * std::f64::consts::LOG10_2,
         reserve_digits,
         denominator_zeros: run.zeros.as_ref().map(|_| run.tested),
-        close_poles: match &run.zeros {
-            Some(_) => ClosePoles::Tested,
-            None if connection.has_denominators() => ClosePoles::ZerosNotFound,
-            None => ClosePoles::NotTested,
-        },
+        close_poles,
         left_out: run.left_out.clone(),
         start_tested: run.start_tested,
         corrections: work.corrections,
@@ -2492,7 +2544,7 @@ fn attempt(
         } else {
             Shortfall::Samples
         });
-    } else if report.close_poles == ClosePoles::ZerosNotFound {
+    } else if report.close_poles.open() {
         report.target_met = false;
         report.shortfall = Some(Shortfall::ClosePoles);
     }

@@ -66,8 +66,10 @@
   of the matrix next to it show (numerically, this is no proof) that all solutions are regular there and none is as small as
   the second power of the distance. If one is as small as the distance, the errors of the cell get the factor 2, which is
   chosen and not derived. `close_poles` in the
-  report says whether the zeros were known and tested, and no target counts as met if the zeros of the denominators were not
-  found. The errors of the start values of up to 64 functions are carried one by one. The stated error
+  report says whether the zeros were known and tested. No target counts as met if they were not found, or if the source does not
+  state them: functions, stored samples without them, an unreduced linear system. For such a source the option
+  `nothing_nearer` states that no singular point is nearer to the way than a distance, and the target rests on it.
+  The errors of the start values of up to 64 functions are carried one by one. The stated error
   belongs to the written value, provided the points resolve the true solution: `error_growth` says whether the growth of the
   equations between the points was tested, which needs a source with known denominators, and `require_tested_growth` refuses
   otherwise. `value_test` says whether the values were tested by a `repeat` with at least 60 % more points, an option that is

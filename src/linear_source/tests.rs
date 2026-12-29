@@ -1862,6 +1862,7 @@ fn transports_on_two_ways_agree() {
     let corner = [to[0].clone(), from[1].clone()];
     let options = CollocationOptions {
         digits: 25,
+        nothing_nearer: Some(0.2),
         ..Default::default()
     };
     let go = |start: &LaneBoundary, to: &[Rational; 2]| {

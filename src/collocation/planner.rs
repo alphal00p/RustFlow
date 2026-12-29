@@ -70,6 +70,13 @@ pub struct CollocationOptions {
     /// [`super::ErrorGrowth`]. Only a source that knows the zeros of its denominators allows
     /// this.
     pub require_tested_growth: bool,
+    /// A statement of the caller about a source that does not know the zeros of its
+    /// denominators: the matrix has no singular point nearer to the way than this, in units of
+    /// the length of the way, except on the walls. The transport cannot test it; it divides the
+    /// way until the points are closer to each other, so that they would see everything that is
+    /// farther away. Without it no target counts as met for such a source, since a singular
+    /// point between two points can change the solution by any amount without a trace.
+    pub nothing_nearer: Option<f64>,
     /// Repeat the transport once, with at least 60 % more points in every cell, and compare
     /// the values, see [`super::ValueTest`]. The values and errors stay those of the first
     /// transport. This takes the samples at the further points and a second solution with more
@@ -90,6 +97,7 @@ impl Default for CollocationOptions {
             max_cells: 16,
             start_errors: StartErrors::Estimated,
             require_tested_growth: false,
+            nothing_nearer: None,
             repeat: false,
             threads: 1,
         }
@@ -117,6 +125,14 @@ impl CollocationOptions {
         }
         if words_for(self.bits()).is_none() {
             return Err(Error::Limit("collocation holds at most 1024 bits".into()));
+        }
+        if self
+            .nothing_nearer
+            .is_some_and(|distance| !(distance > 0.0 && distance.is_finite()))
+        {
+            return Err(Error::InvalidInput(
+                "nothing_nearer is a distance: positive and finite".into(),
+            ));
         }
         if self.max_points < 4 || self.check_points < 2 || self.max_cells == 0 || self.threads == 0
         {

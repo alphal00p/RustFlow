@@ -40,6 +40,7 @@ let report = on_line.sample(&x, 160, &mut values)?;
 // A transport: `y[lane][k]` is the value of the unknown `free[k]`, good to 32 digits.
 let (start, tested) = source.start(&from, &lanes, &y, 32)?;
 if tested.stated_too_much() { /* the relations leave tested.digits digits */ }
+// `options.nothing_nearer` states that no singular point is next to the way, see "Limits".
 let plan = plan(&source, &start, &to, &options)?;
 let end = transport(&source, &start, &plan, &context)?;
 let all = source.all_values(&end.boundary)?;    // all.values[lane][k], all.errors[lane][k]
@@ -267,19 +268,20 @@ size.
 ## When a transport misses its target
 
 `CollocationReport::target_met` is false if the estimated error of some function
-is above the target, or if a repeat that was asked for did not settle the values.
-The values are given all the same, with their errors in
-`LaneBoundary::errors`. `CollocationReport::shortfall` tells the reason.
+is above the target, if nobody has stated that no singular point is next to the way,
+or if a repeat that was asked for did not settle the values. The values are given
+all the same, with their errors in `LaneBoundary::errors`. `CollocationReport::shortfall`
+tells the reason.
 
 | `shortfall` | Reason | What to do |
 | --- | --- | --- |
 | `StartValues` | The equations enlarge the errors of the start values. More points do not help. | Start values with `start_digits` digits; `required_start_digits` finds this number beforehand with a few samples. Or accept the stated errors. |
 | `Samples` | Rounding, or errors of the samples. The transport has already repeated itself with longer numbers, which this source follows. | More `guard_digits`. |
 | `Points` | The errors still fell when the points ran out. | More `max_points` or `max_cells`; another way, if a singular point is near. |
+| `ClosePoles` | The errors are below the target, but this source does not know the zeros of its denominators, and nothing was tested between the points. | If you know that no singular point is nearer to the way than some distance, except on the walls, state it with `CollocationOptions::nothing_nearer`, see "Limits". |
 
-`Shortfall::ClosePoles` does not occur here: it belongs to sources that have the
-denominators but did not find their zeros. `Shortfall::Unsettled` comes only with the option
-`repeat`, if a value changes with more points or the repeat fails;
+`Shortfall::Unsettled` comes only with the option `repeat`, if a value changes with more
+points or the repeat fails;
 `CollocationReport::value_test` says which.
 
 All errors are estimates. If a number matters, compare: a transport with other
@@ -314,9 +316,11 @@ the choices of the record: two records of one system describe the same functions
 * **Without known walls a transport is not protected between two samples.** The source
   does not know the zeros of its denominators (`CollocationReport::close_poles` is
   `NotTested`, in words "close pairs of poles not tested", and `denominator_zeros` is
-  `None`). `target_met` holds only if there is no such pair. A singular point of the
-  functions that is not among the `walls` and lies in a gap between two points of the
-  transport is not noticed, and the stated errors do not contain what it changes. As a rule
+  `None`), and `target_met` is false. The option `nothing_nearer` states that no singular
+  point is nearer to the way than a distance, in units of its length, except on the walls.
+  Then `close_poles` is `Stated`, and `target_met` rests on this statement, which nobody
+  tests. A singular point of the functions that is not among the `walls` and lies in a gap
+  between two points of the transport is not noticed, and the stated errors do not contain what it changes. As a rule
   of thumb, a pair of poles
   `c d / ((x - a)^2 + d^2)` multiplies the solution by `exp(pi c)` and leaves a trace of
   the order `N^2 c d` among `N` points: at 24 digits and 75 points one with `c d` below

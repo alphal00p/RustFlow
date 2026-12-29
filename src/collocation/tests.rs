@@ -36,6 +36,7 @@ fn long_factorisation_and_binary64_factorisation_agree() {
     let target = ExactPoint::real([(symbol!("collocation_unit::x"), Rational::from(1))]);
     let options = CollocationOptions {
         digits: 40,
+        nothing_nearer: Some(0.2),
         ..Default::default()
     };
     let plan = plan(&source, &start, &target, &options).unwrap();

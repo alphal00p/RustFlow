@@ -19,7 +19,7 @@ fn c(x: Float) -> Complex { Complex::with_val(B, (x, 0)) }
 fn cr(x: Rational) -> Complex { c(fl(&x)) }
 fn pt(x: Rational) -> ExactPoint { ExactPoint::real([(sym("x"), x)]) }
 fn lanes() -> LaneSet { LaneSet { parameter: sym("eps"), values: vec![q(1, 101)] } }
-fn opt(digits: u32) -> CollocationOptions { CollocationOptions { digits, ..Default::default() } }
+fn opt(digits: u32) -> CollocationOptions { CollocationOptions { digits, nothing_nearer: Some(0.2), ..Default::default() } }
 fn explicit(rows: &[&[&str]], walls: &[&str]) -> ExplicitSource {
     let rows = rows.iter().map(|r| r.iter().map(|e| atom(e)).collect()).collect::<Vec<Vec<Atom>>>();
     let walls = walls.iter().map(|w| Wall { name: (*w).into(), form: atom(w) }).collect();

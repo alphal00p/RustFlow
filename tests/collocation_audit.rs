@@ -20,7 +20,7 @@ fn c(x: Float) -> Complex { Complex::with_val(B, (x, 0)) }
 fn one() -> Complex { c(fl(&q(1, 1))) }
 fn pt(x: Rational) -> ExactPoint { ExactPoint::real([(sym("x"), x)]) }
 fn lanes(k: i64) -> LaneSet { LaneSet { parameter: sym("eps"), values: (0..k).map(|i| q(i + 1, 101)).collect() } }
-fn opt(digits: u32) -> CollocationOptions { CollocationOptions { digits, ..Default::default() } }
+fn opt(digits: u32) -> CollocationOptions { CollocationOptions { digits, nothing_nearer: Some(0.2), ..Default::default() } }
 fn explicit(rows: &[&[&str]]) -> ExplicitSource {
     let rows = rows.iter().map(|r| r.iter().map(|e| atom(e)).collect()).collect::<Vec<Vec<Atom>>>();
     ExplicitSource::from_rational(sym("x"), lanes(1), vec![RationalSystem::from_matrix_atoms(&rows, sym("x")).unwrap()], vec![]).unwrap()

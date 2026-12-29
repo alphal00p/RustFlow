@@ -1243,7 +1243,8 @@ fn errors_that_reach_a_function_through_a_coupling() {
 fn a_pole_on_the_way_where_only_the_wanted_solution_is_regular() {
     // y1' = (y2 - y1) / (x - 2/5) with y1 = y2 = 1, and y3 = 1, y4' = y3 with y4 = x - 2/5 and
     // y5' = y4 / (x - 2/5) with y5 = x. Errors of the start values do not keep this: with them y1
-    // has a pole and y5 a logarithm. The true solution has neither, so the target is met.
+    // has a pole and y5 a logarithm. The true solution has neither, so the values are right. That
+    // nobody knows of the pole is said, and no target counts as met.
     let mut bad = Vec::new();
     let entries = [
         (0, 0, 0, -1, 0),
@@ -1261,13 +1262,13 @@ fn a_pole_on_the_way_where_only_the_wanted_solution_is_regular() {
             });
             let end = [one(), one(), one(), Rational::from((3, 5)), one()].map(|y| long(&y));
             if signs % 5 == 0 {
-                let result = go(&source, start.collect(), digits + 8, digits);
-                met(
-                    &mut bad,
-                    &format!("{digits} digits, signs {signs:05b}"),
-                    result,
-                    &end,
-                );
+                let result = go(&source, start.collect(), digits + 8, digits).unwrap();
+                let report = &result.report;
+                assert_eq!(report.close_poles, ClosePoles::NotTested);
+                assert_eq!(report.shortfall, Some(Shortfall::ClosePoles), "{report:?}");
+                assert!(!report.target_met);
+                let name = format!("{digits} digits, signs {signs:05b}");
+                honest(&mut bad, &name, Ok(result), &end);
             }
         }
     }
@@ -1379,6 +1380,7 @@ fn a_repeat_with_more_points_tests_the_values() {
     let once = CollocationOptions {
         digits: 16,
         max_cells: 2,
+        nothing_nearer: Some(0.2),
         ..Default::default()
     };
     let twice = CollocationOptions {
@@ -1463,6 +1465,7 @@ fn a_repeat_that_fails_does_not_settle_the_values() {
     let once = CollocationOptions {
         digits: 16,
         max_cells: 2,
+        nothing_nearer: Some(0.2),
         ..Default::default()
     };
     let twice = CollocationOptions {
@@ -1597,4 +1600,76 @@ fn growth_that_cannot_be_tested_is_refused_on_request() {
         words.ends_with("The growth of the equations between the points: not tested."),
         "{words}"
     );
+}
+
+#[test]
+fn a_source_that_does_not_know_its_zeros_meets_no_target_by_itself() {
+    // y1' = 3 d / ((x - 2/5)^2 + d^2) y1 with d = 1e-30, given at points: the solution grows by
+    // exp(3 pi), and the points show nothing of it. The report must say that nobody looked, and
+    // with a statement of the caller, here one that is not true, that all rests on it.
+    // y1' = y1 has no singular point.
+    let mut bad = Vec::new();
+    let nearer = |nothing_nearer, max_cells| CollocationOptions {
+        digits: 16,
+        nothing_nearer,
+        max_cells,
+        ..Default::default()
+    };
+    let start = |source: &dyn ConnectionSource| {
+        let values = vec![vec![Complex::with_val(BITS, 1)]];
+        LaneBoundary::supplied(source, point(0), lanes(&[(1, 101)]), values, 30)
+    };
+    let hidden = at_points(1, &[(0, 0, 0, 0, 3)], ten(-30));
+    let open = at_points(1, &[(0, 0, 1, 0, 0)], one());
+    for (name, source, end) in [("hidden", &hidden, 0), ("none", &open, 1)] {
+        for (statement, cells, word, met) in [
+            (None, 16, ClosePoles::NotTested, false),
+            (Some(0.2), 16, ClosePoles::Stated, true),
+            // Shorter cells until the points are close enough, or no statement.
+            (Some(0.004), 64, ClosePoles::Stated, true),
+            (Some(0.004), 1, ClosePoles::NotTested, false),
+        ] {
+            let options = nearer(statement, cells);
+            let result = with_options(source, &start(source), &options).unwrap();
+            let report = &result.report;
+            println!(
+                "{name}, {statement:?}: {} cells, {}, {}",
+                report.cells, report.target_met, report.close_poles
+            );
+            let shortfall = (!met).then_some(Shortfall::ClosePoles);
+            if (report.close_poles, report.target_met, report.shortfall) != (word, met, shortfall) {
+                bad.push(format!("{name}, {statement:?}, {cells} cells: {report:?}"));
+            }
+            assert_eq!(report.denominator_zeros, None);
+            let exact = Float::with_val(BITS, end).exp();
+            honest(
+                &mut bad,
+                &format!("{name}, {statement:?}"),
+                Ok(result),
+                &[exact],
+            );
+        }
+    }
+    // The values found for the first one, 1, belong to the equations without the peak.
+    let growth = (Float::with_val(BITS, angle(&two_fifths(), &ten(-30))) * 3u32).exp();
+    assert!(growth > 10_000);
+    for wrong in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let result = with_options(&open, &start(&open), &nearer(Some(wrong), 16));
+        assert!(matches!(result, Err(Error::InvalidInput(_))), "{result:?}");
+    }
+    // Stored points of a source that knows its zeros carry them.
+    let formula = explicit(&[matrix(&[&["1/(x+1)"]])], &lanes(&[(1, 101)]));
+    let options = nearer(None, 16);
+    let line = Line {
+        from: point(0),
+        to: point(1),
+    };
+    let points = plan(&formula, &start(&formula), &point(1), &options);
+    let points = points.unwrap().points(0);
+    let stored = TabulatedSource::record(&formula, &line, &lanes(&[(1, 101)]), points, 256);
+    let stored = stored.unwrap();
+    let result = with_options(&stored, &start(&stored), &options).unwrap();
+    assert_eq!(result.report.close_poles, ClosePoles::Resolved);
+    assert!(result.report.target_met);
+    assert!(bad.is_empty(), "{bad:#?}");
 }

@@ -317,9 +317,12 @@ pub fn difference(a: &Complex, b: &Complex) -> f64 {
     Float::with_val(53, Complex::with_val(bits, a - b).abs_ref()).to_f64()
 }
 
+/// The functions of these tests have no singular point next to the way besides the walls, and
+/// say so. Sources that know their zeros do not look at it.
 pub fn options(digits: u32) -> CollocationOptions {
     CollocationOptions {
         digits,
+        nothing_nearer: Some(0.2),
         ..Default::default()
     }
 }

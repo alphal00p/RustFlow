@@ -192,7 +192,10 @@ supports persistent transport caches across processes.
   gives the general route the same one-time preparation.
 - [`collocation`](docs/collocation.md) transports a linear system between regular points
   by one polynomial on the whole way, from samples of its matrix at some tens of points; poles
-  of the matrix that the solution does not have may lie on the way.
+  of the matrix that the solution does not have may lie on the way. A place next to the way
+  that the points cannot resolve is refused if the source knows the zeros of its denominators.
+  Functions, samples stored without them and `linear_source` do not know them: there these
+  refusals do not protect, and no target counts as met by itself.
 - [`linear_source`](docs/linear-system-source.md) gives these samples straight from an unreduced
   sparse linear system, for example the integration-by-parts identities of a family with the
   derivatives of its masters: one elimination is recorded modulo a prime and repeated
