@@ -3,14 +3,14 @@ use super::arithmetic::{Words, dispatch, words_for};
 use super::close::{Close, Place};
 use super::grid::{Cell, DefectShape, Gaps, Grid, defect_shape};
 use super::planner::{
-    CollocationOptions, CollocationPlan, LARGEST_RATE, PlannedCell, cell_points, first_points,
-    halves,
+    CollocationOptions, CollocationPlan, LARGEST_RATE, PlannedCell, StartErrors, cell_points,
+    first_points, halves,
 };
 use super::regular::Solutions;
 use super::repeats::{ErrorGrowth, REPEAT_CHECKS, Repeat, ValueTest, compare, more_points};
 use super::solver::{
-    Carried, Check, Jump, LARGEST_OPEN, Layout, Origin, PROBE_SEED, PROBES, Probes, Problem,
-    Solution, Work, first_probes, ratio, solve, weight, worse,
+    Carried, Check, Jump, LARGEST_OPEN, Layout, Origin, PROBE_FACTOR, PROBE_SEED, PROBES, Probes,
+    Problem, Solution, Work, first_probes, ratio, solve, weight, worse,
 };
 use super::{ConnectionSource, LaneBoundary, LineConnection, SampleValues, parallel};
 use crate::{Error, Result, RunContext};
@@ -84,6 +84,12 @@ pub enum Shortfall {
     /// functions, or state that there is none with
     /// [`super::CollocationOptions::nothing_nearer`].
     ClosePoles,
+    /// The errors are below the target, but on the way they fall, or fall and grow again, by more
+    /// than binary64 numbers show, see [`ErrorGrowth::BeyondBinary64`]: raise `max_cells`, or divide
+    /// the way if the points are stored. If this does not help, only another way does, or start
+    /// values with errors of their own behind the fall. More digits do not help, and a repeat that
+    /// agrees changes nothing.
+    UntestedGrowth,
     /// The values changed in a repeat with more points, or it failed, see
     /// [`ValueTest::NotSettled`] and [`ValueTest::RepeatFailed`]: more `reserve_digits`, the
     /// matrix as rational functions or another way can help.
@@ -158,8 +164,14 @@ pub struct CollocationReport {
     /// Errors from the defect at the points of the check, from the samples, from
     /// the rounding and from earlier cells.
     pub defect: Vec<f64>,
-    /// Errors from those of the start values.
+    /// Errors from those of the start values. The tests of the errors look at the sum of all
+    /// three: where this part is below a tenth of the sum it can be made of rounding, and `growth`
+    /// and `start_digits` with it.
     pub inherited: Vec<f64>,
+    /// How the errors of the start values were carried: [`StartErrors::SumOfModuli`] also if
+    /// the options say `Estimated` and there are at most 64 functions. An estimate can be too
+    /// small if these errors have a common cause.
+    pub start_errors: StartErrors,
     /// How much the equations enlarge errors of the start: `inherited` over the
     /// largest relative error of a start value; empty for exact start values.
     pub growth: Vec<f64>,
@@ -200,19 +212,26 @@ pub struct CollocationReport {
     /// Seed of the pseudo-random weights of the error estimate. It is fixed: every
     /// transport uses the same weights.
     pub probe_seed: u64,
-    /// Whether the sum of the three errors of every function is below the
-    /// target. It is false as well if nobody knows whether a singular point lies between the
-    /// points, see `close_poles`, or if a repeat did not settle the values, see
-    /// `value_test`. The errors
-    /// are estimates, so this is no proof. An error of the start values
-    /// that is larger than stated and that the equations allow stays invisible, and so
-    /// does a close pair of poles if `close_poles` says that a statement was not true.
+    /// Whether the **estimate** of the errors, the sum of the three for every function, is below
+    /// the target. This is no bound and no certificate, and it does not say that the estimate is
+    /// right, see `error_growth`. It is false as well if nobody knows whether a singular point lies
+    /// between the points, see `close_poles`, if `error_growth` is not [`ErrorGrowth::Tested`],
+    /// whatever the source is, or if a repeat did not settle the values, see `value_test`. An error
+    /// of the start values that is larger than stated and that the equations allow stays
+    /// invisible, and so does a close pair of poles if `close_poles` says that a statement was not
+    /// true.
     pub target_met: bool,
-    /// Whether the growth of the equations between the points was tested. The stated errors
-    /// belong to the values, provided the points resolve the true solution.
+    /// Whether the growth of the equations between the points was tested, by an estimate. The
+    /// stated errors belong to the values, provided the points resolve the true solution. They can
+    /// be wrong by any factor after [`ErrorGrowth::BeyondBinary64`], and `target_met` is false then.
+    /// **After [`ErrorGrowth::Tested`] they can still be too large by many orders of magnitude**:
+    /// where functions fall and rise in a mixture, the estimate of what the transport adds itself
+    /// was up to 1e42 times the true change. None was found that is too small by more than a tenth,
+    /// which proves nothing.
     pub error_growth: ErrorGrowth,
-    /// Whether the values were tested by a repeat with more points. The values and their
-    /// errors are always those of the first transport.
+    /// Whether the values agree with those of a repeat with more points, which is no proof
+    /// that they are right. The values and their errors are always those of the first
+    /// transport.
     pub value_test: ValueTest,
     /// What helps if the target was missed.
     pub shortfall: Option<Shortfall>,
@@ -221,7 +240,8 @@ pub struct CollocationReport {
 /// The result of [`transport`].
 #[derive(Clone, Debug)]
 pub struct LaneTransport {
-    /// The values at the target, with estimates of their absolute errors.
+    /// The values at the target, with estimates of their absolute errors: no bounds, and they can
+    /// be too large by many orders of magnitude, see [`CollocationReport::error_growth`].
     pub boundary: LaneBoundary,
     /// The solution on the whole way.
     pub solution: LineSolution,
@@ -326,25 +346,12 @@ impl SolvedCell {
 }
 
 impl Solved {
-    /// Whether binary64 numbers show how errors grow from every node to the end. Next to a zero
-    /// at which all solutions are regular some of them are small, and nothing hides there.
-    fn shows_growth(&self) -> bool {
-        let SolvedCell {
-            cell, nodes, lanes, ..
-        } = &self.cell;
-        let width = Rational::from(&cell.to - &cell.from).to_f64();
-        lanes.iter().enumerate().all(|(lane, solution)| {
-            solution.open.iter().enumerate().all(|(block, open)| {
-                let mut hidden = nodes.iter().zip(&open.hidden);
-                hidden.all(|(node, hidden)| {
-                    let known = self.regular.iter().filter(|(of, ..)| *of == lane);
-                    let known = known.map(|(_, zero, powers)| {
-                        let near = distance(node, zero).to_f64() / width;
-                        near.min(1.0).powi(powers[block] as i32)
-                    });
-                    *hidden <= 1.0 || *hidden * known.product::<f64>() <= 1.0
-                })
-            })
+    /// Whether binary64 numbers show how errors grow from every node to the end. Without a
+    /// measure for each of the `blocks` nothing is known.
+    fn shows_growth(&self, blocks: usize) -> bool {
+        self.cell.lanes.iter().all(|solution| {
+            let mut hidden = solution.open.iter().flat_map(|open| &open.hidden);
+            solution.open.len() == blocks && hidden.all(|hidden| *hidden <= 1.0)
         })
     }
 }
@@ -400,7 +407,21 @@ impl SolvedCell {
                             * weight(Origin::Tail, number, component, 0, probe);
                     }
                 }
-                StartLane { point, probes }
+                let lost = std::mem::take(&mut lane.lost).map(|lost| {
+                    let mut end = vec![0.0; lane.tail.len() * PROBES];
+                    for (place, lost) in lost.chunks(PROBES).enumerate() {
+                        let end = &mut end[place / n * PROBES..][..PROBES];
+                        for (sum, lost) in end.iter_mut().zip(lost) {
+                            *sum += lost * weights[place % n];
+                        }
+                    }
+                    end
+                });
+                StartLane {
+                    point,
+                    probes,
+                    lost,
+                }
             })
             .collect()
     }
@@ -408,7 +429,10 @@ impl SolvedCell {
 
 impl LineSolution {
     /// Values and estimates of their errors, no bounds, at any point `0 <= x <= 1` of
-    /// the line, without another sample of the matrix.
+    /// the line, without another sample of the matrix. The report speaks of the end of the way:
+    /// [`CollocationReport::target_met`] says nothing about a point before it, and
+    /// [`CollocationReport::error_growth`] tests what errors do up to the end of every cell.
+    /// Errors that grow and fall again inside a cell can be stated too small there.
     pub fn at(&self, x: &Rational) -> Result<LaneBoundary> {
         if *x < 0 || *x > 1 {
             return Err(Error::InvalidInput(format!(
@@ -447,6 +471,8 @@ impl LineSolution {
 pub(super) struct StartLane {
     pub(super) point: Point,
     probes: Probes,
+    /// What rounding has taken from the probes, see [`Problem::lost`].
+    lost: Probes,
 }
 
 /// The start of a cell, by lane.
@@ -471,6 +497,9 @@ struct Run<'a> {
     zeros: Option<BTreeMap<(Rational, Rational), usize>>,
     /// The same next to which it has no samples, because its points are stored.
     unseen: Vec<(Rational, Rational)>,
+    /// Whether the growth of errors is measured. Not if nobody says what lies between the points:
+    /// a pole there can look like growth, or hide it.
+    growth_tested: bool,
     /// How many of them had a test of their own.
     tested: usize,
     /// Stored points at which the matrix has a pole.
@@ -1035,7 +1064,6 @@ impl Run<'_> {
                 "the stored points do not reach the end of the way".into(),
             ));
         }
-        let may_split = may_split && self.connection.points().is_none();
         let whole = 10_f64.powi(-(options.digits as i32));
         let target = self.target();
         let mut samples: Vec<SampleValues> = Vec::new();
@@ -1882,6 +1910,7 @@ impl Run<'_> {
                 probes: before
                     .next()
                     .map_or_else(|| none.clone(), |lane| lane.probes),
+                lost: nothing_lost(lane.point.values.len()),
             }
         });
         let start = start.collect::<Vec<_>>();
@@ -2047,6 +2076,7 @@ impl Run<'_> {
                 inherited: &start[lane].point.inherited,
                 earlier: &start[lane].point.defect,
                 probes: &start[lane].probes,
+                lost: &start[lane].lost,
                 jumps: &jumps[lane],
                 carried: self.carried,
                 cell: number,
@@ -2057,7 +2087,7 @@ impl Run<'_> {
                 ),
                 gaps,
                 own_factor: factors[lane],
-                zeros_known: self.zeros.is_some(),
+                growth_tested: self.growth_tested,
                 long: self.long,
                 context: self.context,
             };
@@ -2066,6 +2096,26 @@ impl Run<'_> {
         .into_iter()
         .collect()
     }
+}
+
+/// Nothing that rounding took from the errors of the start.
+fn nothing_lost(dimension: usize) -> Probes {
+    [(); 2].map(|()| vec![0.0; dimension * PROBES])
+}
+
+/// The largest part of the stated errors at the end of a way that can be made of the rounding of
+/// the solutions that carry them, over all functions and lanes.
+fn largest_loss(end: &Start) -> f64 {
+    let lanes = end.iter().flat_map(|StartLane { point, lost, .. }| {
+        let [re, im] = lost;
+        let functions = re.chunks(PROBES).zip(im.chunks(PROBES)).enumerate();
+        functions.map(|(c, (re, im))| {
+            let moduli = re.iter().zip(im).map(|(a, b)| a.hypot(*b));
+            let lost = PROBE_FACTOR * moduli.fold(0.0, worse);
+            ratio(lost, point.inherited[c] + point.defect[c])
+        })
+    });
+    lanes.fold(0.0, worse)
 }
 
 /// Factor on the errors that a cell itself adds in a lane, next to zeros at which all solutions
@@ -2144,7 +2194,14 @@ fn validate(
 ///
 /// The stated errors belong to the values, provided the points resolve the true solution.
 /// [`CollocationReport::error_growth`] says whether the growth of the equations between the
-/// points was tested, and [`CollocationReport::value_test`] whether the values were.
+/// points was tested, by an estimate, and [`CollocationReport::value_test`] whether a repeat
+/// agrees. Neither makes the errors more than estimates: they are no bounds and no certificate,
+/// and where an error matters it has to be tested by itself, by a transport from start values that
+/// are changed by it.
+///
+/// If `start` is the end of another transport, its errors are taken as they are, whether that
+/// one met its target or not: [`CollocationReport::target_met`] speaks of this transport alone,
+/// and on a way in several transports each one has to meet its own target.
 ///
 /// The result is the same, bit by bit, for every number of threads.
 pub fn transport(
@@ -2165,7 +2222,12 @@ pub fn transport(
         if best.report.target_met
             || matches!(
                 best.report.shortfall,
-                Some(Shortfall::Points | Shortfall::ClosePoles | Shortfall::Unsettled)
+                Some(
+                    Shortfall::Points
+                        | Shortfall::ClosePoles
+                        | Shortfall::UntestedGrowth
+                        | Shortfall::Unsettled
+                )
             )
             || !(-1.0..100.0).contains(&missing)
             || known && largest(&best.report.inherited).log10() > -digits
@@ -2215,7 +2277,8 @@ pub fn transport(
 /// Relative decimal digits that the start values need so that their errors alone
 /// stay below the target of `plan`, from a transport to few digits. Small
 /// functions inherit the errors of large ones, which can take ten digits. Costs
-/// about as many samples as five digits need.
+/// about as many samples as five digits need. The number can be too small where
+/// [`CollocationReport::error_growth`] of a transport is not tested.
 pub fn required_start_digits(
     source: &dyn ConnectionSource,
     start: &LaneBoundary,
@@ -2313,6 +2376,25 @@ fn attempt(
     // One more for changes that the inherited errors explain.
     let boundary = if sum { source.dimension() + 1 } else { PROBES };
     let carried = Carried { boundary, sum };
+    let zeros = match connection.points() {
+        Some(_) => None,
+        None => connection.denominator_zeros().map(|zeros| {
+            let mut orders = BTreeMap::new();
+            for zero in zeros {
+                *orders.entry(zero).or_default() += 1;
+            }
+            orders
+        }),
+    };
+    let mut close_poles = match &zeros {
+        Some(_) => ClosePoles::Tested,
+        None if connection.has_denominators() => ClosePoles::ZerosNotFound,
+        None if connection.points().is_some() && connection.denominator_zeros().is_some() => {
+            ClosePoles::Resolved
+        }
+        None if options.nothing_nearer.is_some() => ClosePoles::Stated,
+        None => ClosePoles::NotTested,
+    };
     let mut run = Run {
         plan,
         connection: &*connection,
@@ -2328,40 +2410,23 @@ fn attempt(
             Some(_) => connection.denominator_zeros().unwrap_or_default(),
             None => Vec::new(),
         },
-        zeros: match connection.points() {
-            Some(_) => None,
-            None => connection.denominator_zeros().map(|zeros| {
-                let mut orders = BTreeMap::new();
-                for zero in zeros {
-                    *orders.entry(zero).or_default() += 1;
-                }
-                orders
-            }),
-        },
+        growth_tested: !close_poles.open(),
+        zeros,
         tested: 0,
         left_out: Vec::new(),
         further,
         start_tested: true,
         carried,
     };
-    let mut error_growth = match run.zeros {
-        Some(_) => ErrorGrowth::Tested,
-        None => ErrorGrowth::NotTested,
+    let mut error_growth = match run.growth_tested {
+        true => ErrorGrowth::Tested,
+        false => ErrorGrowth::NotTested,
     };
     if options.require_tested_growth && error_growth != ErrorGrowth::Tested {
         return Err(Error::Unsupported(
-            "the source does not know the zeros of its denominators, so that the growth of the equations between the points cannot be tested, as the options require; give the matrix as rational functions".into(),
+            "the source does not know the zeros of its denominators, so that the growth of the equations between the points cannot be tested, as the options require; give the matrix as rational functions, or state with nothing_nearer that no singular point is near".into(),
         ));
     }
-    let mut close_poles = match &run.zeros {
-        Some(_) => ClosePoles::Tested,
-        None if connection.has_denominators() => ClosePoles::ZerosNotFound,
-        None if connection.points().is_some() && connection.denominator_zeros().is_some() => {
-            ClosePoles::Resolved
-        }
-        None if options.nothing_nearer.is_some() => ClosePoles::Stated,
-        None => ClosePoles::NotTested,
-    };
     run.regular_start()?;
     let begin = || {
         let lanes = start.values.iter().zip(&start.errors);
@@ -2372,6 +2437,7 @@ fn attempt(
                 defect: vec![0.0; errors.len()],
             },
             probes: first_probes(errors, carried),
+            lost: nothing_lost(errors.len()),
         });
         lanes.collect::<Vec<_>>()
     };
@@ -2413,7 +2479,9 @@ fn attempt(
         [second, first]
     };
     while let Some(planned) = waiting.pop() {
-        let may_split = cells.len() + waiting.len() + 2 <= options.max_cells;
+        // Stored points are not divided among cells.
+        let may_split =
+            connection.points().is_none() && cells.len() + waiting.len() + 2 <= options.max_cells;
         match run.cell(cells.len(), &planned, &state, &scales, may_split)? {
             Outcome::Split => waiting.extend(split(&planned.cell)),
             Outcome::Solved(mut solved) => {
@@ -2425,17 +2493,26 @@ fn attempt(
                         .nothing_nearer
                         .is_some_and(|distance| apart <= distance)
                 {
-                    if may_split && connection.points().is_none() {
+                    if may_split {
                         waiting.extend(split(&planned.cell));
                         continue;
                     }
+                    // Then a pole between two points can look like growth, or hide it.
+                    if options.require_tested_growth {
+                        return Err(Error::Unsupported(
+                            "two points are farther apart than the distance that nothing_nearer states, so that the growth of the equations between them cannot be tested, as the options require; allow more cells, or store more points".into(),
+                        ));
+                    }
                     close_poles = ClosePoles::NotTested;
+                    if error_growth == ErrorGrowth::Tested {
+                        error_growth = ErrorGrowth::NotTested;
+                    }
                 }
                 if run.near_zeros(cells.len(), &mut solved, &state, &scales, may_split)? {
                     waiting.extend(split(&planned.cell));
                     continue;
                 }
-                if !solved.shows_growth() {
+                if run.growth_tested && !solved.shows_growth(run.layout.blocks.len()) {
                     // In shorter cells errors fall and grow less.
                     if may_split {
                         waiting.extend(split(&planned.cell));
@@ -2443,7 +2520,7 @@ fn attempt(
                     }
                     if options.require_tested_growth {
                         return Err(Error::Accuracy(format!(
-                            "for x between {:.6e} and {:.6e} errors fall or grow by more than binary64 numbers show, so that their growth cannot be tested, as the options require: allow more cells",
+                            "for x between {:.6e} and {:.6e} errors fall or grow by more than binary64 numbers show, so that their growth cannot be tested, as the options require: allow more cells, or divide the way if the points are stored",
                             planned.cell.from.to_f64(),
                             planned.cell.to.to_f64()
                         )));
@@ -2496,6 +2573,15 @@ fn attempt(
             }
         }
     }
+    // An error can fall below the rounding of others in one cell and grow again in a later one.
+    if error_growth == ErrorGrowth::Tested && !(largest_loss(&state) <= LARGEST_OPEN) {
+        if options.require_tested_growth {
+            return Err(Error::Accuracy(
+                "on the way errors fall below the rounding of binary64 numbers and grow again, so that the stated errors at the end would be made of rounding, and the options require tested ones: choose another way, or divide it and supply values with errors in between".into(),
+            ));
+        }
+        error_growth = ErrorGrowth::BeyondBinary64;
+    }
     let value_test = compare(&state, repeat);
     let last = cells.last().expect("a way has at least one cell");
     let ends = last.at(&last.cell.to);
@@ -2507,6 +2593,10 @@ fn attempt(
         last_coefficients: vec![0.0; dimension],
         defect: vec![0.0; dimension],
         inherited: vec![0.0; dimension],
+        start_errors: match sum {
+            true => StartErrors::SumOfModuli,
+            false => StartErrors::Estimated,
+        },
         growth: Vec::new(),
         start_digits: None,
         lost_digits: f64::from(run.lost_bits) * std::f64::consts::LOG10_2,
@@ -2551,6 +2641,10 @@ fn attempt(
     } else if report.close_poles.open() {
         report.target_met = false;
         report.shortfall = Some(Shortfall::ClosePoles);
+    } else if report.error_growth != ErrorGrowth::Tested {
+        // A repeat compares the values and does not see how errors grow.
+        report.target_met = false;
+        report.shortfall = Some(Shortfall::UntestedGrowth);
     }
     if report.target_met && report.value_test.unsettled() {
         report.target_met = false;

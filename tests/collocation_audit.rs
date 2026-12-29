@@ -1,5 +1,9 @@
 //! Findings of the independent audit of the collocation transport (05ca511d), one test for each.
-//! Public interface only; every test FAILS at 05ca511d and must pass, unchanged, after the repair.
+//! Public interface only; every test FAILS at 05ca511d. After the repair they pass unchanged, except for:
+//! * R1 asks for a refusal with the place now. A stored table cannot take new samples next to the false pole.
+//! * `opt` states `nothing_nearer`. The option became necessary later, and the statement is true for every
+//!   source here that does not state its zeros: their matrices are constant.
+//! A transport may refuse, or state `target_met: false` with errors that cover the truth.
 //! A transport may refuse, or state `target_met: false` with errors that cover the truth.
 #![cfg(feature = "native")]
 use rug::{Complex, Float, Rational, ops::Pow};

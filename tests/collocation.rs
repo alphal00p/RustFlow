@@ -441,7 +441,9 @@ fn too_few_guard_digits_are_replaced() {
 fn a_small_solution_next_to_a_growing_one_needs_long_factors() {
     // y_1' = y_2, y_2' = 1600 y_1 with y_1 = exp(-40 x); the other solution grows
     // by exp(40) = 2e17. Expected: binary64 factors do not suffice, the long ones
-    // do, and the growth is reported.
+    // do, and the growth is reported. In one cell the points do not show how errors grow
+    // between them: no target without the statement `nothing_nearer`, and a refusal with it.
+    // More cells show it.
     let pattern = BlockPattern::new(2, vec![(0, 1), (1, 0)]).unwrap();
     let source = SampleSource::new(
         "decay",
@@ -458,24 +460,38 @@ fn a_small_solution_next_to_a_growing_one_needs_long_factors() {
         Complex::with_val(BITS, -40),
     ]];
     let start = LaneBoundary::supplied(&source, point(0), lanes(1), start, 60);
-    let options = CollocationOptions {
+    let options = |max_cells, nothing_nearer| CollocationOptions {
         guard_digits: 30,
-        max_cells: 1,
+        max_cells,
+        nothing_nearer,
         ..options(20)
     };
-    let result = run(&source, &start, &point(1), &options).unwrap();
-    let report = &result.report;
-    println!("{report:?}");
-    assert!(report.target_met && report.long_blocks > 0);
+    let refused = run(&source, &start, &point(1), &options(1, Some(0.2))).unwrap_err();
     assert!(
-        report
-            .growth
-            .iter()
-            .all(|growth| (1e16..1e20).contains(growth))
+        matches!(&refused, Error::Accuracy(why) if why.contains("how the errors grow")),
+        "{refused}"
     );
-    let exact = Complex::with_val(BITS, Float::with_val(BITS, -40).exp());
-    let error = difference(&result.boundary.values[0][0], &exact);
-    assert!(error <= result.boundary.errors[0][0] && error < 1e-20);
+    for (max_cells, nothing_nearer) in [(1, None), (16, Some(0.2))] {
+        let options = options(max_cells, nothing_nearer);
+        let result = run(&source, &start, &point(1), &options).unwrap();
+        let report = &result.report;
+        println!("{report:?}");
+        let stated = nothing_nearer.is_some();
+        assert_eq!(report.target_met, stated);
+        assert_eq!(report.error_growth == ErrorGrowth::Tested, stated);
+        let shortfall = (!stated).then_some(Shortfall::ClosePoles);
+        assert_eq!(report.shortfall, shortfall);
+        assert!(stated || report.long_blocks > 0);
+        assert!(
+            report
+                .growth
+                .iter()
+                .all(|growth| (1e16..1e20).contains(growth))
+        );
+        let exact = Complex::with_val(BITS, Float::with_val(BITS, -40).exp());
+        let error = difference(&result.boundary.values[0][0], &exact);
+        assert!(error <= result.boundary.errors[0][0] && error < 1e-20);
+    }
 }
 
 #[test]
@@ -543,9 +559,18 @@ fn a_small_true_branch_point_on_the_way_is_refused() {
         let error = run(&source, &start, &point(1), &options).unwrap_err();
         assert!(matches!(error, Error::Accuracy(_)), "{error}");
     }
-    // Below its size there is nothing to see.
-    let result = run(&source, &start, &point(1), &options(8)).unwrap();
-    assert!(result.report.target_met);
+    // Below its size the solution shows nothing. `options` states that no singular point is near,
+    // which is not true here, and the growth of errors shows it. Without the statement there is a
+    // result, and no target.
+    let error = run(&source, &start, &point(1), &options(8)).unwrap_err();
+    assert!(matches!(error, Error::Accuracy(_)), "{error}");
+    let options = CollocationOptions {
+        nothing_nearer: None,
+        ..options(8)
+    };
+    let result = run(&source, &start, &point(1), &options).unwrap();
+    assert!(!result.report.target_met);
+    assert_eq!(result.report.shortfall, Some(Shortfall::ClosePoles));
 }
 
 #[test]

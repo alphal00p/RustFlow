@@ -269,20 +269,29 @@ size.
 
 `CollocationReport::target_met` is false if the estimated error of some function
 is above the target, if nobody has stated that no singular point is next to the way,
+if errors grow by more than the transport can see,
 or if a repeat that was asked for did not settle the values. The values are given
 all the same, with their errors in `LaneBoundary::errors`. `CollocationReport::shortfall`
 tells the reason.
 
 | `shortfall` | Reason | What to do |
 | --- | --- | --- |
-| `StartValues` | The equations enlarge the errors of the start values. More points do not help. | Start values with `start_digits` digits; `required_start_digits` finds this number beforehand with a few samples. Or accept the stated errors. |
+| `StartValues` | The equations enlarge the errors of the start values. More points do not help. | Start values with `start_digits` digits; `required_start_digits` finds this number beforehand with a few samples. Or use the stated errors as estimates, after "What to read before a stated error is used" in `collocation.md`. |
 | `Samples` | Rounding, or errors of the samples. The transport has already repeated itself with longer numbers, which this source follows. | More `guard_digits`. |
 | `Points` | The errors still fell when the points ran out. | More `max_points` or `max_cells`; another way, if a singular point is near. |
 | `ClosePoles` | The errors are below the target, but this source does not know the zeros of its denominators, and nothing was tested between the points. | If you know that no singular point is nearer to the way than some distance, except on the walls, state it with `CollocationOptions::nothing_nearer`, see "Limits". |
+| `UntestedGrowth` | Only with `nothing_nearer`. Errors fall, or fall and grow again, by more than binary64 numbers show, in a cell or below the rounding of others. The stated errors can be wrong by any factor and must not be used. | More `max_cells`. If this does not help, an error falls below the rounding of others: another way. More digits do not help. |
 
 `Shortfall::Unsettled` comes only with the option `repeat`, if a value changes with more
 points or the repeat fails;
-`CollocationReport::value_test` says which.
+`CollocationReport::value_test` says which. Without `nothing_nearer` the shortfall stays
+`ClosePoles` also then, so after a repeat always read `value_test`: `NotSettled` and
+`RepeatFailed` are a reason to doubt the values themselves, and `TestedByRepeat` is no proof that
+they are right. For this source the growth of errors is not tested without `nothing_nearer`, and the values are not without
+`repeat`. For more than 64 functions the start errors are only estimated without
+`StartErrors::SumOfModuli`, unless the start values are exact. So if you know the singular surfaces, state
+`nothing_nearer` and set `repeat`. **The stated errors stay estimates then as well, and can be too large by
+many orders of magnitude**, see "Known to be wrong" in `collocation.md`.
 
 All errors are estimates. If a number matters, compare: a transport with other
 digits, or from another start.
@@ -319,7 +328,8 @@ the choices of the record: two records of one system describe the same functions
   `None`), and `target_met` is false. The option `nothing_nearer` states that no singular
   point is nearer to the way than a distance, in units of its length, except on the walls.
   Then `close_poles` is `Stated`, and `target_met` rests on this statement, which nobody
-  tests. A singular point of the functions that is not among the `walls` and lies in a gap
+  tests. The statement is about the matrix: a false pole of it, where all functions are regular,
+  counts as a singular point too. A singular point of the functions that is not among the `walls` and lies in a gap
   between two points of the transport is not noticed, and the stated errors do not contain what it changes. As a rule
   of thumb, a pair of poles
   `c d / ((x - a)^2 + d^2)` multiplies the solution by `exp(pi c)` and leaves a trace of
@@ -327,11 +337,15 @@ the choices of the record: two records of one system describe the same functions
   about `3e-28` passes. Give every singular surface that you know, also those that
   you believe to be far from the way. If you know none, compare with a transport on
   another way.
-* **The growth of the equations between the points is not tested**, for the same reason:
-  `CollocationReport::error_growth` is `NotTested`. The stated error belongs to the written
+* **Without `nothing_nearer` the growth of the equations between the points is not tested**, for
+  the same reason: `CollocationReport::error_growth` is `NotTested`. The stated error belongs to the written
   value, provided the points resolve the true solution. If the given start values belong to a
   smooth solution and the true ones, within their errors, do not, the stated errors can be too
-  small by any factor. The option `repeat` tests the values with more points, and not this.
+  small by any factor. The same holds for the errors of the transport itself where a solution
+  falls by many orders of magnitude in a cell and rises again. The option `repeat` compares the
+  values with those from more points. It does not test this, and can agree on a wrong value. With
+  `nothing_nearer` the growth is tested between the points, at the price of more samples where a
+  solution falls and rises; next to a zero that the source does not know nothing is tested.
 * The free unknowns must suffice for the derivatives, see below.
 * A relation is found only if the equations contain it. Functions that depend on
   each other by equations that are not given stay in the matrix.

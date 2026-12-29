@@ -28,15 +28,17 @@ const SUMMED_FUNCTIONS: usize = 64;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StartErrors {
     /// [`Self::SumOfModuli`] for up to 64 functions. For more, from twelve solutions with
-    /// pseudo-random weights: cheap, and an estimate. The weights are fixed, so there
-    /// are combinations of errors that all twelve miss, but they have to be looked for.
+    /// pseudo-random weights: cheap, and an estimate. **It can be too small if the errors of
+    /// the start values have a common cause**, so that they add up: 1.64 times was seen for 200
+    /// functions and 1.74 times for 400. No limit is known: the weights are fixed, and there are
+    /// combinations of errors that all twelve miss by any factor.
     #[default]
     Estimated,
     /// The sum of the moduli, from one solution for every function: the largest
     /// error that start values with the stated errors can cause, up to the accuracy
     /// of the solutions in binary64. Behind a zero of a denominator that the points do not
-    /// resolve, their change is an estimate, see `docs/collocation.md`. The memory grows with
-    /// the square of the number of functions.
+    /// resolve, their change is an estimate, see `docs/collocation.md`. **Take this if you use
+    /// the stated errors.** The memory grows with the square of the number of functions.
     SumOfModuli,
 }
 
@@ -69,14 +71,16 @@ pub struct CollocationOptions {
     pub start_errors: StartErrors,
     /// Refuse unless the growth of the equations between the points is tested, see
     /// [`super::ErrorGrowth`]. Only a source that knows the zeros of its denominators allows
-    /// this.
+    /// this, or a statement with `nothing_nearer`.
     pub require_tested_growth: bool,
     /// A statement of the caller about a source that does not know the zeros of its
     /// denominators: the matrix has no singular point nearer to the way than this, in units of
-    /// the length of the way, except on the walls. The transport cannot test it; it divides the
-    /// way until the points are closer to each other, so that they would see everything that is
-    /// farther away. Without it no target counts as met for such a source, since a singular
-    /// point between two points can change the solution by any amount without a trace.
+    /// the length of the way, except on the walls. **A false pole counts as well**, a pole of the
+    /// matrix at which all solutions are regular. The transport cannot test the statement; it
+    /// divides the way until the points are closer to each other, so that they would see
+    /// everything that is farther away, and tests how errors grow between them, see
+    /// [`super::ErrorGrowth`]. Without it no target counts as met for such a source, since a
+    /// singular point between two points can change the solution by any amount without a trace.
     pub nothing_nearer: Option<f64>,
     /// Repeat the transport once, with all points of every cell, those of the test included,
     /// and at least 60 % as many new ones, and compare the values, see [`super::ValueTest`].

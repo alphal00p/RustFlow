@@ -18,24 +18,38 @@ const LARGEST_CHANGE: f64 = 0.1;
 /// the points unseen, and no repeat with more points has to show it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorGrowth {
-    /// The zeros of the denominators are known, and in every cell the points show the growth
-    /// of the errors to a tenth. This is an estimate: for errors that come from other functions
-    /// it uses four sets of pseudo-random errors.
+    /// The zeros of the denominators are known, or the caller has stated with
+    /// [`super::CollocationOptions::nothing_nearer`] that none is near, in every cell the points
+    /// show the growth of the errors to a tenth, and by an estimate no more than a tenth of the
+    /// stated errors at the end is rounding of the solutions that carry them. **This is an
+    /// estimate that was tested on examples, no bound and no certificate. It does not say that the
+    /// stated errors are right: they can be too large by many orders of magnitude.** No case that is
+    /// too small by more than a tenth was found, which is no proof; `docs/collocation.md` has the
+    /// examples and the cases that are known to be wrong.
     Tested,
-    /// The zeros are known, but in a cell errors fall so far, or fall and grow again by so
-    /// much, that binary64 numbers do not show their growth, and the cells could not be made
-    /// shorter.
+    /// The same, but errors fall so far, or fall and grow again by so much, that binary64 numbers
+    /// do not show their growth: in a cell, and the cells could not be made shorter, or below the
+    /// rounding of other errors on the way, where shorter cells do not help. **Do not use the
+    /// stated errors**: they can be too small or too large by any factor, more than 1e11 in tests,
+    /// those of the transport itself included. They can also be right, since the estimate of the
+    /// rounding is mostly too large. `target_met` is false, also if a repeat agrees.
     BeyondBinary64,
-    /// The source does not know the zeros of its denominators.
+    /// Nobody says what lies between the points: the source does not know the zeros of its
+    /// denominators or did not find them, and the caller has not stated that none is near, or
+    /// the points are too far apart for the statement. The growth was not measured, and
+    /// `target_met` is false. What is said about [`Self::BeyondBinary64`] can be true without a
+    /// sign of it.
     NotTested,
 }
 
 impl std::fmt::Display for ErrorGrowth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let tested = match self {
-            Self::Tested => "tested",
+            Self::Tested => "tested, by an estimate",
             Self::BeyondBinary64 => {
-                "not tested, because in a cell errors fall or grow by more than binary64 numbers show"
+                return f.write_str(
+                    "The stated error can be wrong by any factor and must not be used: errors fall or grow by more than binary64 numbers show, so that their growth is not tested. Allow more cells, or divide the way if the points are stored; if this does not help, an error falls below the rounding of others and grows again.",
+                );
             }
             Self::NotTested => "not tested",
         };
@@ -51,7 +65,9 @@ impl std::fmt::Display for ErrorGrowth {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ValueTest {
-    /// No value changed by more than a tenth of its stated error.
+    /// No value changed by more than a tenth of its stated error. This is no proof that the
+    /// values are right: both transports can make the same mistake, and neither sees the errors of
+    /// the start values.
     TestedByRepeat {
         /// Points of the solution in the repeat at which the transport had not seen the matrix,
         /// those of its test included: the least number of all cells. Without such points a
@@ -82,7 +98,7 @@ impl std::fmt::Display for ValueTest {
             Self::TestedByRepeat { new_points } => {
                 return write!(
                     f,
-                    "tested by a repeat with at least {new_points} new points in every cell"
+                    "a repeat with at least {new_points} new points in every cell agrees, no proof"
                 );
             }
             Self::NotSettled => "not settled",

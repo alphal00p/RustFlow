@@ -18,7 +18,9 @@
 //! * [`Wall`]s are the true singular surfaces known to the caller. [`plan`]
 //!   refuses a way that meets one, by an exact test.
 //! * The [`CollocationReport`] states errors as estimates, not as bounds.
-//!   `target_met` is true only if their sum is below the target.
+//!   `target_met` is true only if their sum is below the target and the growth of errors
+//!   between the points was tested, by an estimate as well. `docs/collocation.md` names the cases
+//!   in which the errors are known to be wrong.
 //!
 //! **No check on one line can see a start value that is wrong in a way the
 //! equations allow.** Only a second start or a relation outside the equations can.
@@ -142,8 +144,11 @@ pub struct LaneBoundary {
     pub lanes: LaneSet,
     /// `values[lane][component]`.
     pub values: Vec<Vec<Complex>>,
-    /// Absolute errors of the values: those of the start as supplied, those of a
-    /// transport estimates and no bounds.
+    /// Absolute errors of the values: those of the start as supplied, those of a transport
+    /// **estimates and no bounds**, which can be too large by many orders of magnitude, see
+    /// [`CollocationReport::error_growth`]. A boundary does not say whether the transport that made
+    /// it met its target. The next one takes the errors as they are, so on a way in several
+    /// transports read [`CollocationReport::target_met`] of every one.
     pub errors: Vec<Vec<f64>>,
 }
 

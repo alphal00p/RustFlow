@@ -94,7 +94,15 @@ and for more `StartErrors::SumOfModuli` in the options carries them one by one t
 largest error that start values with the stated errors can cause, up to the accuracy of
 the solutions in binary64 and except next to zeros of denominators close to the way, whose
 changes are estimates, see below. Its cost is one more
-right-hand side for every function. The errors of the cells are always estimated.
+right-hand side for every function. The errors of the cells are always estimated, from the same twelve
+solutions, and can be too small in the same way. A repeat can show that, since its points are new.
+
+**With `Estimated` and more than 64 functions the stated errors can be too small if the errors of the
+start values have a common cause.** With start errors that all add up they were 1.64 times too small
+for 200 functions and 1.74 times for 400; no limit is known, see above. No repeat shows this, since
+both transports start with the same values. **If you use the stated errors, take `SumOfModuli`**: it was
+exact for every number of functions. Its memory grows with the square of the number of functions, so
+it is not the default. `start_errors` in the report says which of the two was used.
 
 **The defect is seen at the points of the check only, and the largest one can lie between them.**
 With one such point one in 6000 random equations had an error above the stated one, with two
@@ -123,9 +131,24 @@ equations between the points was tested:
 
 | `error_growth` | Source | Meaning |
 |---|---|---|
-| `Tested` | `ExplicitSource`; all zeros of the denominators are known | the points show the growth in every cell to a tenth, and the stated errors can be too small by this tenth |
-| `BeyondBinary64` | the same | not tested: in a cell errors fall so far, or fall and grow again by so much, that binary64 numbers do not show their growth, and `max_cells` did not allow shorter cells |
-| `NotTested` | all others | the stated errors hold if the points resolve the true solution; this is taken from the user |
+| `Tested` | `ExplicitSource`, or its samples stored with `TabulatedSource::record`: all zeros of the denominators are known. Every other source with the option `nothing_nearer`, if its statement is true | by an estimate, the points show the growth in every cell to a tenth. **This does not say that the stated errors are right**: they can be too large by many orders of magnitude, see "Known to be wrong", and too small by up to this tenth for every cell |
+| `BeyondBinary64` | the same | not tested: errors fall so far, or fall and grow again by so much, that binary64 numbers do not show their growth. Either in one cell that could not be made shorter, because `max_cells` did not allow it or the points are stored, or below the rounding of other errors on the way, where shorter cells do not help. **The stated errors can be wrong by any factor and must not be used, and `target_met` is false** |
+| `NotTested` | all others: no zeros are stated or found and there is no statement, or the points are too far apart for it | not measured, and `target_met` is false: the stated errors hold if the points resolve the true solution and errors do not fall and grow again as above; nobody has tested this |
+
+**A target needs growth that is `Tested`, for every source.** The growth is not about the start
+values alone: the errors that the transport makes itself grow in the same way. In four systems made
+for this, with exact start values and one cell, a solution falls to about `1e-22` next to a pair of
+zeros and rises again behind it: the true error was up to 1100 times the stated one. In four others,
+from a source without zeros and with a true statement `nothing_nearer`, it was up to 600 times the
+stated one before the growth was measured there, and two values missed their target. With more
+cells the growth was tested, and the errors were right in these systems. After `BeyondBinary64` `shortfall` is
+`UntestedGrowth`. **The stated errors are not raised**, since nobody knows by how much. A repeat that
+agrees changes nothing: it can agree on a wrong value here, see `value_test` below.
+
+The test takes samples. With `nothing_nearer`, where a solution falls and rises as above, a
+transport took 1052 samples instead of 288. A source without zeros and without the statement pays
+nothing, and has no test: only `repeat` can give a sign of the fault there, and it does not always do
+so.
 
 With `require_tested_growth` a transport that cannot be `Tested` is refused. For the test a
 cell counts as solved only if
@@ -139,12 +162,19 @@ cell counts as solved only if
 
 The test is made in binary64 numbers. They do not show the growth from a point at which a
 solution is below about `1e-160` of its largest value, or, for some tens of points, below about
-`1e-12` if it rises again behind it. Such a cell is divided, unless the fall belongs to a zero at
-which all solutions are regular, see below.
+`1e-12` if it rises again behind it, and an end of a cell that is less than ten times its own
+rounding shows nothing. Such a cell is divided.
 
-This costs samples only where the solution is smoother than its neighbours, mostly next to
+The solutions that carry the errors are made of binary64 numbers too. If two functions are mixed,
+an error can fall below the rounding of another one although neither function is small, and what
+grows again later is rounding. No single cell shows this. So twelve more solutions carry what
+rounding takes from the first ones, `2.2e-16` times the moduli of the terms of the equations at
+every point, and at the end of the way they must stay below a tenth of the stated errors.
+
+The test costs samples only where the solution is smoother than its neighbours, mostly next to
 poles of the matrix that are not declared. A cell whose points do not show the growth is divided
-early, and a way on which this does not help is refused. The test is an estimate; what lies so
+early, and a way on which this does not help is refused. Stored points are not divided among cells:
+more of them can help, or a way in parts, each with its own points. The test is an estimate; what lies so
 close to the way that no point sees it is left to the rule for the zeros below.
 
 `value_test` in the report belongs to the written values only. With the option `repeat` the
@@ -155,14 +185,40 @@ unknowns. The values and errors are always those of the first transport:
 
 | `value_test` | Meaning |
 |---|---|
-| `TestedByRepeat` | no value changed by more than a tenth of its stated error; `new_points` is the least number of new points of a cell |
+| `TestedByRepeat` | no value changed by more than a tenth of its stated error; `new_points` is the least number of new points of a cell. **No proof that the values are right** |
 | `NotSettled` | a value did, and `target_met` is false |
 | `RepeatFailed` | the transport reached its end, but its repeat did not: a pole at a further stored point, or samples or a solution that failed with more points. The reason is given, and `target_met` is false |
 | `TooFewPoints` | the source has stored points, and too few of them for a repeat; `target_met` is the same as without the option |
 | `NotTested` | no repeat was asked for, which is the default |
 
-A repeat says nothing about the growth of errors, and nothing about singular points that the
-points of both transports miss: both make the same mistake there.
+**`target_met` speaks of the end of one transport.** A boundary carries its values and errors, but
+not the report, and the next transport takes the errors as they are: on a way in several transports
+each one has to meet its own target. Values at points inside the way (`LineSolution::at`) have
+errors too, but the growth is tested up to the end of every cell only: errors that grow and fall
+again inside a cell can be stated too small there.
+
+**A repeat can raise a doubt, and cannot remove one.** It says nothing about the growth of errors, and
+nothing about singular points that the points of both transports miss: both make the same mistake
+there. In one system, from a source without zeros and with 64 cells, a solution falls and rises as
+above. The repeat agreed, `error_growth` was `BeyondBinary64`, and the true error was 203 times the
+stated one.
+
+**What to read before a stated error is used.** Each of these can be a reason not to:
+
+* `error_growth` is not `Tested`,
+* `value_test` is not `TestedByRepeat`, which it is only with the option `repeat`,
+* `close_poles` is not `Tested`, `Resolved` or `Stated`,
+* `start_errors` is `Estimated`, and the start values are not exact.
+
+**If none of them holds, the error is still an estimate**, see "Known to be wrong". `target_met` is false
+whenever the start values are not good enough, so for such values with their errors read these four.
+`inherited`, `growth` and `start_digits` speak of the start values alone. They are tested only together
+with the errors of the transport itself: far below these they can be wrong by any factor.
+
+**To get an estimate that was tested,** give the matrix as rational functions, so that its zeros are known, or
+state `nothing_nearer` if you know that no singular point is nearer to the way. Then set `repeat`, and
+`StartErrors::SumOfModuli` for more than 64 functions. A source of which neither is known never has
+one.
 
 If the target is missed at the end although every cell was good by itself, the transport
 is repeated, at most twice, with more digits everywhere: as many as the errors of the cells
@@ -175,6 +231,39 @@ function; for small functions next to large ones factors of `1e8` and more occur
 `required_start_digits` gives the digits that the start values need before the transport
 is made.
 
+### Known to be wrong
+
+**The stated errors are estimates, tested on examples: no bounds and no certificate.** Neither
+`target_met` nor `Tested` nor a settled repeat makes them more. **The stated error of a transported
+value can be too large by many orders of magnitude, with all of them in order.** This happens where
+functions fall and rise next to pairs of zeros: the estimate of the errors that the transport adds
+itself is made of pseudo-random errors at every point, and these grow there far more than the true
+ones do. In nine systems from pseudo-random numbers, with 3 to 6 functions and 1 to 4 pairs, whose
+growth counted as `Tested`, the stated error was right in four and 270 to `5e10` times too large in five;
+in a tenth system it was `1e42` times too large. The values were right, and far better than stated.
+
+No error that is too small by more than a tenth was found with this version: in 76 systems with 3 to
+11 pairs of zeros, in 90 mixtures of two functions, each with three targets and with known zeros or a
+stated distance, in 12 systems made for this, and in the ten above. **This is no proof.** Before the
+last two tests were added, on 29 December 2026, the same kind of system gave errors `1e12` times too
+small, with a repeat that agreed and the target met.
+
+What was found while the tests were made shows which cases are hard:
+
+* a solution that falls next to a pair of zeros and rises again, by more than about `1e12`;
+* the same in a mixture of functions, none of which is small;
+* errors that grow where the value does not show it: 203 and `4e12` times too small, with a repeat that
+  agreed;
+* start errors of many functions with a common cause and `StartErrors::Estimated`: 1.74 times too small.
+
+The tests whose names begin with `known_to_be_wrong` hold the systems that are wrong now and those that
+were. **If an error matters, test it by itself**: transport start values that are changed by their
+errors, and compare the ends.
+
+The tests of the growth refuse sound results too, since their estimate of the rounding is mostly ten to a
+thousand times too large. A true bound needs an equation of comparison for every cell and
+outward rounding, and does not exist here.
+
 ## If the target is missed
 
 The transport adds points, divides the way and repeats itself with more digits before it
@@ -186,6 +275,7 @@ gives up. `shortfall` in the report then says what is left to do:
 | `Points` | the errors still fell when the points ran out | raise `max_points` or `max_cells`, or declare the missing wall |
 | `Samples` | noise of the samples or rounding | raise `guard_digits`; if the supplier does not follow the requested bits, better samples |
 | `ClosePoles` | the errors are small enough, but nobody knows whether a singular point lies between the points, see `close_poles` | if the source states no zeros: give the matrix as rational functions, or state with `nothing_nearer` that there is none. If the zeros were not found: go another way, or choose other functions. More digits do not help |
+| `UntestedGrowth` | the stated errors are small enough, but can be wrong by any factor, see `error_growth` | raise `max_cells`, or divide the way if the points are stored. If this does not help, an error falls below the rounding of others and grows again: another way, or start values with errors of their own behind the fall. More digits do not help, and a repeat that agrees changes nothing |
 | `Unsettled` | the errors are small enough, but a value changed in the repeat, or the repeat failed, see `value_test` | raise `reserve_digits`, or give the matrix as rational functions |
 
 A way on which the polynomials do not converge at all is refused with an error that names
@@ -197,8 +287,9 @@ for, or the options allow too few points or cells.
 * **A start value that is wrong in a way the equations allow.** Such an error is
   another solution, and no check on the line finds it. Use a second start, or a
   relation that is not part of the equations.
-* **Errors of the start values that grow between the points, if the source does not know its
-  denominators.** The report then says `NotTested` in `error_growth`, see above.
+* **Errors that grow between the points, if the source does not know its denominators and the
+  option `nothing_nearer` is not used.** The report then says `NotTested` in `error_growth` and
+  meets no target, see above.
 * **Lanes exchanged everywhere.** Two lanes exchanged in one sample leave a defect.
   Exchanged in all samples, or in the start values together with their labels, they
   do not. Every boundary therefore carries its lane values and the identity of its
@@ -224,18 +315,21 @@ for, or the options allow too few points or cells.
 
   **A singular point between two samples that is not declared is not noticed** in the last
   three cases. **The refusals below do not protect such a source**: they need the zeros. So the
-  errors behind a false pole can be stated too small there as well, without a word.
+  errors behind a false pole can be stated too small there as well, without a word. With `Stated`
+  the growth between the points is tested, but not what happens next to a zero.
 
   If only the statement is missing and the errors are small enough, `target_met` is false with
   the shortfall `ClosePoles`. Then `value_test` can still say `TestedByRepeat`: with the option
-  `repeat` and at least 60 % as many new points no value changed. This is a test of the values and no
-  replacement: it does not see a pole between the points of both runs.
+  `repeat` and at least 60 % as many new points no value changed. This is no proof of the values and no
+  replacement: a repeat does not see a pole between the points of both runs, and it can agree on a
+  wrong value where a solution falls and rises again.
 
   `nothing_nearer` is a statement about the matrix, in units of the length of the way, that
-  only its author can make: from the known singular surfaces, for instance. Walls are
-  excepted, since they are tested exactly. The transport uses it only to divide the way until
-  the points are closer to each other than the distance. If it is not true, the values can be
-  wrong by any factor.
+  only its author can make: from the known singular surfaces, for instance. **A false pole counts
+  as a singular point too**, also if every solution is regular there. Walls are
+  excepted, since they are tested exactly. The transport uses it to divide the way until
+  the points are closer to each other than the distance, and measures how errors grow between
+  them. If it is not true, the values can be wrong by any factor.
 
 `ExplicitSource` gives the zeros of its denominators with their orders. A zero that is farther
 from the way than the points around it are from each other needs no such test: the points show it.

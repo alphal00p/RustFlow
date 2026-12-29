@@ -1045,7 +1045,6 @@ fn random_words() {
 /// Bytes that are changed together with their digest: an error, or a source that
 /// works or refuses, but no panic.
 #[test]
-#[ignore = "a changed length asks for up to 10^18 bytes and aborts the whole process"]
 fn changed_files_with_a_right_digest() {
     let mut sys = cascade(4);
     sys.rows.push(vec![(1, c(3)), (0, c(-3))]);

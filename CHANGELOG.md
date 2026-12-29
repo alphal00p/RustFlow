@@ -68,14 +68,26 @@
   chosen and not derived. `close_poles` in the
   report says whether the zeros were known and tested. No target counts as met if they were not found, or if the source does not
   state them: functions, stored samples without them, an unreduced linear system. For such a source the option
-  `nothing_nearer` states that no singular point is nearer to the way than a distance, and the target rests on it.
+  `nothing_nearer` states that no singular point, a false pole of the matrix included, is nearer to the way than a distance,
+  and the target rests on it.
   Every cell tests the equations at 16 further points (`check_points`). They can miss the largest defect, fewer of them
   more often.
-  The errors of the start values of up to 64 functions are carried one by one. The stated error
-  belongs to the written value, provided the points resolve the true solution: `error_growth` says whether the growth of the
-  equations between the points was tested, which needs a source with known denominators, and `require_tested_growth` refuses
-  otherwise. `value_test` says whether the values were tested by a `repeat` with at least 60 % as many new points, an
-  option that is off by default; no target counts as met if a value changes in the repeat or the repeat fails.
+  The errors of the start values of up to 64 functions are carried one by one, and for more with
+  `StartErrors::SumOfModuli`. The default only estimates them for more, and can be too small if they have a common
+  cause: 1.64 times was seen for 200 functions, and no limit is known. `start_errors` in the report says which was used.
+  The stated error belongs to the written value, provided the points resolve the true solution: `error_growth` says
+  whether the growth of the equations between the points was tested, which needs a source with known denominators or
+  `nothing_nearer`, and `require_tested_growth` refuses otherwise. No target counts as met without this test. If errors
+  fall and grow by more than binary64 numbers show, in a cell or below the rounding of others (`BeyondBinary64`), the
+  stated errors can be wrong by any factor and must not be used. All of
+  them are estimates that were tested on examples, no bounds and no certificate, also with `Tested` and
+  `target_met`: in systems whose functions fall and rise next to pairs of zeros the stated errors were up to 1e42 times
+  too large. `docs/collocation.md` names the systems, and the tests `known_to_be_wrong_…` hold them.
+  The end of a cell counts only if it is ten times its own rounding. This new condition divides cells in some systems
+  whose errors fall far (15 to 32 cells in one test system); values there changed by less than their stated errors.
+  `value_test` says whether the values agree with those of a `repeat` with at least 60
+  % as many new points, an option that is off by default. This is no proof that they are right. No target counts as met
+  if a value changes in the repeat or the repeat fails.
   The other engines are unchanged and do not use it.
 - Complex paths in the algebraic kernel (`docs/complex-paths.md`): `AlgebraicKernel::transport_path` takes points with
   Gaussian rational coordinates. A complex segment is restricted exactly (Gaussian integer polynomials in the segment

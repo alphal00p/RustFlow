@@ -167,7 +167,9 @@ fn a_false_pole_that_mixes_functions_loses_nothing() {
     // (x - 2/5)^k: near the zero of q the matrix is k q'/q ((7, -2), (21, -6)) and mixes both
     // functions, of which none vanishes there. Expected, with an exact start and one of 24
     // digits: met for the first power on the way and for a pair that the points resolve,
-    // refused by name for every higher power, which a pair close to the way always has.
+    // refused by name for every higher power, which a pair close to the way always has. Errors
+    // of the start values fall with q and rise again. For the power 4 at the distance 1/1000 this is
+    // 1.5e-21 of the other solution, far below its rounding: the growth does not count as tested.
     let mut bad = Vec::new();
     for power in 1..=4 {
         for d in [
@@ -187,7 +189,7 @@ fn a_false_pole_that_mixes_functions_loses_nothing() {
                     Box::new(move |x| (x - two_fifths()).pow(2) + ten(2 * d)),
                 ),
             };
-            let grown = Rational::from(value(one()) / value(Rational::new())).pow(power);
+            let grown: Rational = Rational::from(value(one()) / value(Rational::new())).pow(power);
             let entries = [7, -2, 21, -6].map(|c| format!("({c})*{over}"));
             let [a, b, c, e] = entries.each_ref().map(String::as_str);
             let exact = |first: Rational, second: Rational| {
@@ -202,7 +204,33 @@ fn a_false_pole_that_mixes_functions_loses_nothing() {
             for good in [300, 24] {
                 let result = run(&[&[a, b], &[c, e]], &[one(), one()], good, 16);
                 let name = format!("power {power}, distance 10^{d:?}, {good} digits");
-                if d.map_or(power == 1, |d| d >= -3) {
+                if (power, d, good) == (4, Some(-3), 24) {
+                    if let Ok(result) = &result
+                        && (result.report.error_growth != ErrorGrowth::BeyondBinary64
+                            || result.report.target_met)
+                    {
+                        bad.push(format!("{name}: {:?}", result.report));
+                    }
+                    honest(&mut bad, &name, result, &exact);
+                } else if d.map_or(power == 1, |d| d >= -3) {
+                    if let (Ok(result), 24) = (&result, good) {
+                        // The moduli of the rows of S diag(q, 1) S^-1.
+                        let g = grown.to_f64();
+                        let rows = [
+                            (7.0 * g - 6.0).abs() + (2.0 - 2.0 * g).abs(),
+                            (21.0 * g - 21.0).abs() + (7.0 - 6.0 * g).abs(),
+                        ];
+                        for c in 0..2 {
+                            let start = 1e-24 * rows[c] / exact[c].to_f64().abs();
+                            let (stated, own) =
+                                (result.report.inherited[c], result.report.defect[c]);
+                            if (stated - start).abs() > 0.1 * (start + own) {
+                                bad.push(format!(
+                                    "{name}: {stated:.2e} for {start:.2e}, own {own:.1e}"
+                                ));
+                            }
+                        }
+                    }
                     met(&mut bad, &name, result, &exact);
                 } else {
                     by_name(&mut bad, &name, result);
@@ -1373,6 +1401,11 @@ fn with_options(
     transport(source, start, &plan, &RunContext::default())
 }
 
+/// Whether the growth counts as tested.
+fn says_so(report: &CollocationReport) -> bool {
+    report.error_growth == ErrorGrowth::Tested
+}
+
 /// The options of a transport of `y' = y` in one cell of `points` points or a few more, tested at
 /// `check_points` others.
 fn one_cell(points: usize, check_points: usize) -> CollocationOptions {
@@ -1454,7 +1487,8 @@ fn a_repeat_with_new_points_tests_the_values() {
             assert_eq!(report.shortfall, shortfall, "{name}");
             assert_eq!(result.boundary.values, first.boundary.values);
             assert_eq!(result.boundary.errors, first.boundary.errors);
-            assert_eq!(report.error_growth, ErrorGrowth::NotTested);
+            // The statement `nothing_nearer` is enough for this test, whatever the repeat says.
+            assert_eq!(report.error_growth, ErrorGrowth::Tested);
         }
     }
 }
@@ -1569,15 +1603,24 @@ fn a_repeat_that_fails_does_not_settle_the_values() {
 #[test]
 fn growth_that_binary64_numbers_do_not_show_is_not_called_tested() {
     // y' = -450 y falls by 1e-195, and y' = 280 (x - 1/2) y by 1e-15 up to the middle, from where
-    // it rises again. Expected: with one cell the growth is not tested, and refused if the
-    // options require the test; with more of them the way is divided and the growth tested.
+    // it rises again. Expected: with one cell the growth is not tested and no target is met, also
+    // if a repeat agrees, and the transport is refused if the options require the test; with more
+    // cells the way is divided, the growth tested and the target met.
     let mut bad = Vec::new();
     for (name, slope, end) in [("falls", "-450", -450), ("falls and rises", "280*x-140", 0)] {
         let source = explicit(&[matrix(&[&[slope]])], &lanes(&[(1, 101)]));
         let values = vec![vec![Complex::with_val(BITS, 1)]];
         let start = LaneBoundary::supplied(&source, point(0), lanes(&[(1, 101)]), values, 30);
-        for (max_cells, require) in [(1, false), (1, true), (100, false), (100, true)] {
+        let all = [
+            (1, false, false),
+            (1, false, true),
+            (1, true, false),
+            (100, false, false),
+            (100, true, false),
+        ];
+        for (max_cells, require, repeat) in all {
             let options = CollocationOptions {
+                repeat,
                 digits: 16,
                 max_points: 300,
                 max_cells,
@@ -1596,10 +1639,22 @@ fn growth_that_binary64_numbers_do_not_show_is_not_called_tested() {
                 }
             };
             let words = result.report.error_growth.to_string();
-            println!("{name}: {} cells: {words}", result.report.cells);
-            let tested = words.ends_with("between the points: tested.");
-            if tested != (max_cells > 1) || result.report.cells > max_cells {
-                bad.push(format!("{name}, {} cells: {words}", result.report.cells));
+            let report = &result.report;
+            println!(
+                "{name}: {} cells: {words} {}",
+                report.cells, report.value_test
+            );
+            let tested = words.ends_with("between the points: tested, by an estimate.");
+            if tested != (max_cells > 1) || report.cells > max_cells {
+                bad.push(format!("{name}, {} cells: {words}", report.cells));
+            }
+            let shortfall = (!tested).then_some(Shortfall::UntestedGrowth);
+            if report.target_met != tested || report.shortfall != shortfall {
+                let (met, shortfall) = (report.target_met, report.shortfall);
+                bad.push(format!("{name}, repeat {repeat}: met {met}, {shortfall:?}"));
+            }
+            if repeat != matches!(report.value_test, ValueTest::TestedByRepeat { .. }) {
+                bad.push(format!("{name}: {}", report.value_test));
             }
             let exact = Float::with_val(BITS, end).exp();
             honest(&mut bad, name, Ok(result), &[exact]);
@@ -1624,7 +1679,7 @@ fn growth_that_cannot_be_tested_is_refused_on_request() {
     assert!(result.report.target_met);
     let words = result.report.error_growth.to_string();
     assert!(
-        words.ends_with("The growth of the equations between the points: tested."),
+        words.ends_with("The growth of the equations between the points: tested, by an estimate."),
         "{words}"
     );
     let points = at_points(1, &[(0, 0, 1, 0, 0)], one());
@@ -1708,4 +1763,1060 @@ fn a_source_that_does_not_know_its_zeros_meets_no_target_by_itself() {
     assert_eq!(result.report.close_poles, ClosePoles::Resolved);
     assert!(result.report.target_met);
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A pair of zeros `place +- i width` and the power of its square in a solution.
+type Pair = ((i64, i64), (i64, i64), i32);
+
+/// `y1 = F (1 + c (atan((x - b) / d) + atan(b / d))) + m y2` and `y2 = 1`, where `F` is the product
+/// of the powers of `(x - place)^2 + width^2` for some pairs. Next to them `F` is small.
+struct Falling {
+    pairs: Vec<(Rational, Rational, i32)>,
+    /// `b`, `d` and `c`.
+    numbers: [Rational; 3],
+    m: i64,
+}
+
+impl Falling {
+    fn new(pairs: &[Pair], numbers: [(i64, i64); 3], m: i64) -> Self {
+        let pairs = pairs
+            .iter()
+            .map(|&(p, w, power)| (Rational::from(p), Rational::from(w), power));
+        Self {
+            pairs: pairs.collect(),
+            numbers: numbers.map(Rational::from),
+            m,
+        }
+    }
+
+    fn source(&self) -> ExplicitSource {
+        let [b, d, c] = &self.numbers;
+        let square = |p: &Rational, w: &Rational| format!("((x-({p}))^2+({w})^2)");
+        let slope = self
+            .pairs
+            .iter()
+            .map(|(p, w, power)| format!("{}*(x-({p}))/{}", 2 * power, square(p, w)));
+        let slope = slope.collect::<Vec<_>>().join("+");
+        let product = self
+            .pairs
+            .iter()
+            .map(|(p, w, power)| format!("{}^({power})", square(p, w)));
+        let product = product.collect::<Vec<_>>().join("*");
+        let (m, square) = (self.m, square(b, d));
+        let coupling = format!("({c})*({d})*{product}/{square}-{m}*({slope})");
+        let rows: [&[&str]; 2] = [&[&slope, &coupling], &["0", "0"]];
+        explicit(&[matrix(&rows)], &lanes(&[(1, 101)]))
+    }
+
+    fn exact(&self, x: u32) -> [Float; 2] {
+        let away = |p: &Rational| long(&(Rational::from(x) - p));
+        let [b, d, c] = &self.numbers;
+        let factors = self.pairs.iter();
+        let product = factors.fold(long(&one()), |product, (p, w, power)| {
+            product * (away(p).square() + long(w).square()).pow(*power)
+        });
+        let angles = (away(b) / long(d)).atan() + (long(b) / long(d)).atan();
+        [product * (angles * long(c) + 1u32) + self.m, long(&one())]
+    }
+
+    /// Distance of the nearest zero from the way from 0 to 1. All of them lie above or below it.
+    fn nearest(&self) -> f64 {
+        let widths = self.pairs.iter().map(|(_, width, _)| width.to_f64());
+        widths.fold(self.numbers[1].to_f64(), f64::min)
+    }
+
+    /// The transport from 1 to 0 if `back`, otherwise from 0 to 1, with exact start values, and
+    /// the largest true error over the stated one.
+    fn go(
+        &self,
+        source: &dyn ConnectionSource,
+        back: bool,
+        options: &CollocationOptions,
+    ) -> Result<(CollocationReport, f64)> {
+        let (from, to) = if back { (1, 0) } else { (0, 1) };
+        let values = self.exact(from).map(|y| Complex::with_val(BITS, (y, 0)));
+        let (one_lane, values) = (lanes(&[(1, 101)]), vec![values.to_vec()]);
+        let mut start = LaneBoundary::supplied(source, point(from), one_lane, values, 300);
+        start.errors = vec![vec![0.0; 2]];
+        let plan = plan(source, &start, &point(to), options)?;
+        let result = transport(source, &start, &plan, &RunContext::default())?;
+        let ratio = ratio(&result, &self.exact(to));
+        Ok((result.report, ratio))
+    }
+}
+
+/// The same equations from a source that states no zeros.
+fn without_zeros(source: ExplicitSource) -> SampleSource {
+    let line = Line {
+        from: point(0),
+        to: point(1),
+    };
+    let pattern = source.on_line(&line, &lanes(&[(1, 101)]));
+    let pattern = pattern.unwrap().pattern().clone();
+    let sample =
+        move |line: &Line, lanes: &LaneSet, x: &Rational, bits: u32, out: &mut SampleValues| {
+            source.on_line(line, lanes)?.sample(x, bits, out)
+        };
+    SampleSource::new("no zeros", pattern, vec![], sample)
+}
+
+/// Digits, whether the way goes back from 1 to 0, and the numbers of [`Falling`].
+type System = (u32, bool, &'static [Pair], [(i64, i64); 3], i64);
+
+/// A pair of zeros next to which a solution falls to about 1e-22 and rises again behind it.
+const BEHIND_A_PAIR: [System; 4] = [
+    (
+        8,
+        true,
+        &[
+            ((3209, 4096), (43, 125), 1),
+            ((2041209, 2560000), (219, 5000), 8),
+        ],
+        [(2072953, 2560000), (823, 10000), (51, 625000000)],
+        3,
+    ),
+    (
+        8,
+        true,
+        &[
+            ((3203, 4096), (69, 200), 1),
+            ((2040019, 2560000), (47, 1000), 8),
+        ],
+        [(2062291, 2560000), (781, 10000), (661, 10000000000)],
+        3,
+    ),
+    (
+        8,
+        true,
+        &[
+            ((3239, 4096), (101, 250), 1),
+            ((2061239, 2560000), (91, 2000), 8),
+        ],
+        [(2090167, 2560000), (933, 10000), (129, 1000000000)],
+        3,
+    ),
+    (
+        12,
+        false,
+        &[
+            ((937, 4096), (53, 500), 2),
+            ((630937, 2560000), (559, 10000), 6),
+        ],
+        [(624537, 2560000), (109, 2000), (307, 100000000000000000)],
+        0,
+    ),
+];
+
+/// Four pairs next to the way.
+const FOUR_PAIRS: [System; 4] = [
+    (
+        16,
+        true,
+        &[
+            ((473, 2048), (363, 10000), 4),
+            ((317257, 1280000), (533, 10000), 7),
+            ((8167, 8192), (363, 10000), 2),
+            ((3373, 8192), (223, 10000), 2),
+        ],
+        [(36948997, 160000000), (107, 1000), (293, 100000000000)],
+        3,
+    ),
+    (
+        16,
+        true,
+        &[
+            ((951, 4096), (193, 5000), 4),
+            ((127323, 512000), (523, 10000), 7),
+            ((8167, 8192), (193, 5000), 2),
+            ((863, 2048), (29, 1250), 2),
+        ],
+        [(74286539, 320000000), (101, 1000), (27, 10000000000)],
+        3,
+    ),
+    (
+        6,
+        true,
+        &[
+            ((1, 8), (57, 5000), 4),
+            ((605, 2048), (57, 5000), 3),
+            ((47, 64), (133, 10000), 3),
+            ((555, 4096), (77, 5000), 3),
+        ],
+        [(62267, 500000), (237, 10000), (211, 10000000)],
+        0,
+    ),
+    (
+        6,
+        true,
+        &[
+            ((519, 4096), (107, 10000), 4),
+            ((2373, 8192), (107, 10000), 3),
+            ((6085, 8192), (31, 2500), 3),
+            ((583, 4096), (9, 625), 3),
+        ],
+        [(1616819, 12800000), (131, 5000), (171, 10000000)],
+        0,
+    ),
+];
+
+#[test]
+fn errors_that_grow_again_behind_a_resolved_pair_meet_no_target() {
+    // The points resolve all zeros, but the solution falls to about 1e-22 and rises again behind
+    // it, and the errors of the transport itself with it: with one cell the true error was up to
+    // 1100 times the stated one. Expected: no target is met then, with and without a repeat; with
+    // more cells the growth is tested, and the stated error covers the truth. The systems are
+    // those of an independent audit.
+    let mut bad = Vec::new();
+    for (case, (digits, back, pairs, numbers, m)) in BEHIND_A_PAIR.into_iter().enumerate() {
+        let system = Falling::new(pairs, numbers, m);
+        for (max_cells, repeat) in [(1, false), (1, true), (16, false)] {
+            let options = CollocationOptions {
+                digits,
+                max_cells,
+                repeat,
+                ..Default::default()
+            };
+            let name = format!("{case}, at most {max_cells} cells, repeat {repeat}");
+            let (report, ratio) = match system.go(&system.source(), back, &options) {
+                Ok(result) => result,
+                Err(error) => {
+                    bad.push(format!("{name}: {error}"));
+                    continue;
+                }
+            };
+            println!(
+                "{name}: {} cells, true error over stated {ratio:.1e}, {:?}, {}",
+                report.cells, report.error_growth, report.value_test
+            );
+            let expected = if max_cells == 1 {
+                let shortfall = Some(Shortfall::UntestedGrowth);
+                (ErrorGrowth::BeyondBinary64, false, shortfall)
+            } else {
+                (ErrorGrowth::Tested, true, None)
+            };
+            let found = (report.error_growth, report.target_met, report.shortfall);
+            if found != expected || max_cells > 1 && !(ratio <= 1.0) {
+                bad.push(format!("{name}: {found:?}, ratio {ratio:.1e}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn a_stated_distance_does_not_hide_how_the_errors_of_the_transport_grow() {
+    // Four resolved false pairs near the way, a source that does not know them, and a statement
+    // `nothing_nearer` that is true. The solution falls by many orders of magnitude and rises
+    // again. When the growth was not measured, the target counted as met with errors up to 600
+    // times the stated ones, and two values missed it. Expected: refused, no target met, or an
+    // error that covers the truth and growth that was tested. The systems are those of an
+    // independent audit.
+    let mut bad = Vec::new();
+    for (case, (digits, back, pairs, numbers, m)) in FOUR_PAIRS.into_iter().enumerate() {
+        let system = Falling::new(pairs, numbers, m);
+        let options = CollocationOptions {
+            digits,
+            max_cells: 64,
+            nothing_nearer: Some(0.999 * system.nearest()),
+            ..Default::default()
+        };
+        match system.go(&without_zeros(system.source()), back, &options) {
+            Ok((report, ratio)) => {
+                println!(
+                    "{case}: {} cells, {} samples, true error over stated {ratio:.1e}, {:?}, met {}",
+                    report.cells, report.samples, report.error_growth, report.target_met
+                );
+                let tested = report.error_growth == ErrorGrowth::Tested;
+                if report.target_met && !(tested && ratio <= 1.0) {
+                    bad.push(format!("{case}: {ratio:.1e}, {:?}", report.error_growth));
+                }
+            }
+            Err(error) => println!("{case}: {error}"),
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn stored_samples_do_not_hide_how_the_errors_of_the_transport_grow() {
+    // The same eight systems from stored samples that carry the zeros of their source, and from
+    // stored samples without them and with a true statement. The points resolve every zero, so
+    // that `close_poles` is `Resolved` and the target can count as met, but the cells cannot be
+    // divided. Expected: refused, no target met, or an error that covers the truth and growth
+    // that was tested.
+    let mut bad = Vec::new();
+    for (case, (digits, back, pairs, numbers, m)) in
+        BEHIND_A_PAIR.into_iter().chain(FOUR_PAIRS).enumerate()
+    {
+        let system = Falling::new(pairs, numbers, m);
+        let (from, to) = if back { (1, 0) } else { (0, 1) };
+        let line = Line {
+            from: point(from),
+            to: point(to),
+        };
+        let nothing_nearer = Some(0.999 * system.nearest());
+        for (known, max_points) in [(true, 100), (true, 200), (true, 400), (false, 400)] {
+            let options = CollocationOptions {
+                digits,
+                max_points,
+                nothing_nearer: nothing_nearer.filter(|_| !known),
+                ..Default::default()
+            };
+            let name = format!("{case}, zeros known {known}, at most {max_points} points");
+            let formula = system.source();
+            let one_lane = lanes(&[(1, 101)]);
+            let count = max_points + options.check_points;
+            // Chebyshev points of the way without its start.
+            let points = (0..count).map(|k| {
+                let angle = std::f64::consts::PI * f64::from(k as u32) / count as f64;
+                Rational::from(((angle.cos() + 1.0) * 5e8) as i64) / 1_000_000_000
+            });
+            let points = points.collect::<Vec<_>>();
+            let stored = if known {
+                TabulatedSource::record(&formula, &line, &one_lane, points, 512)
+            } else {
+                TabulatedSource::record(&without_zeros(formula), &line, &one_lane, points, 512)
+            };
+            match system.go(&stored.unwrap(), back, &options) {
+                Ok((report, ratio)) => {
+                    println!(
+                        "{name}: {} samples, true error over stated {ratio:.1e}, {:?}, {:?}, met {}",
+                        report.samples, report.close_poles, report.error_growth, report.target_met
+                    );
+                    let tested = report.error_growth == ErrorGrowth::Tested;
+                    if report.target_met && !(tested && ratio <= 1.0) {
+                        bad.push(format!("{name}: {ratio:.1e}, {:?}", report.error_growth));
+                    }
+                }
+                Err(error) => println!("{name}: {error}"),
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn a_repeat_that_agrees_says_nothing_about_a_stated_error() {
+    // Three pairs at which the solution is large, between two pairs at which it is small, from a
+    // source that does not know its zeros. The repeat agrees, and the true error can be 200
+    // times the stated one. Expected: refused, an error that covers the truth, or a report without
+    // tested growth and without a target, with a true statement `nothing_nearer` and without.
+    let peaks = Falling::new(
+        &[
+            ((335, 512), (229, 100_000), 4),
+            ((216_511, 320_000), (141, 2000), 7),
+            ((2637, 8192), (229, 100_000), -2),
+            ((5447, 8192), (21, 12_500), -2),
+            ((395, 1024), (31, 25_000), -2),
+        ],
+        [(5_242_031, 8_000_000), (73, 1250), (127, 10_000_000_000)],
+        0,
+    );
+    let source = without_zeros(peaks.source());
+    let mut bad = Vec::new();
+    for statement in [Some(0.999 * peaks.nearest()), None] {
+        let options = CollocationOptions {
+            digits: 6,
+            max_cells: 64,
+            nothing_nearer: statement,
+            repeat: true,
+            ..Default::default()
+        };
+        let name = format!("nothing nearer than {statement:?}");
+        match peaks.go(&source, false, &options) {
+            Ok((report, ratio)) => {
+                println!(
+                    "{name}: {} samples, true error over stated {ratio:.1e}, {:?}, {:?}, {}",
+                    report.samples, report.close_poles, report.error_growth, report.value_test
+                );
+                if says_so(&report) && !(ratio <= 1.0) {
+                    bad.push(format!("{name}: {ratio:.1e}, {:?}", report.error_growth));
+                }
+                // Nobody has tested anything without the statement.
+                assert!(statement.is_some() || !says_so(&report));
+            }
+            Err(error) => println!("{name}: {error}"),
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn start_errors_that_are_only_estimated_are_named_in_the_report() {
+    // y0' = sum of g_i y_i with g_i = 1 or -1 and constant y_i. Every start value is wrong by its
+    // stated error with the sign of g_i, so that all of them add up. For more than 64 functions
+    // the default estimates the sum from twelve solutions and can state too little, and no
+    // repeat shows that.
+    let mut bad = Vec::new();
+    let mut largest = 0.0_f64;
+    for (dimension, error) in [(64, 1e-8), (200, 1e-8), (200, 0.0)] {
+        for (pattern, option) in (0..4).flat_map(|pattern| {
+            [StartErrors::Estimated, StartErrors::SumOfModuli].map(|option| (pattern, option))
+        }) {
+            let sign = |i: i64| if (i * i + pattern * i) % 7 < 4 { 1 } else { -1 };
+            let entries = (1..dimension).map(|i| (0, i as u32, sign(i), 0, 0));
+            let source = at_points(dimension as usize, &entries.collect::<Vec<_>>(), one());
+            let wrong = |i| Float::with_val(BITS, error) * sign(i) + 1u32;
+            let first = Float::with_val(BITS, error) + 1u32;
+            let values = std::iter::once(first).chain((1..dimension).map(wrong));
+            let values = values.map(|y| Complex::with_val(BITS, (y, 0))).collect();
+            let one_lane = lanes(&[(1, 101)]);
+            let mut start = LaneBoundary::supplied(&source, point(0), one_lane, vec![values], 60);
+            start.errors = vec![vec![error; dimension as usize]];
+            let options = CollocationOptions {
+                start_errors: option,
+                nothing_nearer: Some(0.5),
+                repeat: true,
+                ..Default::default()
+            };
+            let result = with_options(&source, &start, &options).unwrap();
+            let exact = 1 + (1..dimension).map(sign).sum::<i64>();
+            let ratio = ratio(&result, &[Float::with_val(BITS, exact)]);
+            let report = &result.report;
+            let name = format!("{dimension} functions, errors {error:.0e}, {pattern}, {option:?}");
+            println!(
+                "{name}: true error over stated {ratio:.6}, {:?}, {:?}",
+                report.value_test, report.start_errors
+            );
+            let summed = option == StartErrors::SumOfModuli || dimension == 64;
+            let said = report.start_errors == StartErrors::SumOfModuli;
+            if said != summed {
+                bad.push(format!("{name}: {said}"));
+            }
+            if summed && error > 0.0 && !(ratio > 0.999 && ratio < 1.0 + 1e-9) {
+                bad.push(format!("{name}: {ratio}"));
+            }
+            if !summed {
+                largest = largest.max(ratio);
+            }
+        }
+    }
+    assert!(
+        largest > 1.0,
+        "the estimate is large enough everywhere: {largest}"
+    );
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn a_stated_error_with_tested_growth_covers_start_errors_that_grow() {
+    // The constant solution of `errors_grow_although_the_solution_is_constant` with errors of
+    // 1e-25 of both start values. They can become (2 G - 1) 1e-25, and a repeat agrees whether
+    // the points show this growth or not. Expected: refused, a stated error of this size, or a
+    // report without tested growth. The solutions that carry the start errors are as
+    // accurate as the points make them, so that the stated error can come out short by a trace,
+    // 1.00004 times here.
+    let mut bad = Vec::new();
+    let mut tested = 0;
+    for below in [3, 10, 100] {
+        let d = Rational::from((1, below));
+        let [plus, minus] = growing(10, &d);
+        let growth = (angle(&two_fifths(), &d) * 10u32).exp().to_f64();
+        let largest = (2.0 * growth - 1.0) * 1e-25;
+        let known = explicit(
+            &[matrix(&[&[&plus, &minus], &["0", "0"]])],
+            &lanes(&[(1, 101)]),
+        );
+        let unknown = without_zeros(known.clone());
+        let near = Some(0.999 / f64::from(below));
+        let sources: [(&str, &dyn ConnectionSource, _); 3] = [
+            ("zeros known", &known, None),
+            ("distance stated", &unknown, near),
+            ("nothing stated", &unknown, None),
+        ];
+        for ((what, source, nothing_nearer), digits, max_cells) in sources
+            .into_iter()
+            .flat_map(|source| [(20, 1), (20, 64), (28, 64)].map(|(a, b)| (source, a, b)))
+        {
+            let values = vec![vec![Complex::with_val(BITS, 1); 2]];
+            let one_lane = lanes(&[(1, 101)]);
+            let mut start = LaneBoundary::supplied(source, point(0), one_lane, values, 25);
+            start.errors = vec![vec![1e-25; 2]];
+            let options = CollocationOptions {
+                digits,
+                max_cells,
+                nothing_nearer,
+                repeat: true,
+                ..Default::default()
+            };
+            let name = format!("d {d}, {what}, {digits} digits, at most {max_cells} cells");
+            match with_options(source, &start, &options) {
+                Ok(result) => {
+                    let stated = result.boundary.errors[0][0].to_f64();
+                    let report = result.report;
+                    println!(
+                        "{name}: {largest:.2e}, over the stated error {:.9}, {:?}, {}",
+                        largest / stated,
+                        report.error_growth,
+                        report.value_test
+                    );
+                    tested += usize::from(says_so(&report));
+                    if says_so(&report) && !(stated * 1.001 >= largest) {
+                        bad.push(format!("{name}: stated {stated:.2e} for {largest:.2e}"));
+                    }
+                }
+                Err(error) => println!("{name}: {error}"),
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert!(tested >= 6, "{tested} results with tested growth");
+}
+
+/// Start value, its error, and the pairs of zeros of a [`Falling`] without a coupling.
+type Hollows = (f64, f64, &'static [Pair]);
+
+/// The solution and its error fall next to every pair, by up to 1e-55, and rise again behind it.
+const FALL_AND_RISE: [Hollows; 6] = [
+    (1e-30, 1e-45, &[((999, 1994), (1, 100), 12)]),
+    (0.0, 1e-30, &[((999, 1994), (1, 200), 12)]),
+    (1.0, 1e-15, &[((999, 1994), (1, 200), 8)]),
+    (
+        0.0,
+        1e-30,
+        &[
+            ((3639, 20000), (15479, 1000000), 11),
+            ((431, 1000), (1849, 200000), 10),
+            ((66973, 100000), (5063, 500000), 9),
+            ((17501, 20000), (6129, 500000), 11),
+        ],
+    ),
+    (
+        0.0,
+        1e-30,
+        &[
+            ((1731, 25000), (1691, 250000), 9),
+            ((23369, 100000), (121, 20000), 8),
+            ((8861, 25000), (121, 20000), 9),
+            ((5021, 10000), (121, 20000), 8),
+            ((30893, 50000), (5609, 1000000), 9),
+            ((41663, 50000), (6201, 1000000), 9),
+            ((95203, 100000), (121, 20000), 9),
+        ],
+    ),
+    (1.0, 1e-15, &[((1, 2), (1, 5), 2)]),
+];
+
+#[test]
+fn start_errors_that_fall_and_rise_again_are_stated_right_or_not_called_tested() {
+    // Next to a known zero the error of a start value can fall by more than binary64 numbers
+    // show and rise again. A transport that has seen the fall only in part states an error that
+    // is wrong by any factor, too small or too large, and a repeat agrees. Expected: such an
+    // error is not called tested, with and without known zeros.
+    let mut bad = Vec::new();
+    let mut tested = 0;
+    for (number, (value, error, pairs)) in FALL_AND_RISE.into_iter().enumerate() {
+        let system = Falling::new(pairs, [(0, 1), (1, 1), (0, 1)], 0);
+        let ([from, _], [to, _]) = (system.exact(0), system.exact(1));
+        let expected = (to / from * error).to_f64();
+        let known = system.source();
+        let unknown = without_zeros(known.clone());
+        let near = Some(0.999 * system.nearest());
+        let sources: [(&str, &dyn ConnectionSource, _); 2] = [
+            ("zeros known", &known, None),
+            ("distance stated", &unknown, near),
+        ];
+        for ((what, source, nothing_nearer), max_cells) in sources
+            .into_iter()
+            .flat_map(|source| [1, 8, 64].map(|cells| (source, cells)))
+        {
+            let values = [value, 1.0].map(|y| Complex::with_val(BITS, (y, 0)));
+            let one_lane = lanes(&[(1, 101)]);
+            let mut start =
+                LaneBoundary::supplied(source, point(0), one_lane, vec![values.to_vec()], 300);
+            start.errors = vec![vec![error, 0.0]];
+            let options = CollocationOptions {
+                digits: 20,
+                max_cells,
+                nothing_nearer,
+                repeat: true,
+                ..Default::default()
+            };
+            let name = format!("{number}, {what}, at most {max_cells} cells");
+            match with_options(source, &start, &options) {
+                Ok(result) => {
+                    let ratio = expected / result.boundary.errors[0][0].to_f64();
+                    let report = result.report;
+                    println!(
+                        "{name}: true error over stated {ratio:.4e}, {:?}, {:?}, {}, {} cells",
+                        report.error_growth, report.value_test, report.target_met, report.cells
+                    );
+                    tested += usize::from(says_so(&report));
+                    let claimed = says_so(&report) || report.target_met;
+                    // The errors that the transport adds itself may make the sum larger.
+                    let small = report.defect[0] < 0.1 * report.inherited[0];
+                    if claimed && !(ratio < 1.001 && (ratio > 0.5 || !small)) {
+                        bad.push(format!("{name}: {ratio:.2e}"));
+                    }
+                }
+                Err(error) => println!("{name}: {error}"),
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert!(tested >= 6, "{tested} results with tested growth");
+}
+
+/// `y' = a/2 (1 1; 1 1) y` with `a = 2 p (x - c) / ((x - c)^2 + w^2)`: next to the pair of zeros the
+/// sum of both functions falls by `(w / c)^2p` and rises again, and their difference is constant.
+struct Mixture {
+    zero: (Rational, Rational),
+    power: i32,
+}
+
+impl Mixture {
+    fn new((place, width, power): Pair) -> Self {
+        Self {
+            zero: (Rational::from(place), Rational::from(width)),
+            power,
+        }
+    }
+
+    fn source(&self) -> ExplicitSource {
+        let ((c, w), p) = (&self.zero, self.power);
+        let half = format!("{p}*(x-({c}))/((x-({c}))^2+({w})^2)");
+        explicit(
+            &[matrix(&[&[&half, &half], &[&half, &half]])],
+            &lanes(&[(1, 101)]),
+        )
+    }
+
+    /// The factor on the sum from 0 to 1.
+    fn growth(&self) -> Float {
+        let (c, w) = &self.zero;
+        let square = |x: u32| long(&(Rational::from(x) - c)).square() + long(w).square();
+        (square(1) / square(0)).pow(self.power)
+    }
+}
+
+#[test]
+fn an_error_that_falls_below_another_one_in_a_mixture_is_not_called_tested() {
+    // The error of the sum falls below the rounding of that of the difference, and both functions
+    // contain both, so that none of them is small. What rises again is rounding. Every cell is
+    // right by itself, and a repeat agrees. The pairs are place, width and power; the second group
+    // is one of the first with small start errors, where the errors of the transport itself count.
+    let constant = [
+        ((499, 997), (1, 20), 2),
+        ((499, 997), (1, 8), 6),
+        ((499, 997), (1, 20), 6),
+        ((499, 997), (1, 50), 6),
+        ((499, 997), (1, 50), 8),
+        ((499, 997), (1, 100), 12),
+    ];
+    let both = [
+        ((999, 1994), (1, 100), 12),
+        ((999, 1994), (1, 200), 12),
+        ((999, 1994), (1, 200), 8),
+        ((1, 2), (1, 100), 6),
+        ((2, 5), (1, 100), 5),
+        ((1, 2), (1, 20), 8),
+    ];
+    let systems = constant.map(|pair| (pair, [1, -1], 1e-12));
+    let systems = systems
+        .into_iter()
+        .chain(both.map(|pair| (pair, [0, 1], 1e-30)));
+    let (mut bad, mut claims) = (Vec::new(), 0);
+    for (pair, values, error) in systems {
+        let system = Mixture::new(pair);
+        let growth = system.growth();
+        // The true changes of both functions for an error of the first one.
+        let changes =
+            [1, -1].map(|sign| Float::with_val(BITS, &growth + sign).to_f64().abs() / 2.0 * error);
+        let (sum, difference) = (values[0] + values[1], values[0] - values[1]);
+        let exact = [1, -1].map(|sign| (growth.clone() * sum + sign * difference) / 2u32);
+        let known = system.source();
+        let unknown = without_zeros(known.clone());
+        let near = Some(0.999 * system.zero.1.to_f64());
+        let sources: [(&str, &dyn ConnectionSource, _); 2] = [
+            ("zeros known", &known, None),
+            ("distance stated", &unknown, near),
+        ];
+        for (what, source, nothing_nearer) in sources {
+            let values = values.map(|y| Complex::with_val(BITS, (y, 0)));
+            let one_lane = lanes(&[(1, 101)]);
+            let mut start =
+                LaneBoundary::supplied(source, point(0), one_lane, vec![values.to_vec()], 300);
+            start.errors = vec![vec![error, 0.0]];
+            let options = CollocationOptions {
+                digits: 20,
+                max_cells: 64,
+                nothing_nearer,
+                repeat: true,
+                ..Default::default()
+            };
+            let result = match with_options(source, &start, &options) {
+                Ok(result) => result,
+                Err(Error::Accuracy(why) | Error::Unsupported(why)) => {
+                    println!("{pair:?}, {what}: refused: {why}");
+                    continue;
+                }
+                Err(error) => panic!("{pair:?}, {what}: {error}"),
+            };
+            let report = &result.report;
+            let claimed = says_so(report) || report.target_met;
+            claims += usize::from(claimed);
+            for c in 0..2 {
+                let stated = result.boundary.errors[0][c];
+                let off = Float::with_val(BITS, result.boundary.values[0][c].real() - &exact[c]);
+                let off = off.to_f64().abs();
+                // Next to the errors of the transport itself that of the start does not count.
+                let own =
+                    report.defect[c] + report.last_coefficients[c] > 0.01 * report.inherited[c];
+                let right =
+                    off + changes[c] <= 1.01 * stated && (own || stated <= 1.1 * changes[c]);
+                println!(
+                    "{pair:?}, {what}: true change {:.3e}, value off by {off:.1e}, stated {stated:.3e}, {}, {} cells",
+                    changes[c],
+                    report.error_growth == ErrorGrowth::Tested,
+                    report.cells
+                );
+                if claimed && !right {
+                    bad.push(format!("{pair:?}, {what}: function {c}"));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert!(claims >= 6, "{claims} claims");
+}
+
+#[test]
+fn a_stated_distance_does_not_hide_how_start_errors_grow() {
+    // The constant solution of `errors_grow_although_the_solution_is_constant` from a source that
+    // does not know its zeros, with a true statement `nothing_nearer`. Expected: the target is
+    // met only with an error of at least that of one wrong start value.
+    let mut bad = Vec::new();
+    for below in [10, 30, 100] {
+        for c in [1, 3, 10] {
+            let d = Rational::from((1, below));
+            let [plus, minus] = growing(c, &d);
+            let one_lane = lanes(&[(1, 101)]);
+            let source = explicit(&[matrix(&[&[&plus, &minus], &["0", "0"]])], &one_lane);
+            let source = without_zeros(source);
+            let values = vec![vec![Complex::with_val(BITS, 1); 2]];
+            let start = LaneBoundary::supplied(&source, point(0), one_lane, values, 40);
+            let options = CollocationOptions {
+                digits: 16,
+                max_cells: 64,
+                nothing_nearer: Some(0.999 / f64::from(below)),
+                ..Default::default()
+            };
+            let name = format!("d {d}, c {c}");
+            match with_options(&source, &start, &options) {
+                Ok(result) => {
+                    let growth = (angle(&two_fifths(), &d) * c).exp().to_f64();
+                    let stated = result.boundary.errors[0][0].to_f64();
+                    let report = result.report;
+                    println!(
+                        "{name}: stated {stated:.1e} for {:.1e}, {:?}, met {}, {} samples",
+                        growth * 1e-40,
+                        report.error_growth,
+                        report.target_met,
+                        report.samples
+                    );
+                    if report.target_met && !(stated >= growth * 1e-40) {
+                        bad.push(format!("{name}: stated {stated:.1e}, growth {growth:.1e}"));
+                    }
+                }
+                Err(error) => println!("{name}: {error}"),
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// `y = P z` with `z_k' = a_k z_k`, where `a_k` is the sum of `2 p (x - c) / ((x - c)^2 + w^2)` over
+/// pairs of zeros: every mode falls or grows next to a pair by itself, and every function contains
+/// all of them.
+struct Mixed {
+    pairs: Vec<(Rational, Rational)>,
+    /// By mode and pair.
+    powers: Vec<Vec<i32>>,
+    modes: Vec<Vec<Rational>>,
+    inverse: Vec<Vec<Rational>>,
+    start: Vec<Rational>,
+    errors: Vec<f64>,
+}
+
+impl Mixed {
+    /// Two functions, their sum and their difference, of which only the sum changes; an error of
+    /// 1e-30 of the first function.
+    fn sum(place: (i64, i64), width: (i64, i64), power: i32) -> Self {
+        let half = Rational::from((1, 2));
+        let row = |second: i32| vec![Rational::from(1), Rational::from(second)];
+        let halves = |second: i32| vec![half.clone(), Rational::from(&half * second)];
+        Self {
+            pairs: vec![(Rational::from(place), Rational::from(width))],
+            powers: vec![vec![power], vec![0]],
+            modes: vec![row(1), row(-1)],
+            inverse: vec![halves(1), halves(-1)],
+            start: vec![Rational::new(), one()],
+            errors: vec![1e-30, 0.0],
+        }
+    }
+
+    /// One function with one pair of the power 12, the start value 1e-30 and its error 1e-45, next
+    /// to a constant one that it does not reach. The error is a product because its last bit
+    /// decided what was stated when that was made of rounding.
+    fn alone(below: i32) -> Self {
+        let unit = vec![vec![one(), Rational::new()], vec![Rational::new(), one()]];
+        Self {
+            pairs: vec![(Rational::from((999, 1994)), Rational::from((1, below)))],
+            powers: vec![vec![12], vec![0]],
+            modes: unit.clone(),
+            inverse: unit,
+            start: vec![ten(-30), one()],
+            errors: vec![1e-30 * 1e-15, 0.0],
+        }
+    }
+
+    /// Three to six functions and one to four pairs from pseudo-random numbers, with powers up to
+    /// `most` and the widths `1/wide.0` to `1/wide.1`; the errors are 1e-18 to 1e-12 or 0.
+    fn random(seed: u64, most: i64, wide: (i64, i64)) -> Self {
+        let mut state = seed.wrapping_mul(1_000_003);
+        let mut to = |low: i64, high: i64| {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            low + ((z ^ (z >> 31)) % (high - low + 1) as u64) as i64
+        };
+        let (n, count, kind) = (to(3, 6) as usize, to(1, 4), to(0, 2));
+        let places =
+            (0..count).map(|_| Rational::from((to(80, 920), 1000)) + Rational::from((1, 7919)));
+        let mut places = places.collect::<Vec<_>>();
+        places.sort();
+        let widths = (0..count).map(|_| Rational::from((1, to(wide.0, wide.1))));
+        let pairs = places.into_iter().zip(widths.collect::<Vec<_>>());
+        let pairs = pairs.collect::<Vec<_>>();
+        // The first mode is constant.
+        let mut powers = vec![vec![0; pairs.len()]; n];
+        for power in powers[1..].iter_mut().flatten() {
+            let size = to(0, most) as i32;
+            *power = if to(0, 3) == 0 { -size / 2 } else { size };
+        }
+        let (modes, inverse) = loop {
+            let mut row = || {
+                (0..n)
+                    .map(|_| Rational::from((to(-4, 4), to(1, 3))))
+                    .collect()
+            };
+            let modes = (0..n).map(|_| row()).collect::<Vec<Vec<_>>>();
+            if let Some(inverse) = inverted(&modes) {
+                break (modes, inverse);
+            }
+        };
+        let start = match kind {
+            0 => (0..n).map(|_| Rational::from((to(-9, 9), 7))).collect(),
+            1 => modes.iter().map(|row| row[0].clone()).collect(),
+            _ => {
+                let first = to(0, n as i64 - 1) as usize;
+                (0..n)
+                    .map(|i| Rational::from(u8::from(i == first)))
+                    .collect()
+            }
+        };
+        let errors = (0..n).map(|_| match to(0, 4) {
+            0 => 0.0,
+            _ => 1e-12 * 10_f64.powi(-to(0, 6) as i32),
+        });
+        let errors = errors.collect();
+        Self {
+            pairs,
+            powers,
+            modes,
+            inverse,
+            start,
+            errors,
+        }
+    }
+
+    fn source(&self) -> ExplicitSource {
+        let n = self.start.len();
+        let mode = |powers: &Vec<i32>| {
+            let terms = powers.iter().zip(&self.pairs).filter(|(p, _)| **p != 0);
+            let terms =
+                terms.map(|(p, (c, w))| format!("+2*({p})*(x-({c}))/((x-({c}))^2+({w})^2)"));
+            format!("0{}", terms.collect::<String>())
+        };
+        let modes = self.powers.iter().map(mode).collect::<Vec<_>>();
+        let entry = |i: usize, j: usize| {
+            let terms = modes.iter().enumerate().map(|(k, mode)| {
+                let factor = Rational::from(&self.modes[i][k] * &self.inverse[k][j]);
+                format!("+({factor})*({mode})")
+            });
+            format!("0{}", terms.collect::<String>())
+        };
+        let rows = (0..n).map(|i| (0..n).map(|j| entry(i, j)).collect());
+        explicit(&[rows.collect()], &lanes(&[(1, 101)]))
+    }
+
+    /// The values at 1, and how much the errors of the start values can change them.
+    fn exact(&self) -> (Vec<Rational>, Vec<f64>) {
+        let n = self.start.len();
+        let size = |x: Rational, w: &Rational| x.square() + Rational::from(w * w);
+        let growth = self.powers.iter().map(|powers| {
+            let terms = powers.iter().zip(&self.pairs).map(|(p, (c, w))| {
+                Rational::from(size(Rational::from(1 - c), w) / size(c.clone(), w)).pow(*p)
+            });
+            terms.fold(one(), |product, term: Rational| product * term)
+        });
+        let growth = growth.collect::<Vec<_>>();
+        let through = |i: usize, j: usize| {
+            let terms = growth.iter().enumerate().map(|(k, growth)| {
+                Rational::from(&self.modes[i][k] * &self.inverse[k][j]) * growth
+            });
+            terms.fold(Rational::new(), |sum, term| sum + term)
+        };
+        let value = |i: usize| {
+            let terms = self
+                .start
+                .iter()
+                .enumerate()
+                .map(|(j, y)| through(i, j) * y);
+            terms.fold(Rational::new(), |sum, term| sum + term)
+        };
+        let change = |i: usize| {
+            let terms = self.errors.iter().enumerate();
+            terms
+                .map(|(j, e)| long(&through(i, j)).abs().to_f64() * e)
+                .sum()
+        };
+        ((0..n).map(value).collect(), (0..n).map(change).collect())
+    }
+}
+
+/// The inverse of a square matrix.
+fn inverted(matrix: &[Vec<Rational>]) -> Option<Vec<Vec<Rational>>> {
+    let n = matrix.len();
+    let unit = |i: usize| (0..n).map(move |j| Rational::from(u8::from(i == j)));
+    let rows = matrix.iter().enumerate();
+    let rows = rows.map(|(i, row)| row.iter().cloned().chain(unit(i)).collect::<Vec<_>>());
+    let mut rows = rows.collect::<Vec<_>>();
+    for i in 0..n {
+        let pivot = (i..n).find(|&k| rows[k][i] != 0)?;
+        rows.swap(i, pivot);
+        let factor = rows[i][i].clone();
+        rows[i].iter_mut().for_each(|x| *x /= &factor);
+        let line = rows[i].clone();
+        for (k, row) in rows.iter_mut().enumerate().filter(|(k, _)| *k != i) {
+            let factor = row[i].clone();
+            debug_assert!(k != i);
+            for (x, y) in row.iter_mut().zip(&line) {
+                *x -= Rational::from(&factor * y);
+            }
+        }
+    }
+    Some(rows.into_iter().map(|row| row[n..].to_vec()).collect())
+}
+
+/// The largest and the smallest true error over the stated one, where the true one is the change
+/// that the errors of the start can make, and the largest error of a value over the stated one.
+fn known_case(name: &str, system: &Mixed) -> Option<(CollocationReport, [f64; 3])> {
+    let source = system.source();
+    let (exact, changes) = system.exact();
+    let start = system.start.iter().map(|y| Complex::with_val(BITS, (y, 0)));
+    let one_lane = lanes(&[(1, 101)]);
+    let mut start = LaneBoundary::supplied(&source, point(0), one_lane, vec![start.collect()], 300);
+    start.errors = vec![system.errors.clone()];
+    let options = CollocationOptions {
+        digits: 20,
+        max_cells: 64,
+        repeat: true,
+        start_errors: StartErrors::SumOfModuli,
+        ..Default::default()
+    };
+    let result = match with_options(&source, &start, &options) {
+        Ok(result) => result,
+        Err(error) => {
+            println!("{name}: {error}");
+            return None;
+        }
+    };
+    let mut ratios = [0.0_f64, f64::INFINITY, 0.0];
+    for (c, stated) in result.boundary.errors[0].iter().enumerate() {
+        let off = Float::with_val(BITS, result.boundary.values[0][c].real() - long(&exact[c]));
+        ratios[2] = ratios[2].max(off.to_f64().abs() / stated);
+        // The errors of the start do not reach every function.
+        if changes[c] > 0.0 {
+            ratios[0] = ratios[0].max(changes[c] / stated);
+            ratios[1] = ratios[1].min(changes[c] / stated);
+        }
+    }
+    let report = result.report;
+    println!(
+        "{name}: true error over stated {:.3e} to {:.3e}, value off by {:.1e} of it, {:?}, target {}",
+        ratios[1], ratios[0], ratios[2], report.error_growth, report.target_met
+    );
+    Some((report, ratios))
+}
+
+#[test]
+fn known_to_be_wrong_stated_errors_that_are_too_large_by_many_orders() {
+    // THIS TEST DESCRIBES A FAULT THAT IS LEFT. The growth counts as tested, a repeat agrees, and
+    // the stated error is 270 to 1e42 times what the errors of the start can change: the estimate
+    // of the errors that the transport adds itself is far too large where functions fall and rise
+    // next to pairs of zeros. The values are right, and far better than stated. If a case is no
+    // longer wrong, take it out here and in `docs/collocation.md`.
+    let mut systems = vec![
+        ("alone, 1/60".to_string(), Mixed::alone(60)),
+        ("alone, 1/100".to_string(), Mixed::alone(100)),
+        ("sum, 1/100".to_string(), Mixed::sum((2, 5), (1, 100), 5)),
+        ("sum, 1/20".to_string(), Mixed::sum((1, 2), (1, 20), 8)),
+        ("random 31".to_string(), Mixed::random(31, 12, (20, 200))),
+    ];
+    for seed in [104, 107, 113, 117, 119] {
+        systems.push((format!("random {seed}"), Mixed::random(seed, 7, (8, 70))));
+    }
+    let mut other = Vec::new();
+    for (name, system) in &systems {
+        let known = known_case(name, system).is_some_and(|(report, [largest, _, off])| {
+            says_so(&report) && largest < 0.1 && off < 1e-6
+        });
+        if !known {
+            other.push(name);
+        }
+    }
+    assert!(other.is_empty(), "no longer as known: {other:?}");
+}
+
+#[test]
+fn known_to_be_wrong_before_stated_errors_that_were_too_small() {
+    // Before the end of a cell had to be ten times its own rounding, the growth counted as tested
+    // in these systems, a repeat agreed, and the true error was 1e12, 3e11, 13 and 19 times the
+    // stated one. Expected: an error that is not too small, or a growth that does not count as
+    // tested. That no other system is wrong like this is NOT known. The first two are too large now,
+    // see the test above.
+    let mut small = Vec::new();
+    for below in [60, 100] {
+        let (report, [largest, ..]) = known_case("alone", &Mixed::alone(below)).unwrap();
+        if says_so(&report) && !(largest < 1.1) {
+            small.push(format!("alone, 1/{below}: {largest:.2e}"));
+        }
+    }
+    for number in [3, 4] {
+        let (value, error, pairs) = FALL_AND_RISE[number];
+        let system = Falling::new(pairs, [(0, 1), (1, 1), (0, 1)], 0);
+        let ([from, _], [to, _]) = (system.exact(0), system.exact(1));
+        let expected = (to / from * error).to_f64();
+        let source = system.source();
+        let values = [value, 1.0].map(|y| Complex::with_val(BITS, (y, 0)));
+        let one_lane = lanes(&[(1, 101)]);
+        let mut start =
+            LaneBoundary::supplied(&source, point(0), one_lane, vec![values.to_vec()], 300);
+        start.errors = vec![vec![error, 0.0]];
+        let options = CollocationOptions {
+            digits: 20,
+            max_cells: 64,
+            repeat: true,
+            ..Default::default()
+        };
+        let result = with_options(&source, &start, &options).unwrap();
+        let ratio = expected / result.boundary.errors[0][0];
+        println!("{number}: {ratio:.4e}, {:?}", result.report.error_growth);
+        if says_so(&result.report) && !(ratio < 1.1) {
+            small.push(format!("{number}: {ratio:.2e}"));
+        }
+    }
+    assert!(small.is_empty(), "{small:#?}");
 }

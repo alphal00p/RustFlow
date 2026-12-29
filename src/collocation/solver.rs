@@ -18,7 +18,7 @@ use std::ops::Range;
 pub(super) const PROBES: usize = 12;
 /// Factor on the largest of them, for errors that add up; `docs/collocation.md` has
 /// the measured shares of estimates that are too small.
-const PROBE_FACTOR: f64 = 8.0;
+pub(super) const PROBE_FACTOR: f64 = 8.0;
 
 /// The solutions that carry the errors.
 #[derive(Clone, Copy, Debug)]
@@ -853,6 +853,9 @@ pub(super) struct Problem<'a> {
     pub(super) earlier: &'a [f64],
     /// The same errors as [`Probes`] at the start.
     pub(super) probes: &'a Probes,
+    /// What rounding has taken from these solutions so far, `[component * PROBES + probe]`, see
+    /// [`State::lose`].
+    pub(super) lost: &'a Probes,
     /// Changes of the errors between two nodes.
     pub(super) jumps: &'a [Jump],
     pub(super) carried: Carried,
@@ -866,8 +869,9 @@ pub(super) struct Problem<'a> {
     pub(super) gaps: f64,
     /// Factor on what the cell itself adds to the errors, for false poles in it.
     pub(super) own_factor: f64,
-    /// Whether the zeros of the denominators are known. Then the growth of errors is tested.
-    pub(super) zeros_known: bool,
+    /// Whether the growth of errors is tested: the zeros of the denominators are known, or the
+    /// caller has stated that no singular point is near.
+    pub(super) growth_tested: bool,
     /// Factorise in long arithmetic from the start.
     pub(super) long: bool,
     /// Its cancellation is looked at between blocks and corrections.
@@ -895,6 +899,9 @@ pub(super) struct Solution {
     /// The probes at every node, `[(component * nodes + node) * count + probe]`;
     /// dropped when the next cell has its start.
     pub(super) probes: Probes,
+    /// What rounding takes from the probes, `[(component * nodes + node) * PROBES + probe]`; empty
+    /// with [`Problem::jumps`] and if the growth of errors is not tested.
+    pub(super) lost: Probes,
     pub(super) work: Work,
 }
 
@@ -932,6 +939,7 @@ pub(super) enum Origin {
     Sample,
     Tail,
     Zero,
+    Rounding,
 }
 
 /// Weight of one error in one probe: a sign times a number between 1/2 and 3/2, both
@@ -1009,7 +1017,8 @@ pub(super) struct Open {
     /// errors.
     pub(super) largest: f64,
     /// By node: the change from there that the rounding of binary64 numbers can hide, over the
-    /// largest one that is allowed. Infinite if they cannot tell at all.
+    /// largest one that is allowed; at the end its own rounding. Infinite if they cannot tell at
+    /// all.
     pub(super) hidden: Vec<f64>,
 }
 
@@ -1088,7 +1097,11 @@ pub(super) fn solve<const K: usize, const W: usize>(problem: &Problem<'_>) -> Re
         scale: vec![0.0; dimension],
         driven: vec![0.0; dimension],
         open: Vec::new(),
-        tests: match problem.zeros_known && problem.jumps.is_empty() {
+        lost: match problem.growth_tested && problem.jumps.is_empty() {
+            true => [(); 2].map(|()| vec![0.0; dimension * n * PROBES]),
+            false => Probes::default(),
+        },
+        tests: match problem.growth_tested && problem.jumps.is_empty() {
             true => vec![(0.0, 0.0); dimension * n * TESTS],
             false => Vec::new(),
         },
@@ -1102,9 +1115,10 @@ pub(super) fn solve<const K: usize, const W: usize>(problem: &Problem<'_>) -> Re
         let factorisation = state.block(block)?;
         state.measure(block, &factorisation);
         // It does not depend on the jumps, and a cell is solved without them first.
-        if problem.zeros_known && problem.jumps.is_empty() {
+        if problem.growth_tested && problem.jumps.is_empty() {
             let open = state.open(block, &factorisation);
             state.open.push(open);
+            state.lose(block, &factorisation);
         }
     }
     Ok(Solution {
@@ -1116,6 +1130,7 @@ pub(super) fn solve<const K: usize, const W: usize>(problem: &Problem<'_>) -> Re
         driven: state.driven,
         open: state.open,
         probes: state.errors,
+        lost: state.lost,
         work: state.work,
     })
 }
@@ -1135,6 +1150,8 @@ struct State<'a, const K: usize, const W: usize> {
     scale: Vec<f64>,
     driven: Vec<f64>,
     open: Vec<Open>,
+    /// What rounding takes from the propagated errors, see [`State::lose`].
+    lost: Probes,
     /// Errors that show what a block does to those after it, `[(component * n + node) * TESTS +
     /// test]`.
     tests: Vec<Pair>,
@@ -1487,9 +1504,11 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
     ///
     /// Binary64 numbers do not show the growth from a node at which some solution cannot be told
     /// from zero, or is so small that their rounding becomes a visible part of the end from
-    /// there, see [`Open::hidden`].
+    /// there, see [`Open::hidden`]. An end that is not ten times larger than its own rounding is
+    /// nothing but rounding for this test, and for the next cell, which starts there: errors that
+    /// fall that far need a shorter cell.
     ///
-    /// Only for sources that know the zeros of their denominators: a pole on the way at which
+    /// Not for a source of which nobody says what lies between the points: a pole on the way at which
     /// the true solution is regular and the others are not is refused there, and looks like
     /// growth without end here.
     fn open(&mut self, block: &Block, factorisation: &Factorisation) -> Open {
@@ -1735,7 +1754,10 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
         };
         let mut ends = sums(&nodes[1]);
         let (left, noise, from_outside) = rests(&nodes);
-        let inside = largest_change(&nodes, &left, &noise, &ends);
+        let mut inside = largest_change(&nodes, &left, &noise, &ends);
+        let own = noise.iter().zip(&ends);
+        let own = own.map(|(noise, end)| ratio(*noise, LARGEST_OPEN * end));
+        inside.hidden[1] = own.fold(0.0, worse);
         // The errors of this block for those after it.
         for (i, matrix) in nodes.iter().enumerate() {
             for (c, (&component, row)) in block
@@ -1773,6 +1795,89 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
         let (rests, noise) = (larger(&driven_rests, others), larger(&noise, rounding));
         let outside = largest_change(&nodes, &rests, &noise, &ends);
         inside.or(&outside)
+    }
+
+    /// Carry with weights through a block what rounding takes from the solutions that carry the
+    /// errors: what it took before, and what it takes at every node of this cell.
+    ///
+    /// These solutions are solved for in binary64 numbers. An error can fall below the rounding of
+    /// a larger one and grow again afterwards, many cells later, and in a combination of functions
+    /// none of which is small. Then the stated error is made of rounding, and no single cell shows
+    /// it, but this does at the end of the way. The equations of a node are taken to be solved up to
+    /// `f64::EPSILON` times the moduli of their terms.
+    fn lose(&mut self, block: &Block, factorisation: &Factorisation) {
+        let problem = self.problem;
+        let (grid, lanes, lane) = (problem.grid, problem.lanes, problem.lane);
+        let (n, m) = (grid.len(), block.components.len());
+        let mut right = [(); 2].map(|()| vec![0.0; factorisation.size * PROBES]);
+        for &component in &block.components {
+            for (lost, start) in self.lost.iter_mut().zip(problem.lost) {
+                lost[component * n * PROBES..][..PROBES]
+                    .copy_from_slice(&start[component * PROBES..][..PROBES]);
+            }
+        }
+        for i in 1..n {
+            let sample = problem.samples[i - 1];
+            let value = |entry: usize| -> Pair {
+                let index = entry * lanes + lane;
+                let imaginary = sample.imaginary.as_ref();
+                (
+                    sample.real.binary64(index, 0),
+                    imaginary.map_or(0.0, |b| b.binary64(index, 0)),
+                )
+            };
+            let errors = |place: usize| self.inherited[place] + self.defect[place];
+            // The moduli of the terms of the equations, by function.
+            let mut terms = vec![0.0; m];
+            for (sum, component) in terms.iter_mut().zip(&block.components) {
+                for j in 0..n {
+                    let factor = grid.derivative.binary64(i * n + j, 0).abs();
+                    *sum += factor * errors(component * n + j);
+                }
+            }
+            for &(c, column, entry) in &block.inside {
+                terms[c] += size(value(entry)) * errors(block.components[column] * n + i);
+            }
+            for &(c, column, entry) in &block.outside {
+                let (a, place) = (value(entry), column * n + i);
+                terms[c] += size(a) * errors(place);
+                let row = ((i - 1) * m + c) * PROBES;
+                for probe in 0..PROBES {
+                    let place = place * PROBES + probe;
+                    let change = times(a, (self.lost[0][place], self.lost[1][place]));
+                    right[0][row + probe] += change.0;
+                    right[1][row + probe] += change.1;
+                }
+            }
+            let coupling = grid.derivative.binary64(i * n, 0);
+            for (c, (&component, terms)) in block.components.iter().zip(terms).enumerate() {
+                let row = ((i - 1) * m + c) * PROBES;
+                for probe in 0..PROBES {
+                    let place = component * n * PROBES + probe;
+                    let weight = weight(Origin::Rounding, problem.cell, component, i, probe);
+                    let own = f64::EPSILON * terms * weight;
+                    right[0][row + probe] += own - coupling * self.lost[0][place];
+                    right[1][row + probe] -= coupling * self.lost[1][place];
+                }
+            }
+        }
+        for part in &mut right {
+            for (values, scale) in part.chunks_mut(PROBES).zip(&factorisation.scales) {
+                values
+                    .iter_mut()
+                    .for_each(|value| *value = scaled(*value, -scale));
+            }
+        }
+        let [re, im] = &mut right;
+        factorisation.solve(re, im, PROBES);
+        for (c, &component) in block.components.iter().enumerate() {
+            for node in 1..n {
+                let from = ((node - 1) * m + c) * PROBES;
+                let to = (component * n + node) * PROBES;
+                self.lost[0][to..to + PROBES].copy_from_slice(&re[from..from + PROBES]);
+                self.lost[1][to..to + PROBES].copy_from_slice(&im[from..from + PROBES]);
+            }
+        }
     }
 
     /// Carry errors with weights through a block: those of the boundary, and
