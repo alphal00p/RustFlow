@@ -864,6 +864,8 @@ pub(super) struct Problem<'a> {
     pub(super) sample_error: f64,
     /// Factor on the defects at the checks, from [`Grid::gaps`].
     pub(super) gaps: f64,
+    /// Factor on what the cell itself adds to the errors, for false poles in it.
+    pub(super) own_factor: f64,
     /// Whether the zeros of the denominators are known. Then the growth of errors is tested.
     pub(super) zeros_known: bool,
     /// Factorise in long arithmetic from the start.
@@ -1811,7 +1813,7 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
                     whole += grid.derivative.binary64(i * n + j, 0).abs();
                 }
                 let own = defects[c] / problem.slopes[i] + whole * self.scale[component] * rounding;
-                let own = own.max(least[c]);
+                let own = own.max(least[c]) * problem.own_factor;
                 let coupling = grid.derivative.binary64(i * n, 0);
                 for probe in 0..count {
                     let mut value = -coupling * self.errors[0][component * n * count + probe];

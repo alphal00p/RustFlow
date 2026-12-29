@@ -1623,31 +1623,41 @@ fn zeros_of_a_large_denominator_are_found_quickly() {
 }
 
 #[test]
-fn a_narrow_false_pair_is_no_obstacle() {
-    // y = (x - 2/5)^2 + d^2 is regular although its matrix has poles at the
-    // distance d. Expected: solved, also with a second function that mixes in.
-    for d in ["10^12", "10^5", "10^2"] {
-        let f = format!("((x-2/5)^2+1/({d})^2)");
-        // y_2 = exp(x), y_1 = f y_2 + f
-        let source = explicit(&[&[&format!("2*(x-2/5)/{f}"), &f], &["0", "1"]]);
-        let distance = match d {
-            "10^12" => 12,
-            "10^5" => 5,
-            _ => 2,
+fn a_false_pole_is_no_obstacle_but_a_narrow_pair_is_refused() {
+    // y = f (exp(x) + 1) with f = x - 2/5 or (x - 2/5)^2 + d^2 is regular although its matrix
+    // has poles on the way or at the distance d. Expected: solved, also with a second function
+    // that mixes in; but a pair that is closer than the points to each other makes y as small
+    // as the second power of the distance and is refused by name.
+    for d in [None, Some(2), Some(5), Some(12)] {
+        let (f, slope) = match d {
+            None => ("(x-2/5)".to_string(), "1"),
+            Some(d) => (format!("((x-2/5)^2+1/10^{})", 2 * d), "2*(x-2/5)"),
         };
-        let square = Float::with_val(BITS, 10).pow(-2 * distance);
-        let f0 = Float::with_val(BITS, q(4, 25)) + &square;
-        let f1 = Float::with_val(BITS, q(9, 25)) + &square;
+        // y_2 = exp(x), y_1 = f y_2 + f
+        let source = explicit(&[&[&format!("{slope}/{f}"), &f], &["0", "1"]]);
+        let value = |x: Float| match d {
+            None => x,
+            Some(d) => x.square() + Float::with_val(BITS, 10).pow(-2 * d),
+        };
+        let f0 = value(-Float::with_val(BITS, q(2, 5)));
+        let f1 = value(Float::with_val(BITS, q(3, 5)));
         let start = [Float::with_val(BITS, &f0 * 2u32), Float::with_val(BITS, 1)];
         let start = real_start(&source, place(0), &start);
-        let result = run(&source, &start, &place(1), &options(20)).unwrap();
+        let result = run(&source, &start, &place(1), &options(20));
+        if d.is_some_and(|d| d > 2) {
+            let why = result.unwrap_err().to_string();
+            let named = why.contains("x = 4.000000e-1") && why.contains("the power 2");
+            assert!(named, "{d:?}: {why}");
+            continue;
+        }
+        let result = result.unwrap();
         let exact = Complex::with_val(BITS, f1 * (Float::with_val(BITS, 1).exp() + 1u32));
         let error = difference(&result.boundary.values[0][0], &exact);
-        assert!(result.report.target_met, "{d}: {:?}", result.report);
+        assert!(result.report.target_met, "{d:?}: {:?}", result.report);
         assert_eq!(result.report.close_poles, ClosePoles::Tested);
         assert!(
             error <= result.boundary.errors[0][0] && error < 1e-20,
-            "{d}"
+            "{d:?}"
         );
     }
 }

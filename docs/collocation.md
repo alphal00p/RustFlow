@@ -221,9 +221,10 @@ factor; neither the points nor a repeat with more points show that. So nothing i
 because it is small: not a weak pole, and not a logarithm in the solutions next to a false pole.
 The cell is divided first if this can help.
 
-The exception is a false pole by itself: **all solutions are regular there, and no other zero
-that needs this test lies in the same cell.** Then the points lose nothing, however large the
-matrix is and however it mixes the functions. The transport takes 16 samples or more next to the
+The exception is a false pole by itself: **all solutions are regular there, none starts with a
+higher power of the distance than the first, and no other zero that needs this test lies in the
+same cell.** Then the points lose nothing, however large the matrix is and however it mixes the
+functions. The transport takes 16 samples or more next to the
 zero, at places in an interval of six times its distance from the way.
 
 * The matrix without its small denominator is a polynomial through 14 of the places. The
@@ -239,9 +240,18 @@ zero, at places in an interval of six times its distance from the way.
   samples get more bits, or the cell is divided. If this does not help, the way is refused with
   the place, and the error says so if more cells could help: eight false poles at the distance
   `1/1000` need 32 cells, and the default is 16. The rest enters the stated errors too.
+* **From the second power on a false pole is refused.** If a solution starts there like the `k`-th
+  power of the distance, what a cell misses next to the zero is enlarged behind it by the `k`-th
+  power of a ratio of distances. This matters if something else is close that the points just
+  resolve, a weak pole for instance. The estimates find most of it but not all: in tests the true
+  errors were up to 1.02 times the stated ones for `k = 2`, 4 times for `k = 3` and 5 times for
+  `k = 4`, and the longer the search the larger the ratio. A pair of conjugate zeros counts twice,
+  so that every pair is refused that the points do not resolve, unless no solution is small there.
+  Functions that are not so small at the zero help, or another way.
+* For `k = 1` what a cell adds to the errors itself is multiplied by 2. This factor is a reserve,
+  **chosen and not derived**.
 * Regular solutions next to a matrix with a pole of second or higher order are not recognised.
-  The same holds for powers above the fourth. Other functions help, for which the pole of the
-  matrix is simple.
+  Other functions help, for which the pole of the matrix is simple.
 
 If two or more such zeros lie in one cell, the cell is divided between them, and if this is not
 possible the way is refused with the places of all of them. A larger `max_cells` can help, and so

@@ -1,7 +1,8 @@
 //! Zeros of denominators that the points of a cell do not resolve, alone and in groups: false
 //! poles, weak poles and logarithms, with exact solutions. What a zero changes can be small next
 //! to it and grow behind it by any factor. Every transport has to give values with errors that
-//! cover the truth, or to refuse the way with the place; a false pole by itself has to work.
+//! cover the truth, or to refuse the way with the place; a false pole of the first power by
+//! itself has to work, one of a higher power has to be refused by name.
 #![cfg(feature = "native")]
 use rug::{Complex, Float, Rational, ops::Pow};
 use symbolica::prelude::*;
@@ -310,6 +311,21 @@ impl Count {
     }
 }
 
+/// A false pole of the first power is met, one of a higher power refused by name. A pair of
+/// zeros has twice the power.
+fn first_power_only(name: &str, system: &System) {
+    let first = system
+        .places
+        .iter()
+        .all(|place| place.real && place.power == 1);
+    match system.run() {
+        Outcome::Values { ratio, met } => {
+            assert!(first && met && ratio <= 1.0, "{name}: {met}, {ratio:.1e}")
+        }
+        Outcome::Refused(why) => assert!(!first && why.contains("the power 2"), "{name}: {why}"),
+    }
+}
+
 fn two_fifths() -> Rational {
     Rational::from((2, 5))
 }
@@ -317,7 +333,7 @@ fn two_fifths() -> Rational {
 #[test]
 fn a_false_pole_by_itself_works() {
     // Powers up to four, from the distance 1e-4 down to 1e-30 and on the way, in both
-    // directions, for functions of any size. Expected: met.
+    // directions, for functions of any size.
     for (real, power) in [(false, 1), (false, 2), (false, 4), (true, 1), (true, 3)] {
         for d in [-4, -8, -14, -30] {
             for (back, scale) in [(false, 0), (true, 0), (false, 40), (true, -40)] {
@@ -325,13 +341,7 @@ fn a_false_pole_by_itself_works() {
                 place.real = real;
                 let mut system = System::new(vec![place], 16);
                 (system.back, system.scale, system.third) = (back, scale, power == 2);
-                match system.run() {
-                    Outcome::Values { ratio, met } => assert!(
-                        met && ratio <= 1.0,
-                        "power {power}, d 1e{d}, back {back}: {met}, {ratio:.1e}"
-                    ),
-                    Outcome::Refused(why) => panic!("power {power}, d 1e{d}, back {back}: {why}"),
-                }
+                first_power_only(&format!("power {power}, d 1e{d}, back {back}"), &system);
             }
         }
     }
@@ -339,20 +349,16 @@ fn a_false_pole_by_itself_works() {
 
 #[test]
 fn false_poles_in_cells_of_their_own_work() {
-    // Zeros far enough from each other for cells between them. Expected: met.
-    for d in [-8, -14, -30] {
+    // Zeros far enough from each other for cells between them, on the way and as pairs.
+    for (real, d) in [(true, 0), (false, -8), (false, -14), (false, -30)] {
         for back in [false, true] {
             let places = [(1, 10), (2, 5), (23, 40), (17, 20)];
-            let places = places.map(|at| Place::false_pole(Rational::from(at), ten(d), 1));
+            let mut places = places.map(|at| Place::false_pole(Rational::from(at), ten(d), 1));
+            places.iter_mut().for_each(|place| place.real = real);
             let mut system = System::new(places.to_vec(), 16);
             system.back = back;
             system.options.max_cells = 64;
-            match system.run() {
-                Outcome::Values { ratio, met } => {
-                    assert!(met && ratio <= 1.0, "d 1e{d}: {met}, {ratio:.1e}")
-                }
-                Outcome::Refused(why) => panic!("d 1e{d}, back {back}: {why}"),
-            }
+            first_power_only(&format!("real {real}, d 1e{d}, back {back}"), &system);
         }
     }
 }

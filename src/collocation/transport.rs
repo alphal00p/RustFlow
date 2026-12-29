@@ -41,6 +41,11 @@ const LARGEST_GROWTH: f64 = 1e10;
 /// Largest number of bits of the samples next to a zero of a denominator.
 const MOST_BITS: u32 = 1024;
 
+/// Highest power of the distance from a false pole in a solution that is accepted. What a cell
+/// misses next to the zero grows behind it with this power, and the probes do not find all of it.
+/// In tests the true errors were up to 1.02, 4 and 5 times the stated ones for the powers 2, 3 and
+/// 4, and the longer the search the larger the ratio: no factor would be safe.
+const LARGEST_POWER: usize = 1;
 /// Bits by which what is left of the conditions for regular solutions has to be below the
 /// share of a zero in the target, with all that the equations make of it up to the end of the
 /// way.
@@ -490,6 +495,11 @@ enum Kind {
 }
 
 impl Near {
+    /// Power of the distance in the small denominator: a pair of conjugate zeros has two.
+    fn degree(&self) -> usize {
+        if self.paired { 2 } else { 1 }
+    }
+
     /// Whether a cell so much shorter ends far enough from the zero.
     fn leaves(&self, width: &Float, shorter: u32) -> bool {
         self.away > Float::with_val(PLACE_BITS, width / shorter)
@@ -608,6 +618,8 @@ enum Why {
     Pole,
     /// The matrix has a pole of higher order, or another zero is too close.
     NotSimple,
+    /// All solutions are regular, but one starts with a power above [`LARGEST_POWER`].
+    Power,
     /// The errors grow too much from the start of the cell on.
     Start,
 }
@@ -620,6 +632,11 @@ impl std::fmt::Display for Why {
             ),
             Self::NotSimple => f.write_str(
                 "is not a simple pole of the matrix, or another zero is too close to it, so that the errors behind it are not known; choose another way, or functions for which the matrix has simple poles",
+            ),
+            Self::Power => write!(
+                f,
+                "is a false pole next to which a solution is as small as the power {} of the distance or a higher one: what a cell misses there grows too much behind it for its errors to be known; choose another way, or functions that are not so small there",
+                LARGEST_POWER + 1
             ),
             Self::Start => f.write_str(
                 "is so close to the start of a cell that the errors there grow by more than binary64 numbers can show; choose another way, or functions for which the matrix has no pole there",
@@ -1023,7 +1040,9 @@ impl Run<'_> {
             nodes.extend_from_slice(&points[..count]);
             let after = &points[count..samples.len()];
             let none = vec![Vec::new(); start.len()];
-            let solutions = self.solve(number, cell, &nodes, after, &samples, start, &none)?;
+            let ones = vec![1.0; start.len()];
+            let solutions =
+                self.solve(number, cell, &nodes, after, &samples, start, &none, &ones)?;
             let quality = self.quality(&solutions, scales);
             let rate = (-quality.tail.log10() / count as f64).clamp(0.0, 9.9);
             let reserve = planned.rate * count as f64 + (2.0 * quality.own).log10();
@@ -1161,6 +1180,7 @@ impl Run<'_> {
         let mut nodes = vec![cell.from.clone()];
         nodes.extend_from_slice(&points[..count]);
         let none = vec![Vec::new(); start.len()];
+        let ones = vec![1.0; start.len()];
         let solutions = self.solve(
             number,
             cell,
@@ -1169,6 +1189,7 @@ impl Run<'_> {
             &samples,
             start,
             &none,
+            &ones,
         );
         self.lost_bits = lost_bits;
         let lanes = match solutions {
@@ -1286,7 +1307,7 @@ impl Run<'_> {
         for (test, look) in tests.iter().filter_map(|test| Some((test, test.look?))) {
             for (lane, seen) in look.seen.iter().enumerate() {
                 if let Seen::Regular { power: 1.., .. } = seen {
-                    let degree = if test.near.paired { 2 } else { 1 };
+                    let degree = test.near.degree();
                     let powers = look.powers[lane].iter().map(|power| degree * power);
                     let zero = test.near.zero.clone();
                     solved.regular.push((lane, zero, powers.collect()));
@@ -1312,12 +1333,16 @@ impl Run<'_> {
         }
         // The errors go through the cell once more with their jumps, however small these are:
         // what the equations make of them on the way to the end is not known before.
-        let matters = all.iter().any(|jumps| !jumps.list.is_empty());
+        // So do the errors of the cell itself where a small denominator enlarges them.
+        let factors = (0..lanes.len()).map(|lane| own_factor(&solved.regular, lane));
+        let factors = factors.collect::<Vec<_>>();
+        let matters = all.iter().any(|jumps| !jumps.list.is_empty())
+            || factors.iter().any(|factor| *factor > 1.0);
         let again = if matters {
             let lists = all.iter().map(|jumps| jumps.list.clone());
             let lists = lists.collect::<Vec<_>>();
             let (after, samples) = (&solved.after, &solved.samples);
-            Some(self.solve(number, cell, nodes, after, samples, start, &lists)?)
+            Some(self.solve(number, cell, nodes, after, samples, start, &lists, &factors)?)
         } else {
             None
         };
@@ -1665,6 +1690,13 @@ impl Run<'_> {
                         parts,
                     }),
                 ) => {
+                    if near.degree() * power > LARGEST_POWER {
+                        return Err(Obstacle {
+                            near,
+                            why: Why::Power,
+                            divide: near.leaves(&width, SHORTER),
+                        });
+                    }
                     if self.lost_from_start(cell, near, *power, 1) {
                         return Err(Obstacle {
                             near,
@@ -1756,7 +1788,7 @@ impl Run<'_> {
         let from_start = distance(&cell.from, &near.zero);
         let more = Rational::from(&near.around[1] - &cell.from) / shorter;
         let behind = distance(&Rational::from(&cell.from + more), &near.zero);
-        let power = if near.paired { 2 * power } else { power };
+        let power = near.degree() * power;
         // Also if the zero is the start.
         !(behind.ln() - from_start.ln() <= LARGEST_GROWTH.ln() / power as f64)
     }
@@ -1819,6 +1851,7 @@ impl Run<'_> {
         let mut left = std::mem::take(&mut solved.left);
         left.resize_with(start.len(), Vec::new);
         let SolvedCell { cell, nodes, .. } = &solved.cell;
+        let ones = vec![1.0; start.len()];
         let lanes = self.solve(
             number,
             cell,
@@ -1827,6 +1860,7 @@ impl Run<'_> {
             &solved.samples,
             &start,
             &left,
+            &ones,
         )?;
         let mut largest = 0.0;
         for (solution, scales) in lanes.iter().zip(scales) {
@@ -1928,6 +1962,7 @@ impl Run<'_> {
         samples: &[SampleValues],
         start: &Start,
         jumps: &[Vec<Jump>],
+        factors: &[f64],
     ) -> Result<Vec<Solution>> {
         let grid = Grid::new(cell, nodes, self.words);
         let slopes = nodes
@@ -1984,6 +2019,7 @@ impl Run<'_> {
                     1 + self.lost_bits.min(4096) as i32 - self.bits as i32,
                 ),
                 gaps,
+                own_factor: factors[lane],
                 zeros_known: self.zeros.is_some(),
                 long: self.long,
                 context: self.context,
@@ -1993,6 +2029,21 @@ impl Run<'_> {
         .into_iter()
         .collect()
     }
+}
+
+/// Factor on the errors that a cell itself adds in a lane, next to zeros at which all solutions
+/// are [regular](Solved::regular).
+///
+/// Where a solution starts like the k-th power of the distance, what the polynomials miss next to
+/// the zero is enlarged behind it by the k-th power of a ratio of distances. The probes take their
+/// size from the points and find most of this but perhaps not all: above [`LARGEST_POWER`] the
+/// true errors were larger than the stated ones in tests. The factor `2^k` is a reserve, chosen and
+/// not derived. The errors of the start values and of earlier cells need none: they are solutions
+/// of the equations.
+fn own_factor(regular: &[(usize, (Rational, Rational), Vec<usize>)], lane: usize) -> f64 {
+    let of_lane = regular.iter().filter(|(of, ..)| *of == lane);
+    let powers = of_lane.flat_map(|(_, _, powers)| powers).copied();
+    2_f64.powi(powers.max().unwrap_or(0) as i32)
 }
 
 /// Check that start values belong to a plan and a source.

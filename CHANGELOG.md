@@ -63,7 +63,9 @@
   algebraic systems, functions and stored samples (`ConnectionSource`); error estimates, no bounds, from last coefficients,
   defects and start values. A zero of a denominator that the points do not resolve is refused with its place, however small
   the change next to it is, since the change can grow behind it. The exception is a false pole by itself in a cell, if samples
-  of the matrix next to it show (numerically, this is no proof) that all solutions are regular there. `close_poles` in the
+  of the matrix next to it show (numerically, this is no proof) that all solutions are regular there and none is as small as
+  the second power of the distance. If one is as small as the distance, the errors of the cell get the factor 2, which is
+  chosen and not derived. `close_poles` in the
   report says whether the zeros were known and tested, and no target counts as met if the zeros of the denominators were not
   found. The errors of the start values of up to 64 functions are carried one by one. The stated error
   belongs to the written value, provided the points resolve the true solution: `error_growth` says whether the growth of the

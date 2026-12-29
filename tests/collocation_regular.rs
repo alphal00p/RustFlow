@@ -138,6 +138,15 @@ fn met(bad: &mut Vec<String>, name: &str, result: Result<LaneTransport>, exact: 
     honest(bad, name, result, exact);
 }
 
+/// Refused as a false pole of the second or a higher power.
+fn by_name(bad: &mut Vec<String>, name: &str, result: Result<LaneTransport>) {
+    match result {
+        Err(Error::Unsupported(why)) if why.contains("the power 2") => {}
+        Err(error) => bad.push(format!("{name}: {error}")),
+        Ok(result) => bad.push(format!("{name}: accepted, {:?}", result.report)),
+    }
+}
+
 /// The integral of `d / ((x - at)^2 + d^2)` over the way.
 fn angle(at: &Rational, d: &Rational) -> Float {
     let behind = Rational::from(1u32 - at) / d;
@@ -156,8 +165,9 @@ fn two_fifths() -> Rational {
 fn a_false_pole_that_mixes_functions_loses_nothing() {
     // y = S diag(q(x), 1) S^-1 y(0) with S = ((1, 2), (3, 7)) and q = ((x - 2/5)^2 + d^2)^k or
     // (x - 2/5)^k: near the zero of q the matrix is k q'/q ((7, -2), (21, -6)) and mixes both
-    // functions, of which none vanishes there. Expected: met for every distance d, with an
-    // exact start and one of 24 digits.
+    // functions, of which none vanishes there. Expected, with an exact start and one of 24
+    // digits: met for the first power on the way and for a pair that the points resolve,
+    // refused by name for every higher power, which a pair close to the way always has.
     let mut bad = Vec::new();
     for power in 1..=4 {
         for d in [
@@ -192,7 +202,11 @@ fn a_false_pole_that_mixes_functions_loses_nothing() {
             for good in [300, 24] {
                 let result = run(&[&[a, b], &[c, e]], &[one(), one()], good, 16);
                 let name = format!("power {power}, distance 10^{d:?}, {good} digits");
-                met(&mut bad, &name, result, &exact);
+                if d.map_or(power == 1, |d| d >= -3) {
+                    met(&mut bad, &name, result, &exact);
+                } else {
+                    by_name(&mut bad, &name, result);
+                }
             }
         }
     }
@@ -446,15 +460,15 @@ fn a_strong_pole_about_as_close_as_the_points() {
 
 #[test]
 fn every_lane_has_its_own_false_pole() {
-    // y1 = q(x) / q(0) with a zero of q at 2/5 + eps and the distance 10^-9 from the way, y2
-    // the same with a constant mixture. In every lane the zeros of the others are regular
-    // points. Expected: met, and the same values as with every lane by itself.
+    // y1 = q(x) / q(0) with the zero of q on the way at 2/5 + eps, y2 the same with a constant
+    // mixture. In every lane the zeros of the others are regular points. Expected: met, and
+    // the same values as with every lane by itself.
     let values = [(1, 101), (1, 7), (-1, 5), (2, 5)];
     let set = lanes(&values);
     let system = |eps: &Rational| {
         let u = format!("(x-({}))", Rational::from(eps + two_fifths()));
-        let own = format!("2*{u}/({u}^2+1/10^18)");
-        let mixed = format!("3*({own})");
+        let own = format!("1/{u}");
+        let mixed = format!("3/{u}");
         matrix(&[&[&own, "0"], &[&mixed, "0"]])
     };
     let options = CollocationOptions::default();
@@ -470,8 +484,7 @@ fn every_lane_has_its_own_false_pole() {
     assert!(all.report.target_met, "{:?}", all.report);
     for (lane, eps) in set.values.iter().enumerate() {
         let zero = Rational::from(eps + two_fifths());
-        let value = |x: Rational| (x - &zero).pow(2) + ten(-18);
-        let y1 = long(&(value(one()) / value(Rational::new())));
+        let y1 = long(&Rational::from(1 - Rational::from(1 / &zero)));
         let y2 = Float::with_val(BITS, &y1 * 3u32) - 2u32;
         let alone = run(&lanes(&values[lane..lane + 1]));
         for (result, index) in [(&all, lane), (&alone, 0)] {
@@ -627,8 +640,9 @@ fn complex_ratio(result: &LaneTransport, exact: &[Complex]) -> f64 {
 fn a_zero_without_its_conjugate_next_to_a_complex_way() {
     // The way is s = x (1 + i/2), and q = (s - 2/5 - a)^2 + 1/25 vanishes at the distance 0.4 a
     // from it, at the other zero nothing is close. y = S diag(q^k, 1) S^-1 y(0) as above for
-    // k = 1, 2 is met, on both sides of the zero, and k = 1/2 is refused, or its errors cover
-    // the change of the sign that the points do not see.
+    // k = 1 is met, on both sides of the zero. k = 2 is met if the points resolve the zero and
+    // refused by name if not. k = 1/2 is refused, or its errors cover the change of the sign
+    // that the points do not see.
     let mut bad = Vec::new();
     let (from, to) = (
         point(0),
@@ -663,6 +677,10 @@ fn a_zero_without_its_conjugate_next_to_a_complex_way() {
                     Complex::with_val(BITS, &grown * 15u32) - 14u32,
                 ];
                 let name = format!("a 1e{a} side {side}, order {half}/2");
+                if power == 2 && a < -3 {
+                    by_name(&mut bad, &name, result);
+                    continue;
+                }
                 match result {
                     Ok(result) => {
                         let ratio = complex_ratio(&result, &exact);
@@ -683,13 +701,14 @@ fn a_zero_without_its_conjugate_next_to_a_complex_way() {
 #[test]
 fn many_functions_and_many_zeros() {
     // y = (1 + (q(x) / q(0) - 1) s t) y(0) with integer vectors s, t and t s = 1 for 12 and 27
-    // functions, all of them coupled at the zero of q = (x - 2/5)^2 + d^2. And y1 = q1 ... q8 with
-    // zeros between about 1/4 and 1/1000 of the points' distances from the way. Expected: met.
+    // functions, all of them coupled at the zero of q = x - 2/5 or (x - 2/5)^2 + d^2. And
+    // y1 = q1 ... q8 with zeros between about 1/4 and 1/1000 of the points' distances from the
+    // way. Expected: met, but a pair that is too close for any cell is refused by name.
     // From the distance 1/1000 on this takes more cells than the default, and the refusal says so:
     // the solution is so small at a zero that what the samples there leave open could count later.
     let mut bad = Vec::new();
     for n in [12, 27_i64] {
-        for d in [-3, -9, -30] {
+        for d in [None, Some(-3), Some(-9), Some(-30)] {
             let s = (0..n)
                 .map(|i| (i * 7 + 3) % 5 - 2 + i64::from(i == 0))
                 .collect::<Vec<_>>();
@@ -698,7 +717,10 @@ fn many_functions_and_many_zeros() {
             let unit = (0..n as usize).rev().find(|&i| s[i].abs() == 1).unwrap();
             let sum = s.iter().zip(&t).map(|(a, b)| a * b).sum::<i64>() - s[unit] * t[unit];
             t[unit] = s[unit] * (1 - sum);
-            let over = format!("2*(x-2/5)/((x-2/5)^2+1/10^{})", -2 * d);
+            let over = match d {
+                None => "1/(x-2/5)".to_string(),
+                Some(d) => format!("2*(x-2/5)/((x-2/5)^2+1/10^{})", -2 * d),
+            };
             let rows = s
                 .iter()
                 .map(|a| t.iter().map(|b| format!("({})*{over}", a * b)).collect());
@@ -708,7 +730,10 @@ fn many_functions_and_many_zeros() {
                 .map(|row| row.iter().map(String::as_str).collect::<Vec<_>>());
             let rows = rows.collect::<Vec<_>>();
             let rows = rows.iter().map(Vec::as_slice).collect::<Vec<_>>();
-            let value = |x: Rational| (x - two_fifths()).pow(2) + ten(2 * d);
+            let value = |x: Rational| match d {
+                None => x - two_fifths(),
+                Some(d) => (x - two_fifths()).pow(2) + ten(2 * d),
+            };
             let change = Rational::from(value(one()) / value(Rational::new())) - 1u32;
             let along = change * t.iter().sum::<i64>();
             let exact = s
@@ -720,8 +745,13 @@ fn many_functions_and_many_zeros() {
             let result = run(&rows, &start, 300, 16);
             let samples = result.as_ref().map_or(0, |result| result.report.samples);
             let seconds = clock.elapsed().as_secs_f64();
-            println!("{n} functions, d 1e{d}: {seconds:.2} s, {samples} samples");
-            met(&mut bad, &format!("{n} functions, d 1e{d}"), result, &exact);
+            let name = format!("{n} functions, d 10^{d:?}");
+            println!("{name}: {seconds:.2} s, {samples} samples");
+            if d.is_none_or(|d| d >= -3) {
+                met(&mut bad, &name, result, &exact);
+            } else {
+                by_name(&mut bad, &name, result);
+            }
         }
     }
     for below in [50, 200, 1000, 20_000] {
@@ -901,6 +931,231 @@ fn regular_solutions_behind_a_pole_of_second_order() {
         }
     }
     println!("{refused} of {all} refused");
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Behind a false pole of power `k` at `a`, with a weak pole at `b` that the points hardly see:
+/// `y1 = q^k (1 + c (atan((x - b)/d) + atan(b/d)))` with `q = x - a`, or `(x - a)^2 + e^2` for a
+/// pair.
+struct Behind {
+    k: u32,
+    a: Rational,
+    e: Option<Rational>,
+    b: Rational,
+    d: Rational,
+    c: Rational,
+}
+
+impl Behind {
+    fn new(k: u32, a: (i64, i64), off: (i64, i64), d: (i64, i64), c: (i64, i64)) -> Self {
+        let [a, off, d, c] = [a, off, d, c].map(Rational::from);
+        let (b, e) = (Rational::from(&a + off), None);
+        Self { k, a, e, b, d, c }
+    }
+
+    /// `y1'/y1` without the weak pole, and what a constant function adds to `y1'`.
+    fn entries(&self) -> [String; 2] {
+        let Self { k, a, e, b, d, c } = self;
+        let (q, slope) = match e {
+            Some(e) => (format!("((x-{a})^2+({e})^2)"), format!("2*(x-{a})")),
+            None => (format!("(x-{a})"), "1".into()),
+        };
+        [
+            format!("{k}*{slope}/{q}"),
+            format!("({c})*({d})*{q}^{k}/((x-({b}))^2+({d})^2)"),
+        ]
+    }
+
+    /// `y1` at both ends.
+    fn values(&self) -> (Rational, Float) {
+        let power = |x: Rational| {
+            let s = x - &self.a;
+            match &self.e {
+                Some(e) => {
+                    (Rational::from(s.square_ref()) + Rational::from(e.square_ref())).pow(self.k)
+                }
+                None => s.pow(self.k),
+            }
+        };
+        let change = angle(&self.b, &self.d) * long(&self.c) + 1u32;
+        (power(Rational::new()), long(&power(one())) * change)
+    }
+}
+
+#[test]
+fn a_false_pole_from_the_second_power_on_is_refused_by_name() {
+    // The points see too little of the weak pole, and what they miss is enlarged behind the
+    // false one like the k-th power of a ratio of distances. These errors were stated too small
+    // by up to 1.02, 4 and 5 times for the powers 2, 3 and 4, and longer searches found larger
+    // ratios. In some systems the first function gets a multiple of a constant one in
+    // addition. A pair of zeros has twice the power of its denominator.
+    let ten_to = |n: u32| 10_i64.pow(n);
+    let mut pair = Behind::new(2, (7, 11), (1, 10_000), (1, 250), (1, ten_to(14)));
+    pair.e = Some(ten(-9));
+    let mut simple = Behind::new(1, (7, 11), (1, 10_000), (1, 250), (1, ten_to(14)));
+    simple.e = Some(ten(-9));
+    let mut bad = Vec::new();
+    let mut refused = |name: String, rows: &[&[&str]], start: &[Rational], digits: u32| match run_in(
+        64, rows, start, 300, digits,
+    ) {
+        Err(Error::Unsupported(why)) if why.contains(&name) && why.contains("the power 2") => {}
+        Err(error) => bad.push(format!("{name}: {error}")),
+        Ok(result) => bad.push(format!("{name}: accepted, {:?}", result.report)),
+    };
+    let place = |system: &Behind| format!("x = {:.6e}", system.a.to_f64());
+    for (digits, more, system) in [
+        (
+            10,
+            0,
+            Behind::new(
+                2,
+                (2843, 4096),
+                (26_477, 500_000_000),
+                (5203, 5 * ten_to(6)),
+                (-71, 5 * ten_to(10)),
+            ),
+        ),
+        (
+            12,
+            0,
+            Behind::new(3, (1819, 2048), (0, 1), (389, 500_000), (-3, 100)),
+        ),
+        (
+            16,
+            0,
+            Behind::new(3, (2, 5), (0, 1), (1, 500), (1, ten_to(8))),
+        ),
+        (
+            10,
+            0,
+            Behind::new(
+                3,
+                (1497, 4096),
+                (25_198, ten_to(9)),
+                (701, ten_to(6)),
+                (-8, ten_to(5)),
+            ),
+        ),
+        (
+            12,
+            0,
+            Behind::new(
+                3,
+                (1497, 4096),
+                (-6_645, ten_to(9)),
+                (417, 500_000),
+                (-5, ten_to(7)),
+            ),
+        ),
+        (
+            16,
+            0,
+            Behind::new(4, (7, 11), (1, 10_000), (1, 250), (1, ten_to(14))),
+        ),
+        (
+            16,
+            0,
+            Behind::new(4, (7, 11), (1, 10_000), (1, 100), (1, ten_to(16))),
+        ),
+        (
+            12,
+            3,
+            Behind::new(4, (605, 1024), (69, 80_000), (3, 160), (19, 8 * ten_to(12))),
+        ),
+        (
+            16,
+            1,
+            Behind::new(
+                4,
+                (75, 128),
+                (-23, 800_000),
+                (61, 8_000),
+                (11, 8 * ten_to(15)),
+            ),
+        ),
+        (
+            12,
+            0,
+            Behind::new(
+                4,
+                (1355, 4096),
+                (-30_363, ten_to(9)),
+                (1373, ten_to(6)),
+                (9, ten_to(13)),
+            ),
+        ),
+        (
+            12,
+            0,
+            Behind::new(
+                4,
+                (2967, 4096),
+                (43_021, ten_to(9)),
+                (597, 500_000),
+                (8, ten_to(13)),
+            ),
+        ),
+        (
+            8,
+            0,
+            Behind::new(
+                4,
+                (3471, 4096),
+                (-188_371, ten_to(9)),
+                (1821, ten_to(6)),
+                (3, 5),
+            ),
+        ),
+        (16, 0, pair),
+        (16, 0, simple),
+    ] {
+        let [own, peak] = system.entries();
+        let peak = format!("{peak}-{more}*({own})");
+        let (start, _) = system.values();
+        let rows: [&[&str]; 2] = [&[&own, &peak], &["0", "0"]];
+        refused(place(&system), &rows, &[start + more, one()], digits);
+    }
+    // Here an integral over the function follows, y2' = 1000 x^6 y1.
+    let system = Behind::new(3, (97, 1024), (1, 2_000_000), (7, 1000), (1, 125_000_000));
+    let [own, peak] = system.entries();
+    let (start, _) = system.values();
+    let rows: [&[&str]; 3] = [
+        &[&own, "0", &peak],
+        &["1000*x^6", "0", "0"],
+        &["0", "0", "0"],
+    ];
+    refused(place(&system), &rows, &[start, one(), one()], 16);
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn a_weak_pole_next_to_a_false_one_of_the_first_power() {
+    // As before, with the power that is accepted. The pair can be refused.
+    let mut bad = Vec::new();
+    let mut largest = 0.0_f64;
+    for e in [None, Some(-3)] {
+        for off in [(0, 1), (1, 10_000), (-3, 1000)] {
+            for d in [(1, 100), (1, 400)] {
+                for c in [1, 1_000_000] {
+                    let mut system = Behind::new(1, (7, 11), off, d, (1, 100 * c));
+                    system.e = e.map(ten);
+                    let [own, peak] = system.entries();
+                    let (start, end) = system.values();
+                    let result = run(&[&[&own, &peak], &["0", "0"]], &[start, one()], 300, 16);
+                    let exact = [end, long(&one())];
+                    let name = format!("pair {e:?}, off {off:?}, d {d:?}, c {c}");
+                    if let (None, Err(error)) = (e, &result) {
+                        bad.push(format!("{name}: {error}"));
+                    }
+                    if let Ok(result) = &result {
+                        largest = largest.max(ratio(result, &exact));
+                    }
+                    honest(&mut bad, &name, result, &exact);
+                }
+            }
+        }
+    }
+    println!("largest error over the stated one: {largest:.1e}");
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
