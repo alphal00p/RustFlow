@@ -99,7 +99,8 @@ pub enum Regular {
     /// Two sets of turns agree on it.
     Value(Complex),
     /// It is smaller than what rounding leaves of the singular parts, `2^below_log2`. It can be
-    /// zero, but nothing here shows that; it is never given as the value zero.
+    /// zero, but nothing here shows that; it is never given as the value zero. A function that is
+    /// exactly zero in all vectors, perhaps because it was never filled in, has minus infinity.
     BelowNoise { below_log2: f64 },
     /// It is larger than that, but fewer of its bits are certain than were asked for. No
     /// missing power shows above `2^noise_log2`.
@@ -265,15 +266,21 @@ impl Turns {
     ///
     /// **The estimate holds for one missing power.** Several that nearly cancel each other at
     /// small `eps`, as poles in `eps` do, change by a factor of about `2 pi eps` less for each
-    /// one more. With 60 bits asked for, two leave an error of `2^-53` at `eps = 1/601` and of
-    /// `2^-33` at `10^-9`, three `2^-47` and `2^-6`. Ask for `log2(1 / (2 pi |eps|))` more
+    /// one more. With 60 bits asked for, two leave an error of `2^-53.4` at `eps = 1/601` and of
+    /// `2^-32.8` at `10^-9`, three `2^-46.8` and `2^-5.5`. Ask for `log2(1 / (2 pi |eps|))` more
     /// `bits` for each further power that could be missing.
     ///
-    /// If powers are named and one turn changes no function by more than the noise, the circle
-    /// misses the end point or the turn was not made: this is refused. Without named powers it
-    /// is what a regular vector does, and nothing shows the difference.
+    /// If powers are named and one turn changes no function by more than the noise, this is
+    /// refused: the circle misses the end point, the turn was not made, or no function has such
+    /// a power above the noise. In the last case the turns can be right: do not name a power
+    /// that is not there. Without named powers no change is what a regular vector does, and
+    /// nothing shows the difference.
     ///
-    /// `noise_bits` is how many bits of the vectors are good. A regular part below that is
+    /// `noise_bits` is how many bits of the vectors are good, relative to the largest size of
+    /// each function. More than the recorded tails allow is refused. **Below that it is taken on
+    /// trust**: the tails say nothing about rounding, the start vector or the matrix. If it is
+    /// too large, a turn that was not made can look like one that changed something, and the
+    /// value then contains the singular part. A regular part below the noise is
     /// [`Regular::BelowNoise`], one with fewer than `bits` bits above it
     /// [`Regular::NearNoise`]; the other functions still have their values.
     pub fn regular_part(
@@ -296,6 +303,18 @@ impl Turns {
                 powers.len() + 1,
                 self.count()
             )));
+        }
+        for record in &self.records {
+            let tail = record.tail_log2.parse().unwrap_or(f64::NAN);
+            // Also refused if the tail is no number.
+            let allowed = f64::from(noise_bits) <= -tail;
+            if !allowed {
+                return Err(Error::Accuracy(format!(
+                    "no regular part: the vectors are said to have {noise_bits} good bits, but \
+                     turn {} has a tail of 2^{tail:.1}, which does not allow so many",
+                    record.turn
+                )));
+            }
         }
         let lanes = eps.iter().enumerate();
         lanes
@@ -334,9 +353,10 @@ impl Turns {
         let still = self.vectors.windows(2).enumerate().find_map(still);
         if let (Some(turn), Some(power)) = (still, powers.first()) {
             return Err(Error::Accuracy(format!(
-                "no regular part: turn {turn} changes no function for eps = {eps}, although \
-                 {power} is named; the circle does not go around the end point, or the turn was \
-                 not made"
+                "no regular part: turn {turn} changes no function for eps = {eps} by more than \
+                 2^-{noise_bits} of its size, although {power} is named; the circle does not go \
+                 around the end point, the turn was not made, or no function has such a power \
+                 above the noise: then do not name it"
             )));
         }
         let least = SingularPower::new(0, 1).factor(eps, 64)?;
@@ -370,7 +390,8 @@ impl Turns {
             }
             let value = all.swap_remove(0);
             let own = size(&value);
-            if change.max(noise) <= own - f64::from(bits) {
+            let zero = own == f64::NEG_INFINITY;
+            if !zero && change.max(noise) <= own - f64::from(bits) {
                 return Ok(Regular::Value(value));
             }
             if change <= noise {

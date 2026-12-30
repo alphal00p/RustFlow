@@ -76,7 +76,7 @@ fn all_powers() -> Vec<SingularPower> {
 fn turns(count: u32, log: &mut TurnLog) -> Turns {
     let mut turns = Turns::new(vector(0)).unwrap();
     for turn in 1..=count {
-        turns.push(vector(turn), -300.0, -200.0, log).unwrap();
+        turns.push(vector(turn), -390.0, -380.0, log).unwrap();
     }
     turns
 }
@@ -137,7 +137,7 @@ fn a_weak_missing_power_is_seen_with_the_size_of_its_error() {
             vec![vec![number(1.0) + part]]
         };
         let mut turns = Turns::new(vector(0)).unwrap();
-        turns.push(vector(1), -300.0, -200.0, &mut log).unwrap();
+        turns.push(vector(1), -390.0, -380.0, &mut log).unwrap();
         let found = turns.regular_part(&[], std::slice::from_ref(&small), 60, 380);
         assert_eq!(found.is_err(), seen, "2^{exponent}: {found:?}");
     }
@@ -147,7 +147,7 @@ fn a_weak_missing_power_is_seen_with_the_size_of_its_error() {
 fn turned(count: u32, log: &mut TurnLog, vector: impl Fn(u32) -> Vec<Complex>) -> Turns {
     let mut turns = Turns::new(vec![vector(0)]).unwrap();
     for turn in 1..=count {
-        turns.push(vec![vector(turn)], -300.0, -200.0, log).unwrap();
+        turns.push(vec![vector(turn)], -390.0, -380.0, log).unwrap();
     }
     turns
 }
@@ -188,6 +188,83 @@ fn turns_that_change_nothing_give_no_value() {
         part(&regular, &[]).unwrap()[0][0],
         Regular::Value(_)
     ));
+}
+
+#[test]
+fn more_good_bits_than_the_tails_allow_are_refused() {
+    // 3 + 7 x^(-eps) with turns that were not made; the vectors differ by errors of 2^-100.
+    let folder = Folder::new("claim");
+    let mut log = TurnLog::append(&folder.file("turns")).unwrap();
+    let eps = Rational::from((1, 601));
+    let named = [SingularPower::new(0, -1)];
+    let start = number(3.0) + power((0, 1), -1, 0, &eps, 0) * 7u32;
+    let vector = |turn: u32| {
+        let error = Float::with_val(BITS, turn * turn) >> 100;
+        vec![vec![start.clone() + error]]
+    };
+    let mut turns = Turns::new(vector(0)).unwrap();
+    // The worst tail counts, wherever it is.
+    for (turn, tail) in [(1, -100.5), (2, -300.0)] {
+        turns.push(vector(turn), tail, -90.0, &mut log).unwrap();
+    }
+    let part = |bits| turns.regular_part(&named, std::slice::from_ref(&eps), 60, bits);
+    for claimed in [380, 101] {
+        let error = part(claimed).unwrap_err().to_string();
+        assert!(error.contains("turn 1 has a tail of 2^-100.5"), "{error}");
+    }
+    let error = part(90).unwrap_err().to_string();
+    assert!(error.contains("changes no function"), "{error}");
+    assert!(error.contains("then do not name it"), "{error}");
+}
+
+#[test]
+fn a_function_that_is_zero_everywhere_has_no_value() {
+    let folder = Folder::new("zero");
+    let mut log = TurnLog::append(&folder.file("turns")).unwrap();
+    let eps = Rational::from((1, 601));
+    let turns = turned(1, &mut log, |_| vec![number(0.0), number(5.0)]);
+    let found = turns.regular_part(&[], &[eps], 60, 380).unwrap();
+    let nothing = f64::NEG_INFINITY;
+    assert_eq!(
+        found[0][0],
+        Regular::BelowNoise {
+            below_log2: nothing
+        }
+    );
+    assert_eq!(found[0][1], Regular::Value(number(5.0)));
+}
+
+#[test]
+fn every_pair_of_sets_of_turns_has_to_agree() {
+    // One of the three vectors is wrong, so one pair agrees and the other does not.
+    let folder = Folder::new("pairs");
+    let mut log = TurnLog::append(&folder.file("turns")).unwrap();
+    let eps = Rational::from((1, 601));
+    for wrong in [0, 2] {
+        let turns = turned(2, &mut log, |turn| {
+            let error = Float::with_val(BITS, u32::from(turn == wrong)) >> 30;
+            vec![number(3.0) + error]
+        });
+        let found = turns.regular_part(&[], std::slice::from_ref(&eps), 60, 380);
+        assert!(found.is_err(), "{wrong}: {found:?}");
+    }
+}
+
+#[test]
+fn a_vector_with_other_functions_or_lanes_is_refused() {
+    let folder = Folder::new("shape");
+    let mut log = TurnLog::append(&folder.file("turns")).unwrap();
+    let lanes = |sizes: &[usize]| -> Vec<Vec<Complex>> {
+        sizes.iter().map(|&size| vec![number(1.0); size]).collect()
+    };
+    assert!(Turns::new(lanes(&[2, 1])).is_err());
+    let mut turns = Turns::new(lanes(&[2, 2])).unwrap();
+    for other in [&[2, 1][..], &[2, 3], &[3, 3], &[2], &[2, 2, 2]] {
+        let error = turns.push(lanes(other), -390.0, -380.0, &mut log);
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("other lanes or functions"), "{error}");
+    }
+    assert_eq!(turns.count(), 0);
 }
 
 #[test]
@@ -335,7 +412,7 @@ fn a_refused_turn_is_in_the_log_and_not_among_the_vectors() {
         .collect();
     assert_eq!(
         tails,
-        ["-300", "-199", "NaN", "inf", "-300", "-300", "-300", "-300"]
+        ["-390", "-199", "NaN", "inf", "-300", "-300", "-300", "-300"]
     );
     let accepted: Vec<_> = lines
         .iter()
@@ -478,6 +555,39 @@ fn a_state_of_another_run_is_refused_by_name() {
     assert!(error.unwrap_err().to_string().contains("inputs/other"));
     assert!(here.clone().with_bytes("system", b"").is_err());
     assert!(here.with_file("none", &folder.file("none")).is_err());
+}
+
+#[test]
+fn a_digest_is_that_of_the_whole_file_and_of_this_program() {
+    let folder = Folder::new("digest");
+    let long: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(folder.file("long"), &long).unwrap();
+    let identity = RunIdentity::new(&json!({}))
+        .unwrap()
+        .with_file("file", &folder.file("long"))
+        .unwrap()
+        .with_bytes("bytes", &long)
+        .unwrap()
+        .with_file("program", &std::env::current_exe().unwrap())
+        .unwrap();
+    assert_eq!(identity.inputs["file"], identity.inputs["bytes"]);
+    assert_eq!(identity.program, identity.inputs["program"]);
+}
+
+#[test]
+fn a_state_that_cannot_be_read_or_replaced_is_an_error() {
+    let folder = Folder::new("unreadable");
+    // A folder in the place of the file: this is not "no state".
+    std::fs::create_dir(folder.file("folder")).unwrap();
+    let mut state = StateFile::new(folder.file("folder"), identity(&folder));
+    let error = state.load::<u32>().unwrap_err().to_string();
+    assert!(error.contains("cannot be read"), "{error}");
+    // A new state is written beside the old one, which stays if that fails.
+    let mut state = StateFile::new(folder.file("state"), identity(&folder));
+    state.save("way", &7).unwrap();
+    std::fs::create_dir(folder.file("state.new")).unwrap();
+    assert!(state.save("way", &8).is_err());
+    assert_eq!(state.load::<u32>().unwrap().unwrap().content, 7);
 }
 
 #[test]
@@ -627,6 +737,48 @@ fn the_scale_is_the_length_on_which_the_functions_change() {
     let large = (two_to(0), two_to(10) + two_to(-70), two_to(10));
     let good = alone(std::slice::from_ref(&large), scale()).unwrap();
     assert!((good.rest_log2 + 110.0).abs() < 1e-9, "{good:?}");
+}
+
+#[test]
+fn the_scale_has_to_be_a_length() {
+    let good = (two_to(0), two_to(0), two_to(0));
+    for scale in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+        let scale = Float::with_val(BITS, scale);
+        let error = alone(std::slice::from_ref(&good), scale).unwrap_err();
+        assert!(error.to_string().contains("positive and finite"), "{error}");
+    }
+}
+
+#[test]
+fn every_lane_has_its_own_matrix() {
+    // y' = y in the first lane and y' = 3 y in the second.
+    let pattern = BlockPattern::new(1, vec![(0, 0)]).unwrap();
+    let one = Float::with_val(BITS, 1);
+    let mut matrix = SampleValues::new(1, 2, BITS).unwrap();
+    matrix.set(0, 0, &number(1.0)).unwrap();
+    matrix.set(0, 1, &number(3.0)).unwrap();
+    let go = |slope: f64| {
+        let values = vec![vec![number(1.0)], vec![number(1.0)]];
+        let slopes = vec![vec![number(1.0)], vec![number(slope)]];
+        check_start(&pattern, &matrix, &values, &slopes, &one, &[], 100)
+    };
+    assert!(go(3.0).is_ok());
+    let error = go(1.0).unwrap_err().to_string();
+    assert!(error.contains("function 0 in lane 1"), "{error}");
+}
+
+#[test]
+fn a_function_that_is_named_zero_has_to_solve_its_equation() {
+    // y0' = y0 and y1' = y0: y1 = 0 with y1' = 0 is no solution.
+    let pattern = BlockPattern::new(2, vec![(0, 0), (1, 0)]).unwrap();
+    let one = Float::with_val(BITS, 1);
+    let mut matrix = SampleValues::new(2, 1, BITS).unwrap();
+    matrix.set(0, 0, &number(1.0)).unwrap();
+    matrix.set(1, 0, &number(1.0)).unwrap();
+    let values = vec![vec![number(1.0), number(0.0)]];
+    let error = check_start(&pattern, &matrix, &values, &values, &one, &[1], 100);
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("function 1 in lane 0 is zero"), "{error}");
 }
 
 #[test]

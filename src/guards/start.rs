@@ -24,7 +24,9 @@ pub struct StartCheck {
 /// unless `zeros` names them.
 ///
 /// The matrix has to be computed anew at this point, not from the series that gave the values,
-/// with every entry set and to at least `bits` bits; another one is refused.
+/// with every entry set; another one is refused, by a message that calls the program that filled
+/// it "the supplier". Give it some more bits than `bits`: with just as many, its own rounding
+/// can refuse good values.
 ///
 /// The check does not see
 /// * a factor common to all functions that depend on each other, nor any other solution of the

@@ -246,7 +246,8 @@ impl StateFile {
     /// Replace the file. A run that found a file has to [`load`](Self::load) it first.
     ///
     /// Content that would not come back equal is refused, and the old file stays: JSON has no
-    /// NaN and no infinity.
+    /// NaN and no infinity. For this test the content is read back in memory, so it needs an
+    /// owned type and room for a few copies.
     pub fn save<T>(&self, stage: &str, content: &T) -> Result<()>
     where
         T: Serialize + DeserializeOwned + PartialEq,
