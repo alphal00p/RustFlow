@@ -49,6 +49,8 @@ pub mod ft;
 #[cfg(feature = "automatic")]
 pub mod gaussian;
 pub mod gg_hg;
+#[cfg(feature = "native")]
+pub mod guards;
 #[cfg(feature = "automatic")]
 pub mod hepkit;
 mod integer_shearing;

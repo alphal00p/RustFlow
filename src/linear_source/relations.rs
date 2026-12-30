@@ -42,6 +42,21 @@ impl StartReport {
     pub fn stated_too_much(&self) -> bool {
         self.digits < f64::from(self.stated)
     }
+
+    /// Refuse start values that contradict their stated accuracy by more than `digits`
+    /// digits: they belong to another point, another normalisation or another integral more
+    /// often than their errors were stated a little too small.
+    pub fn refuse_contradiction(&self, digits: f64) -> Result<()> {
+        let missing = f64::from(self.stated) - self.digits;
+        if missing <= digits {
+            return Ok(());
+        }
+        Err(Error::InvalidInput(format!(
+            "the start values are stated to {} digits, but the relations between them hold to \
+             {:.1} digits only",
+            self.stated, self.digits
+        )))
+    }
 }
 
 /// Values of all functions of a [`LinearSystem`](super::LinearSystem) at one
