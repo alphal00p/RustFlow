@@ -143,6 +143,151 @@ fn a_weak_missing_power_is_seen_with_the_size_of_its_error() {
     }
 }
 
+/// The turns of `vector`, as many as `count`.
+fn turned(count: u32, log: &mut TurnLog, vector: impl Fn(u32) -> Vec<Complex>) -> Turns {
+    let mut turns = Turns::new(vec![vector(0)]).unwrap();
+    for turn in 1..=count {
+        turns.push(vec![vector(turn)], -300.0, -200.0, log).unwrap();
+    }
+    turns
+}
+
+#[test]
+fn turns_that_change_nothing_give_no_value() {
+    // 3 + 7 x^(-eps) on a circle that misses zero, or with a turn that was not made.
+    let folder = Folder::new("still");
+    let mut log = TurnLog::append(&folder.file("turns")).unwrap();
+    let eps = Rational::from((1, 601));
+    let named = [SingularPower::new(0, -1)];
+    let part = |turns: &Turns, powers: &[SingularPower]| {
+        turns.regular_part(powers, std::slice::from_ref(&eps), 60, 380)
+    };
+    let function = |turn| number(3.0) + power((0, 1), -1, 0, &eps, turn) * 7u32;
+    // Not even one: a second function does not change, and rounding is no change.
+    let vector = |turn: u32, rounding: u32| {
+        let error = Float::with_val(BITS, rounding) >> 390;
+        vec![function(turn) + error, number(5.0)]
+    };
+    for made in [[0, 0, 0], [0, 1, 1], [0, 0, 1]] {
+        let turns = turned(2, &mut log, |turn| vector(made[turn as usize], turn));
+        let error = part(&turns, &named).unwrap_err().to_string();
+        assert!(error.contains("changes no function"), "{made:?}: {error}");
+        assert!(error.contains("x^(0 + -1 eps) is named"), "{error}");
+    }
+    let good = turned(2, &mut log, |turn| vector(turn, turn));
+    let found = part(&good, &named).unwrap();
+    for (found, value) in found[0].iter().zip([3u32, 5]) {
+        let Regular::Value(found) = found else {
+            panic!("{found:?}")
+        };
+        assert!(size(&Complex::with_val(BITS, found - value)) < -300.0);
+    }
+    // Without a named power it is what a regular vector does; the text says so.
+    let regular = turned(1, &mut log, |_| vector(0, 0));
+    assert!(matches!(
+        part(&regular, &[]).unwrap()[0][0],
+        Regular::Value(_)
+    ));
+}
+
+#[test]
+fn several_missing_powers_that_cancel_need_a_margin() {
+    // 1 + 2^k f with f = w, 2 w - w^2 or 3 w - 3 w^2 + w^3 for w = x^-eps: f is 1 at the start,
+    // and one turn changes it by (2 pi eps)^m for m powers.
+    let folder = Folder::new("several");
+    // The largest error that is let through with 60 bits asked for, as the text gives it.
+    for (eps, worst) in [
+        (Rational::from((1, 601)), [-60.0, -53.4, -46.8]),
+        (Rational::from((1, 1_000_000_000)), [-60.0, -32.8, -5.5]),
+    ] {
+        for (missing, worst) in worst.into_iter().enumerate() {
+            let error_of = |exponent: i32, bits: u32| {
+                let vector = |turn| {
+                    // log x = 2 pi i turn: every power is 1 before the first turn.
+                    let angle = Float::with_val(BITS, Constant::Pi) * 2u32 * turn;
+                    let angle: Float = angle * Float::with_val(BITS, &eps);
+                    let factor = Complex::with_val(BITS, (0, -angle)).exp();
+                    // Coefficients of size 1 with vanishing moments up to missing - 1.
+                    let all: &[i32] = [&[1][..], &[2, -1], &[3, -3, 1]][missing];
+                    let mut sum = Complex::new(BITS);
+                    let mut now = Complex::with_val(BITS, 1);
+                    for coefficient in all {
+                        now *= &factor;
+                        sum += Complex::with_val(BITS, &now * *coefficient);
+                    }
+                    vec![number(1.0) + (sum << exponent)]
+                };
+                let turns = turned(
+                    1,
+                    &mut TurnLog::append(&folder.file("turns")).unwrap(),
+                    vector,
+                );
+                let found = turns.regular_part(&[], std::slice::from_ref(&eps), bits, 380);
+                found.ok().map(|found| match &found[0][0] {
+                    Regular::Value(value) => size(&Complex::with_val(BITS, value - 1u32)),
+                    other => panic!("{other:?}"),
+                })
+            };
+            let through = |bits| {
+                let all = (-90..0).filter_map(|exponent| error_of(exponent, bits));
+                all.fold(f64::NEG_INFINITY, f64::max)
+            };
+            let found = through(60);
+            assert!(
+                (found - worst).abs() <= 2.0,
+                "{missing}: {found}, text {worst}"
+            );
+            // With the margin that the text asks for the error is what was asked for.
+            let each = (std::f64::consts::TAU * eps.to_f64()).recip().log2().ceil() as u32;
+            assert!(through(60 + each * missing as u32) <= -58.0);
+        }
+    }
+}
+
+#[test]
+fn a_function_near_the_noise_does_not_hold_back_the_others() {
+    let folder = Folder::new("near");
+    let mut log = TurnLog::append(&folder.file("turns")).unwrap();
+    let eps = Rational::from((1, 601));
+    let vector = |turn| {
+        let singular = power((0, 1), -1, 0, &eps, turn);
+        vec![
+            number(3.0) + &singular,
+            (number(1.0) >> 120) + &singular,
+            singular,
+        ]
+    };
+    let turns = turned(2, &mut log, vector);
+    let named = [SingularPower::new(0, -1)];
+    let found = turns
+        .regular_part(&named, std::slice::from_ref(&eps), 200, 300)
+        .unwrap();
+    assert!(matches!(found[0][0], Regular::Value(_)));
+    assert!(matches!(found[0][1], Regular::NearNoise { noise_log2 } if noise_log2 < -280.0));
+    assert!(matches!(found[0][2], Regular::BelowNoise { .. }));
+}
+
+#[test]
+fn the_noise_contains_what_the_singular_parts_leave() {
+    // A pure x^(-2 eps) with an error of 2^-200 in one vector: dividing by 1 - w makes it
+    // 2^5.6 times larger. It is noise, not a sign of a missing power.
+    let folder = Folder::new("growth");
+    let mut log = TurnLog::append(&folder.file("turns")).unwrap();
+    let eps = Rational::from((1, 601));
+    let vector = |turn| {
+        let error = Float::with_val(BITS, u32::from(turn == 1)) >> 200;
+        vec![power((0, 1), -2, 0, &eps, turn) * (error + 1u32)]
+    };
+    let turns = turned(2, &mut log, vector);
+    let named = [SingularPower::new(0, -2)];
+    let found = turns.regular_part(&named, std::slice::from_ref(&eps), 60, 200);
+    let found = found.unwrap();
+    assert!(
+        matches!(found[0][0], Regular::BelowNoise { below_log2 } if below_log2 < -180.0),
+        "{found:?}"
+    );
+}
+
 #[test]
 fn a_regular_part_needs_the_turn_that_tests_it() {
     let folder = Folder::new("count");
@@ -167,7 +312,10 @@ fn a_refused_turn_is_in_the_log_and_not_among_the_vectors() {
     for tail in [-199.0, f64::NAN, f64::INFINITY] {
         assert!(turns.push(vector(2), tail, -200.0, &mut log).is_err());
     }
-    assert!(turns.push(vector(2), -300.0, f64::NAN, &mut log).is_err());
+    for limit in [f64::NAN, f64::INFINITY] {
+        let error = turns.push(vector(2), -300.0, limit, &mut log).unwrap_err();
+        assert!(error.to_string().contains("has to be finite"), "{error}");
+    }
     let mut bad = vector(2);
     bad[1][0] = Complex::with_val(BITS, (f64::NAN, 0));
     assert!(turns.push(bad, -300.0, -200.0, &mut log).is_err());
@@ -187,13 +335,16 @@ fn a_refused_turn_is_in_the_log_and_not_among_the_vectors() {
         .collect();
     assert_eq!(
         tails,
-        ["-300", "-199", "NaN", "inf", "-300", "-300", "-300"]
+        ["-300", "-199", "NaN", "inf", "-300", "-300", "-300", "-300"]
     );
     let accepted: Vec<_> = lines
         .iter()
         .map(|l| l["accepted"].as_bool().unwrap())
         .collect();
-    assert_eq!(accepted, [true, false, false, false, false, false, true]);
+    assert_eq!(
+        accepted,
+        [true, false, false, false, false, false, false, true]
+    );
 }
 
 fn identity(folder: &Folder) -> RunIdentity {
@@ -224,6 +375,52 @@ fn turns_come_back_from_a_state_file_bit_by_bit() {
     state.save("turns", &content).unwrap();
     let error = state.load::<Turns>().unwrap_err();
     assert!(error.to_string().contains("turn 3 is refused"), "{error}");
+}
+
+#[test]
+fn both_parts_of_a_number_keep_their_precision() {
+    let folder = Folder::new("precision");
+    let mut log = TurnLog::append(&folder.file("turns")).unwrap();
+    let third = |bits| Float::with_val(bits, 1) / 3u32;
+    let vector = |_| {
+        vec![
+            Complex::from((third(53), third(400))),
+            Complex::from((third(400), Float::with_val(1, 1))),
+        ]
+    };
+    let turns = turned(1, &mut log, vector);
+    let mut state = StateFile::new(folder.file("state"), identity(&folder));
+    state.save("turns", &turns).unwrap();
+    let saved = state.load::<Turns>().unwrap().unwrap().content;
+    assert_eq!(saved, turns);
+    // Equal numbers can have different precision: compare what is written, too.
+    let [saved, turns] = [saved, turns].map(|turns| serde_json::to_value(turns).unwrap());
+    assert_eq!(saved, turns);
+    let bits = |function: usize, part: usize| &saved["vectors"][1][0][function][part][0];
+    assert_eq!(
+        [bits(0, 0), bits(0, 1), bits(1, 0), bits(1, 1)],
+        [53, 400, 400, 1]
+    );
+}
+
+#[test]
+fn what_would_not_come_back_is_not_written() {
+    let folder = Folder::new("nan");
+    let mut state = StateFile::new(folder.file("state"), identity(&folder));
+    state.save("way", &vec![Some(0.1)]).unwrap();
+    for bad in [f64::NAN, f64::INFINITY] {
+        let error = state.save("way", &vec![Some(bad)]).unwrap_err();
+        assert!(error.to_string().contains("nothing was written"), "{error}");
+        assert!(state.save("way", &vec![bad]).is_err());
+    }
+    let good = state.load::<Vec<Option<f64>>>().unwrap().unwrap();
+    assert_eq!(good.content, [Some(0.1)]);
+    // Settings: a large integer would be rounded, and two runs would look the same.
+    for bits in [1u128 << 100, (1 << 100) + 1] {
+        let error = RunIdentity::new(&std::collections::BTreeMap::from([("bits", bits)]));
+        assert!(error.unwrap_err().to_string().contains("settings of a run"));
+    }
+    assert!(RunIdentity::new(&json!({"a": u64::MAX, "b": i64::MIN, "c": 0.1})).is_ok());
 }
 
 #[test]
@@ -308,7 +505,7 @@ fn every_changed_byte_of_a_state_is_seen() {
     let folder = Folder::new("bytes");
     let path = folder.file("state");
     let mut state = StateFile::new(&path, identity(&folder));
-    state.save("way", &"0.123@4").unwrap();
+    state.save("way", &"0.123@4".to_string()).unwrap();
     let good = std::fs::read(&path).unwrap();
     for place in 0..good.len() {
         let mut bad = good.clone();
@@ -384,4 +581,77 @@ fn start_values_are_put_into_their_equations() {
         ]
     };
     assert!(go(&double(&values), &double(&slopes), &[2]).is_ok());
+}
+
+/// One equation `y' = a y` for every function: value, derivative and coefficient of each.
+fn alone(functions: &[(Complex, Complex, Complex)], scale: Float) -> crate::Result<StartCheck> {
+    let count = functions.len();
+    let pattern = BlockPattern::new(count, (0..count as u32).map(|f| (f, f)).collect()).unwrap();
+    let mut matrix = SampleValues::new(count, 1, BITS).unwrap();
+    for (entry, (_, _, coefficient)) in functions.iter().enumerate() {
+        matrix.set(entry, 0, coefficient).unwrap();
+    }
+    let values = vec![functions.iter().map(|f| f.0.clone()).collect()];
+    let slopes = vec![functions.iter().map(|f| f.1.clone()).collect()];
+    check_start(&pattern, &matrix, &values, &slopes, &scale, &[], 100)
+}
+
+fn two_to(exponent: i32) -> Complex {
+    number(1.0) << exponent
+}
+
+#[test]
+fn the_rest_is_measured_against_its_own_function() {
+    let one = Float::with_val(BITS, 1);
+    // The second function is wrong by 2^-90 of its size, beside one that is 2^120.
+    let large = (two_to(120), two_to(120), two_to(0));
+    let small = |error: i32| (two_to(0), two_to(0) + two_to(error), two_to(0));
+    let error = alone(&[large.clone(), small(-90)], one.clone()).unwrap_err();
+    assert!(
+        error.to_string().contains("function 1 in lane 0"),
+        "{error}"
+    );
+    let good = alone(&[large, small(-110)], one).unwrap();
+    assert_eq!((good.rest_log2, good.at), (-110.0, (1, 0)));
+}
+
+#[test]
+fn the_scale_is_the_length_on_which_the_functions_change() {
+    let scale = || Float::with_val(BITS, 1) >> 40;
+    // A function next to its zero: the size is that of scale y' = 2^-40, not of y = 2^-60 and
+    // not of y' = 1. The rest of 2^-90 is 2^-90 of it.
+    let small = (two_to(-60), two_to(0) + two_to(-90), two_to(60));
+    let error = alone(std::slice::from_ref(&small), scale()).unwrap_err();
+    assert!(error.to_string().contains("leaves 2^-90.0"), "{error}");
+    // A large function: a rest of 2^-70 changes it by 2^-110 only on this length.
+    let large = (two_to(0), two_to(10) + two_to(-70), two_to(10));
+    let good = alone(std::slice::from_ref(&large), scale()).unwrap();
+    assert!((good.rest_log2 + 110.0).abs() < 1e-9, "{good:?}");
+}
+
+#[test]
+fn a_matrix_that_is_not_complete_is_refused() {
+    let pattern = BlockPattern::new(1, vec![(0, 0)]).unwrap();
+    let one = Float::with_val(BITS, 1);
+    // y' = 0 with a constant: good only because an entry was forgotten.
+    let go = |matrix: &SampleValues, lanes: usize, bits: u32| {
+        let (value, slope) = (
+            vec![vec![number(1.0)]; lanes],
+            vec![vec![number(0.0)]; lanes],
+        );
+        check_start(&pattern, matrix, &value, &slope, &one, &[], bits)
+    };
+    let new = |entries, lanes, bits| SampleValues::new(entries, lanes, bits).unwrap();
+    let error = go(&new(1, 1, BITS), 1, 100).unwrap_err().to_string();
+    assert!(error.contains("did not set entry 0"), "{error}");
+    for (entries, lanes) in [(2, 1), (1, 1), (1, 3)] {
+        let mut matrix = new(entries, lanes, BITS);
+        matrix.set_zero();
+        let error = go(&matrix, 2, 100).unwrap_err().to_string();
+        assert!(error.contains("the supplier gave"), "{error}");
+    }
+    let mut matrix = new(1, 1, 128);
+    matrix.set_zero();
+    assert!(go(&matrix, 1, 300).is_err());
+    assert!(go(&matrix, 1, 100).is_ok());
 }

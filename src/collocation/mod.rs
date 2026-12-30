@@ -355,7 +355,7 @@ impl SampleValues {
     /// Refuse a sample of another shape or with fewer bits than asked for, which a
     /// supplier can have put in the place of its own, and one with entries that were
     /// never set.
-    fn check(&self, entries: usize, lanes: usize, bits: u32) -> Result<()> {
+    pub(crate) fn check(&self, entries: usize, lanes: usize, bits: u32) -> Result<()> {
         let words = arithmetic::words_for(bits).unwrap_or(usize::MAX);
         let length = self.real.len();
         if self.lanes != lanes || length != entries * lanes {

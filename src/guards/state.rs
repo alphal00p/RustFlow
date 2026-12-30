@@ -44,7 +44,8 @@ fn named(path: &Path, what: &str) -> impl Fn(std::io::Error) -> Error {
 }
 
 impl RunIdentity {
-    /// The settings of this run and the digest of the running program.
+    /// The settings of this run and the digest of the running program. Integers above 64 bits
+    /// are refused: write them as text.
     pub fn new(settings: &impl Serialize) -> Result<Self> {
         // On Linux this is the running program even if its file was replaced since.
         let running = Path::new("/proc/self/exe");
@@ -54,11 +55,15 @@ impl RunIdentity {
         };
         let program = std::fs::File::open(&path).and_then(digest_of);
         let program = program.map_err(named(&path, "the running program cannot be read"))?;
-        // Once through text, as a file gives them back.
-        let settings = serde_json::to_string(settings).and_then(|text| serde_json::from_str(&text));
+        let wrong = |why: String| Error::InvalidInput(format!("settings of a run: {why}"));
+        // An integer above 64 bits is an error here; through text it would be rounded.
+        let settings = serde_json::to_value(settings).map_err(|error| wrong(error.to_string()))?;
+        let back = serde_json::from_str::<Value>(&settings.to_string());
+        if back.map_err(|error| wrong(error.to_string()))? != settings {
+            return Err(wrong("they do not come back from text unchanged".into()));
+        }
         Ok(Self {
-            settings: settings
-                .map_err(|error| Error::InvalidInput(format!("settings of a run: {error}")))?,
+            settings,
             inputs: BTreeMap::new(),
             program,
         })
@@ -239,7 +244,13 @@ impl StateFile {
     }
 
     /// Replace the file. A run that found a file has to [`load`](Self::load) it first.
-    pub fn save(&self, stage: &str, content: &impl Serialize) -> Result<()> {
+    ///
+    /// Content that would not come back equal is refused, and the old file stays: JSON has no
+    /// NaN and no infinity.
+    pub fn save<T>(&self, stage: &str, content: &T) -> Result<()>
+    where
+        T: Serialize + DeserializeOwned + PartialEq,
+    {
         let failed = |error: serde_json::Error| Error::Cache(format!("a state: {error}"));
         let body = Body {
             identity: self.identity.clone(),
@@ -248,6 +259,15 @@ impl StateFile {
             content: serde_json::to_value(content).map_err(failed)?,
         };
         let body = serde_json::to_string(&body).map_err(failed)?;
+        let back =
+            serde_json::from_str::<Body>(&body).and_then(|back| T::deserialize(back.content));
+        if !back.is_ok_and(|back| back == *content) {
+            return Err(Error::Cache(format!(
+                "state file {}: the content of stage {stage} would not come back from the file \
+                 as it is, for example because a number is not finite; nothing was written",
+                self.path.display()
+            )));
+        }
         let mut name = self.path.clone().into_os_string();
         name.push(".new");
         let new = PathBuf::from(name);

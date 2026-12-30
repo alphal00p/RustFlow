@@ -1752,6 +1752,9 @@ fn a_relation_removes_a_false_pole_from_the_way() {
     let source = related(false).record();
     assert_eq!(source.dimension(), 2);
     let at = point(&[from.clone(), 1.into()]);
+    let (_, report) = source.start(&at, &lanes, &values, 32).unwrap();
+    let error = report.refuse_contradiction(5.0).unwrap_err().to_string();
+    assert!(error.contains("nothing tested"), "{error}");
     let start = LaneBoundary::supplied(&source, at.clone(), lanes.clone(), values.clone(), 32);
     let error = go(&source, &start).expect_err("a transport over a pole");
     assert!(error.to_string().contains("no convergence"), "{error}");

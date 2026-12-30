@@ -101,10 +101,13 @@ pub enum Regular {
     /// It is smaller than what rounding leaves of the singular parts, `2^below_log2`. It can be
     /// zero, but nothing here shows that; it is never given as the value zero.
     BelowNoise { below_log2: f64 },
+    /// It is larger than that, but fewer of its bits are certain than were asked for. No
+    /// missing power shows above `2^noise_log2`.
+    NearNoise { noise_log2: f64 },
 }
 
-/// Numbers in a state file: precision, real and imaginary part in hexadecimal digits.
-type Text = (u32, String, String);
+/// Numbers in a state file: precision and hexadecimal digits of real and imaginary part.
+type Text = [(u32, String); 2];
 
 #[derive(Serialize, Deserialize)]
 struct Stored {
@@ -123,8 +126,7 @@ pub struct Turns {
 impl From<Turns> for Stored {
     fn from(turns: Turns) -> Self {
         let text = |value: &Complex| {
-            let part = |part: &Float| part.to_string_radix(16, None);
-            (value.prec().0, part(value.real()), part(value.imag()))
+            [value.real(), value.imag()].map(|part| (part.prec(), part.to_string_radix(16, None)))
         };
         let lane = |lane: &Vec<Complex>| lane.iter().map(text).collect();
         let vector = |lanes: &Vec<Vec<Complex>>| lanes.iter().map(lane).collect();
@@ -140,13 +142,11 @@ impl TryFrom<Stored> for Turns {
 
     /// The same tests as when the turns were made.
     fn try_from(stored: Stored) -> Result<Self> {
-        let number = |(bits, re, im): &Text| {
-            let part = |text: &String| match Float::parse_radix(text, 16) {
-                Ok(value) if (2..1 << 24).contains(bits) => Ok(Float::with_val(*bits, value)),
-                _ => Err(Error::Cache("a stored turn has no numbers".into())),
-            };
-            Ok(Complex::with_val(*bits, (part(re)?, part(im)?)))
+        let part = |(bits, text): &(u32, String)| match Float::parse_radix(text, 16) {
+            Ok(value) if (1..1 << 24).contains(bits) => Ok(Float::with_val(*bits, value)),
+            _ => Err(Error::Cache("a stored turn has no numbers".into())),
         };
+        let number = |[re, im]: &Text| Ok(Complex::from((part(re)?, part(im)?)));
         let lane = |lane: &Vec<Text>| lane.iter().map(number).collect::<Result<Vec<_>>>();
         let vector = |lanes: &Vec<Vec<Text>>| lanes.iter().map(lane).collect::<Result<Vec<_>>>();
         let mut vectors = stored.vectors.iter().map(vector);
@@ -200,7 +200,7 @@ impl Turns {
 
     /// Add the vector after one more turn. `tail_log2` is the largest tail of a series of this
     /// turn over its largest term. The line in `log` is written first; then a tail above
-    /// `limit_log2`, or one that is no number, refuses the turn.
+    /// `limit_log2`, one that is no number, or a limit that is not finite refuses the turn.
     pub fn push(
         &mut self,
         vector: Vec<Vec<Complex>>,
@@ -221,7 +221,7 @@ impl Turns {
         let first = &self.vectors[0];
         let shape = self.check(&vector, first.len(), first[0].len());
         // False if one of them is no number.
-        let small = tail_log2 <= limit_log2;
+        let small = limit_log2.is_finite() && tail_log2 <= limit_log2;
         let record = TurnRecord {
             turn: self.vectors.len(),
             tail_log2: tail_log2.to_string(),
@@ -232,8 +232,9 @@ impl Turns {
         shape?;
         if !small {
             return Err(Error::Accuracy(format!(
-                "turn {} is refused: tail 2^{tail_log2:.1}, limit 2^{limit_log2:.1}; a pole of \
-                 the matrix lies near this circle, take another one",
+                "turn {} is refused: tail 2^{tail_log2:.1}, limit 2^{limit_log2:.1}, which has \
+                 to be finite; if the tail is too large, a pole of the matrix lies near this \
+                 circle: take another one",
                 record.turn
             )));
         }
@@ -258,12 +259,23 @@ impl Turns {
     /// `w` for each power. That takes one turn for every power, and this needs **one more**: a
     /// power that is not named changes between the first and the second set of turns. If it is
     /// `x^(+-eps)`, the one that changes least, the error of the value is the change over
-    /// `|1 - exp(2 pi i eps)|`; this estimate has to be below `2^-bits` of the value. If not,
-    /// a power is missing or the vectors are not good enough, and there is no value for any
-    /// function.
+    /// `|1 - exp(2 pi i eps)|`; this estimate has to be below `2^-bits` of the value. If it is
+    /// not, and more than the noise, a power is missing or the vectors are not good enough, and
+    /// there is no value for any function.
+    ///
+    /// **The estimate holds for one missing power.** Several that nearly cancel each other at
+    /// small `eps`, as poles in `eps` do, change by a factor of about `2 pi eps` less for each
+    /// one more. With 60 bits asked for, two leave an error of `2^-53` at `eps = 1/601` and of
+    /// `2^-33` at `10^-9`, three `2^-47` and `2^-6`. Ask for `log2(1 / (2 pi |eps|))` more
+    /// `bits` for each further power that could be missing.
+    ///
+    /// If powers are named and one turn changes no function by more than the noise, the circle
+    /// misses the end point or the turn was not made: this is refused. Without named powers it
+    /// is what a regular vector does, and nothing shows the difference.
     ///
     /// `noise_bits` is how many bits of the vectors are good. A regular part below that is
-    /// [`Regular::BelowNoise`].
+    /// [`Regular::BelowNoise`], one with fewer than `bits` bits above it
+    /// [`Regular::NearNoise`]; the other functions still have their values.
     pub fn regular_part(
         &self,
         powers: &[SingularPower],
@@ -303,6 +315,30 @@ impl Turns {
         let long = values.map(|value| value.prec().0).max().unwrap_or(64) + 64;
         let factors = powers.iter().map(|power| power.factor(eps, long));
         let factors = factors.collect::<Result<Vec<_>>>()?;
+        // Every turn has to change some function, relative to the largest size of that function.
+        let size_of = |function: usize| {
+            let sizes = self
+                .vectors
+                .iter()
+                .map(|vector| size(&vector[lane][function]));
+            sizes.fold(f64::NEG_INFINITY, f64::max)
+        };
+        let still = |(turn, pair): (usize, &[Vec<Vec<Complex>>])| {
+            let same = |(function, (a, b)): (usize, (&Complex, &Complex))| {
+                let change = size(&Complex::with_val(long, b - a));
+                change <= size_of(function) - f64::from(noise_bits)
+            };
+            let mut both = pair[0][lane].iter().zip(&pair[1][lane]).enumerate();
+            both.all(same).then_some(turn + 1)
+        };
+        let still = self.vectors.windows(2).enumerate().find_map(still);
+        if let (Some(turn), Some(power)) = (still, powers.first()) {
+            return Err(Error::Accuracy(format!(
+                "no regular part: turn {turn} changes no function for eps = {eps}, although \
+                 {power} is named; the circle does not go around the end point, or the turn was \
+                 not made"
+            )));
+        }
         let least = SingularPower::new(0, 1).factor(eps, 64)?;
         let gain = -size(&least.1);
         let growth: f64 = factors.iter().map(|(_, missing)| 1.0 - size(missing)).sum();
@@ -313,7 +349,6 @@ impl Turns {
                 .iter()
                 .map(|vector| Complex::with_val(long, &vector[lane][function]))
                 .collect();
-            let largest = all.iter().map(size).fold(f64::NEG_INFINITY, f64::max);
             for (factor, missing) in &factors {
                 let next = all.windows(2).map(|pair| {
                     let rest = Complex::with_val(long, &pair[1] - &pair[0] * factor.clone());
@@ -326,14 +361,23 @@ impl Turns {
                 .windows(2)
                 .map(|pair| size(&Complex::with_val(long, &pair[1] - &pair[0])));
             let change = change.fold(f64::NEG_INFINITY, f64::max) + gain;
-            let noise = largest + growth + gain - f64::from(noise_bits);
+            // Twice the error of one set of turns, which `growth` contains.
+            let noise = size_of(function) + growth + 1.0 + gain - f64::from(noise_bits);
+            if !all.iter().all(is_finite) {
+                return Err(Error::Numerical(format!(
+                    "no regular part: function {function} for eps = {eps} is not finite"
+                )));
+            }
             let value = all.swap_remove(0);
             let own = size(&value);
-            if change <= own - f64::from(bits) && own > noise {
+            if change.max(noise) <= own - f64::from(bits) {
                 return Ok(Regular::Value(value));
             }
-            if change <= noise && own <= noise {
-                return Ok(Regular::BelowNoise { below_log2: noise });
+            if change <= noise {
+                return Ok(match own <= noise {
+                    true => Regular::BelowNoise { below_log2: noise },
+                    false => Regular::NearNoise { noise_log2: noise },
+                });
             }
             Err(Error::Accuracy(format!(
                 "no regular part: function {function} for eps = {eps} changes with the set of \

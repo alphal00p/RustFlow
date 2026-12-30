@@ -200,6 +200,9 @@ supports persistent transport caches across processes.
   sparse linear system, for example the integration-by-parts identities of a family with the
   derivatives of its masters: one elimination is recorded modulo a prime and repeated
   with real numbers at every point, for several values of epsilon side by side.
+- [`guards`](docs/run-guards.md) are parts for programs that run a flow in steps: a state file
+  bound to settings, inputs and program, a test of start values in their own equations, and
+  turns around a singular end point that one more turn has to confirm.
 - [`contour::PrescribedContour`](docs/prescribed-contours.md) constructs real-axis
   detours from explicit polynomial prescriptions, retaining exact root identities
   and certified isolation disks from Symbolica.

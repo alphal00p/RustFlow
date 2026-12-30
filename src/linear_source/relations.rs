@@ -46,7 +46,15 @@ impl StartReport {
     /// Refuse start values that contradict their stated accuracy by more than `digits`
     /// digits: they belong to another point, another normalisation or another integral more
     /// often than their errors were stated a little too small.
+    ///
+    /// Without relations nothing is tested, and that is an error too: ask [`Self::measured`]
+    /// before.
     pub fn refuse_contradiction(&self, digits: f64) -> Result<()> {
+        if self.measured.is_none() {
+            return Err(Error::InvalidInput(
+                "nothing tested: the system has no relations between the start values".into(),
+            ));
+        }
         let missing = f64::from(self.stated) - self.digits;
         if missing <= digits {
             return Ok(());

@@ -23,9 +23,16 @@ pub struct StartCheck {
 /// `2^-bits`, numbers that are not finite, and functions that are zero with their derivative,
 /// unless `zeros` names them.
 ///
-/// The matrix has to be computed anew at this point, not from the series that gave the values.
-/// The check does not see a factor common to all functions that depend on each other, nor
-/// any other solution of the same equations: only a second source of the start values does.
+/// The matrix has to be computed anew at this point, not from the series that gave the values,
+/// with every entry set and to at least `bits` bits; another one is refused.
+///
+/// The check does not see
+/// * a factor common to all functions that depend on each other, nor any other solution of the
+///   same equations: only a second source of the start values does;
+/// * an error of a function that shows only in the equation of a much larger one, where it is
+///   small beside the size of that one;
+/// * anything if `scale` is much too small: the rest is multiplied by it, the values are not;
+/// * anything if the derivatives were computed as `A y`: take them from the series.
 pub fn check_start(
     pattern: &BlockPattern,
     matrix: &SampleValues,
@@ -44,6 +51,7 @@ pub fn check_start(
              the same lanes"
         )));
     }
+    matrix.check(pattern.entries().len(), values.len(), bits)?;
     if !scale.is_finite() || *scale <= 0 {
         return Err(Error::InvalidInput(
             "the scale of the start is a length: positive and finite".into(),
