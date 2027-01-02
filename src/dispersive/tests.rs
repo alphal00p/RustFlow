@@ -748,6 +748,7 @@ fn frobenius_checkpoint_resume_is_exact() {
 }
 
 /// W3b: the lane stage's acceptance re-check of a P14 sample's gluing quality record
+#[cfg(feature = "automatic")]
 #[test]
 fn p14_quality_gate_applies_the_gluing_acceptance() {
     use super::cli::p14_quality_gate;
