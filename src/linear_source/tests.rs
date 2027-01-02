@@ -1338,6 +1338,9 @@ fn a_fault_of_the_arithmetic_is_seen_by_the_second_one() {
         for disturbed in [None, Some(100)] {
             assert!(faulty.plan.table(limbs, disturbed, &values).usable());
         }
+        let entries = faulty.pattern().entries().len();
+        let mut all = SampleValues::new(entries, 8, 700).unwrap();
+        faulty.plan.carried(limbs, &values, &faulty.zero, &mut all);
     }
     for (_, values) in &mut faulty.plan.fixed {
         values

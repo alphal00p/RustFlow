@@ -64,6 +64,8 @@ use symbolica::domains::{
 use symbolica::poly::polynomial::MultivariatePolynomial;
 use symbolica::prelude::{Atom, AtomView, Symbol};
 
+#[cfg(target_arch = "x86_64")]
+mod carried;
 mod coefficient;
 mod control;
 mod floats;
@@ -74,6 +76,8 @@ mod program;
 mod record;
 mod relations;
 mod replay;
+#[cfg(target_arch = "x86_64")]
+mod residues;
 mod sample;
 #[cfg(test)]
 mod tests;

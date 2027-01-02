@@ -1,8 +1,8 @@
 //! The matrix on one line, and rows for given linear combinations at one point.
 use super::coefficient::{Coefficient, OnLine, evaluate};
-use super::lengths::{MOST, Plan, Rounded, Values, agreement, rounded};
+use super::lengths::{MOST, Plan, Rounded, Values, agreement, bits_of, rounded};
 use super::limbs::LIMB_BITS;
-use super::loss::{Lengths, Unknown};
+use super::loss::{Lengths, MARGIN, Unknown};
 use super::program::{Program, Target};
 use super::{Random, SystemSource};
 use crate::collocation::{
@@ -51,11 +51,44 @@ pub(super) struct SystemLine<'a> {
     derived: Vec<(u32, Vec<(OnLine, OnLine)>)>,
     /// Entries that vanish at every point, for all lanes of the first entry, then
     /// of the next.
-    zero: Vec<bool>,
+    pub(super) zero: Vec<bool>,
     /// Why there are no samples: a pivot vanishes at every point in some lane.
     special: Option<String>,
-    /// The loss from which the lengths are guessed.
-    guess: OnceLock<std::result::Result<u32, String>>,
+    /// The losses from which the lengths are guessed.
+    guess: OnceLock<std::result::Result<Guess, String>>,
+}
+
+/// Losses at points of a line in the order of the points.
+#[derive(Clone, Debug)]
+struct Guess(Vec<(f64, u32)>);
+
+impl Guess {
+    /// Bits beyond the guess at one point. A length that is too short costs a second
+    /// replay, one that is too long a quarter of one.
+    const RESERVE: u32 = 4;
+
+    /// The loss in the middle of the measured ones.
+    fn usual(&self) -> u32 {
+        let mut losses: Vec<u32> = self.0.iter().map(|x| x.1).collect();
+        losses.sort_unstable();
+        losses[losses.len() / 2]
+    }
+
+    /// The loss at a point: on straight lines between the measured ones.
+    fn at(&self, x: f64) -> u32 {
+        let after = self.0.partition_point(|point| point.0 < x);
+        let loss = |index: usize| f64::from(self.0[index].1);
+        let guess = if after == 0 {
+            loss(0)
+        } else if after == self.0.len() {
+            loss(after - 1)
+        } else {
+            let (from, to) = (self.0[after - 1].0, self.0[after].0);
+            let part = (x - from) / (to - from);
+            loss(after - 1) + part * (loss(after) - loss(after - 1))
+        };
+        guess.ceil() as u32 + Self::RESERVE
+    }
 }
 
 /// Refuse a number of bits beyond any use.
@@ -314,8 +347,8 @@ impl SystemSource {
             )
         })?;
         let mut zero = vec![];
-        for (lane, value) in lanes.values.iter().enumerate() {
-            let exact = line.plan.exact(lane, &values, None);
+        let exact = line.plan.exact_lanes(&values);
+        for (lane, (value, exact)) in lanes.values.iter().zip(exact).enumerate() {
             let exact = exact.ok_or_else(super::unlucky)?;
             if let Some(row) = exact.zero_pivot {
                 let why = self.no_pivot(row, "on the whole line", value);
@@ -383,23 +416,28 @@ impl SystemLine<'_> {
         Some(out)
     }
 
-    /// The loss at points of the line that do not depend on the samples: the middle
-    /// one of three. It serves to guess lengths and is no statement on any sample.
+    /// The loss at points of the line that do not depend on the samples. It serves to
+    /// guess lengths and is no statement on any sample.
     ///
     /// At the first of them one lane is also computed with ordinary numbers: a fault
     /// of the arithmetic with limbs, which its own lengths may share, is seen.
-    fn guess(&self) -> Result<u32> {
+    fn guess(&self) -> Result<Guess> {
         if let Some(why) = &self.special {
             return Err(Error::Numerical(why.clone()));
         }
         let guess = self.guess.get_or_init(|| {
-            let mut found = vec![];
+            let mut found: Vec<(f64, u32)> = vec![];
             let mut why = "the matrix has a pole at every point that was tried on this line".into();
             for points in POINTS {
                 for point in points {
                     let Some(at) = self.values(&Rational::from(point)) else {
                         continue;
                     };
+                    let x = Rational::from(point).to_f64();
+                    if let Some(loss) = self.loss_at_once(&at, found.is_empty()) {
+                        found.push((x, loss.map_err(str::to_owned)?));
+                        break;
+                    }
                     let guess = Lengths::new(0, 0);
                     let settled = match self.plan.settle(&at, &self.zero, 0, guess, None) {
                         Err(Unknown::Pivot(_)) => continue,
@@ -418,14 +456,43 @@ impl SystemLine<'_> {
                             return Err("two ways to compute the matrix do not agree".into());
                         }
                     }
-                    found.push(settled.guess);
+                    found.push((x, settled.guess));
                     break;
                 }
             }
-            found.sort_unstable();
-            found.get(found.len() / 2).copied().ok_or(why)
+            found.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            (!found.is_empty()).then_some(Guess(found)).ok_or(why)
         });
         guess.clone().map_err(Error::Accuracy)
+    }
+
+    /// The loss at one point from a replay that carries it, `None` if that is not
+    /// possible; the error says that it does not agree with ordinary numbers, if this
+    /// is to be `controlled`.
+    fn loss_at_once(
+        &self,
+        at: &Values,
+        controlled: bool,
+    ) -> Option<std::result::Result<u32, &'static str>> {
+        // Enough for nearly every loss, and no longer than a sample.
+        const LIMBS: u32 = 5;
+        let guess = LIMB_BITS * LIMBS - MARGIN;
+        let lanes = self.plan.lanes;
+        let mut out = SampleValues::new(self.plan.entries(), lanes, LIMB_BITS * LIMBS).ok()?;
+        let (limbs, (loss, lane)) = self
+            .plan
+            .settle_at_once(at, &self.zero, 0, guess, &mut out)?;
+        if controlled {
+            let good = bits_of(limbs).saturating_sub(loss + MARGIN);
+            let other = self.plan.second_opinion(limbs, lane, &rounded(at, limbs));
+            for (entry, other) in other.iter().enumerate() {
+                let index = entry * lanes + lane;
+                if !self.zero[index] && agreement(&out.real_part(index), other) < good {
+                    return Some(Err("two ways to compute the matrix do not agree"));
+                }
+            }
+        }
+        Some(Ok(loss))
     }
 
     /// Why an entry cannot be computed.
@@ -512,13 +579,27 @@ impl SystemLine<'_> {
         out: &mut [SampleValues],
     ) -> Result<Vec<SampleReport>> {
         check_bits(bits)?;
-        let lengths = Lengths::new(bits, self.guess()?);
+        let guess = self.guess()?;
+        let lengths = Lengths::new(bits, guess.usual());
         let mut reports = vec![POLE; points.len()];
         let regular: Vec<(usize, Values)> = points
             .iter()
             .enumerate()
             .filter_map(|(point, x)| Some((point, self.values(x)?)))
             .collect();
+        let mut regular = regular;
+        regular.retain(|(point, at)| {
+            let out = &mut out[*point];
+            let guess = guess.at(points[*point].to_f64());
+            let settled = self.plan.settle_at_once(at, &self.zero, bits, guess, out);
+            if settled.is_some() {
+                reports[*point] = SampleReport::default();
+            }
+            settled.is_none()
+        });
+        if regular.is_empty() {
+            return Ok(reports);
+        }
         let round = |(_, at): &(usize, Values)| rounded(at, lengths.value);
         let at: Vec<Rounded> = regular.iter().map(round).collect();
         let at: Vec<&Rounded> = at.iter().collect();

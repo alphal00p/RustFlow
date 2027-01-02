@@ -8,6 +8,8 @@
 //! without loss. The factorisation is repeated in long arithmetic if the
 //! corrections do not converge.
 use super::arithmetic::{Sum, Words, largest_product, scaled};
+#[cfg(target_arch = "x86_64")]
+use super::batch::{self, Batch, Eight, Equations};
 use super::grid::Grid;
 use super::{BlockPattern, SampleValues};
 use crate::{Error, Result, RunContext};
@@ -57,8 +59,8 @@ impl Carried {
     }
 }
 /// Bits that every correction must gain.
-const LEAST_GAIN: i32 = 3;
-const MAX_CORRECTIONS: usize = 400;
+pub(super) const LEAST_GAIN: i32 = 3;
+pub(super) const MAX_CORRECTIONS: usize = 400;
 /// Largest number of equations of a block: 8 GiB for real factors in binary64. Factors in
 /// longer numbers take about 112 bytes for every entry, fourteen times as much.
 const MAX_UNKNOWNS: usize = 32_768;
@@ -1078,61 +1080,88 @@ fn quotient(a: &[Pair], b: &[Pair], m: usize) -> Option<Vec<Pair>> {
 
 /// Solve one cell in one lane. `K` words, `W = K + 2`.
 pub(super) fn solve<const K: usize, const W: usize>(problem: &Problem<'_>) -> Result<Solution> {
-    let n = problem.grid.len();
-    let dimension = problem.start.len();
-    let mut state = State::<K, W> {
-        values: Vector::new(K, dimension * n),
-        checked: problem
-            .checks
-            .iter()
-            .map(|_| Vector::new(K, dimension))
-            .collect(),
-        errors: [
-            vec![0.0; dimension * n * problem.carried.count()],
-            vec![0.0; dimension * n * problem.carried.count()],
-        ],
-        inherited: vec![0.0; dimension * n],
-        defect: vec![0.0; dimension * n],
-        tail: vec![0.0; dimension],
-        scale: vec![0.0; dimension],
-        driven: vec![0.0; dimension],
-        open: Vec::new(),
-        lost: match problem.growth_tested && problem.jumps.is_empty() {
-            true => [(); 2].map(|()| vec![0.0; dimension * n * PROBES]),
-            false => Probes::default(),
-        },
-        tests: match problem.growth_tested && problem.jumps.is_empty() {
-            true => vec![(0.0, 0.0); dimension * n * TESTS],
-            false => Vec::new(),
-        },
-        work: Work::default(),
-        problem,
-    };
-    for (component, value) in problem.start.iter().enumerate() {
-        state.values.set(component * n, value);
-    }
+    let mut state = State::<K, W>::new(problem);
     for block in &problem.layout.blocks {
-        let factorisation = state.block(block)?;
-        state.measure(block, &factorisation);
-        // It does not depend on the jumps, and a cell is solved without them first.
-        if problem.growth_tested && problem.jumps.is_empty() {
-            let open = state.open(block, &factorisation);
-            state.open.push(open);
-            state.lose(block, &factorisation);
+        state.block_alone(block)?;
+    }
+    Ok(state.solution())
+}
+
+/// Solve one cell in up to eight lanes, whose problems differ in the lane only. A block
+/// that the batch refuses is solved in one lane after the other.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn solve_together<const K: usize, const W: usize>(
+    problems: &[Problem<'_>],
+    batch: Batch,
+) -> Result<Vec<Solution>> {
+    let mut states = problems.iter().map(State::<K, W>::new).collect::<Vec<_>>();
+    let problem = &problems[0];
+    // The test of the growth of errors needs the factors of every lane.
+    let alone = problem.long || problem.growth_tested && problem.jumps.is_empty();
+    let derivative = (!alone)
+        .then(|| batch.derivative(problem.grid, problem.bits))
+        .flatten();
+    for block in &problem.layout.blocks {
+        problem.context.cancellation.check()?;
+        let solved = derivative.as_ref().and_then(|derivative| {
+            // Unused lanes repeat the last one.
+            let state = |lane: usize| &states[lane.min(states.len() - 1)];
+            let equations = Equations {
+                block,
+                grid: problem.grid,
+                samples: problem.samples,
+                lane: std::array::from_fn(|lane| state(lane).problem.lane),
+                lanes: problem.lanes,
+                bits: problem.bits,
+            };
+            let right = (0..batch::LANES)
+                .map(|lane| state(lane).right_hand_side(block))
+                .collect::<Vec<_>>();
+            batch.solve(&equations, derivative, &right)
+        });
+        let Some(solved) = solved else {
+            for state in &mut states {
+                state.block_alone(block)?;
+            }
+            continue;
+        };
+        let scales = &solved.factors.scales;
+        let mut rights = Vec::with_capacity(states.len());
+        for (state, values) in states.iter_mut().zip(&solved.values) {
+            state.take(block, values, solved.corrections);
+            let defects = state.sizes_and_defects(block);
+            rights.push(state.errors_right(block, scales, &defects));
+        }
+        // Real and imaginary parts next to each other, unless the latter are zero.
+        let imaginary = |right: &(Probes, Vec<f64>)| right.0[1].iter().any(|&x| x != 0.0);
+        let parts = 1 + usize::from(rights.iter().any(imaginary));
+        let count = problem.carried.count();
+        let length = rights[0].0[0].len();
+        let mut together = vec![Eight::default(); length * parts];
+        for (lane, (right, _)) in rights.iter().enumerate() {
+            for (part, right) in right.iter().enumerate().take(parts) {
+                let rows = together.chunks_exact_mut(parts * count);
+                for (to, from) in rows.zip(right.chunks_exact(count)) {
+                    for (to, from) in to[part * count..].iter_mut().zip(from) {
+                        to.0[lane] = *from;
+                    }
+                }
+            }
+        }
+        batch.substitute(&solved.factors, &mut together, parts * count);
+        for (lane, (state, (right, least))) in states.iter_mut().zip(&mut rights).enumerate() {
+            for (part, right) in right.iter_mut().enumerate().take(parts) {
+                let rows = together.chunks_exact(parts * count);
+                for (from, to) in rows.zip(right.chunks_exact_mut(count)) {
+                    for (from, to) in from[part * count..].iter().zip(to) {
+                        *to = from.0[lane];
+                    }
+                }
+            }
+            state.take_errors(block, right, least);
         }
     }
-    Ok(Solution {
-        values: state.values,
-        inherited: state.inherited,
-        defect: state.defect,
-        tail: state.tail,
-        scale: state.scale,
-        driven: state.driven,
-        open: state.open,
-        probes: state.errors,
-        lost: state.lost,
-        work: state.work,
-    })
+    Ok(states.into_iter().map(State::solution).collect())
 }
 
 struct State<'a, const K: usize, const W: usize> {
@@ -1158,7 +1187,88 @@ struct State<'a, const K: usize, const W: usize> {
     work: Work,
 }
 
-impl<const K: usize, const W: usize> State<'_, K, W> {
+impl<'a, const K: usize, const W: usize> State<'a, K, W> {
+    fn new(problem: &'a Problem<'a>) -> Self {
+        let n = problem.grid.len();
+        let dimension = problem.start.len();
+        let mut state = Self {
+            values: Vector::new(K, dimension * n),
+            checked: problem
+                .checks
+                .iter()
+                .map(|_| Vector::new(K, dimension))
+                .collect(),
+            errors: [
+                vec![0.0; dimension * n * problem.carried.count()],
+                vec![0.0; dimension * n * problem.carried.count()],
+            ],
+            inherited: vec![0.0; dimension * n],
+            defect: vec![0.0; dimension * n],
+            tail: vec![0.0; dimension],
+            scale: vec![0.0; dimension],
+            driven: vec![0.0; dimension],
+            open: Vec::new(),
+            lost: match problem.growth_tested && problem.jumps.is_empty() {
+                true => [(); 2].map(|()| vec![0.0; dimension * n * PROBES]),
+                false => Probes::default(),
+            },
+            tests: match problem.growth_tested && problem.jumps.is_empty() {
+                true => vec![(0.0, 0.0); dimension * n * TESTS],
+                false => Vec::new(),
+            },
+            work: Work::default(),
+            problem,
+        };
+        for (component, value) in problem.start.iter().enumerate() {
+            state.values.set(component * n, value);
+        }
+        state
+    }
+
+    fn solution(self) -> Solution {
+        Solution {
+            values: self.values,
+            inherited: self.inherited,
+            defect: self.defect,
+            tail: self.tail,
+            scale: self.scale,
+            driven: self.driven,
+            open: self.open,
+            probes: self.errors,
+            lost: self.lost,
+            work: self.work,
+        }
+    }
+
+    /// Solve a block and carry the errors through it.
+    fn block_alone(&mut self, block: &Block) -> Result<()> {
+        let factorisation = self.block(block)?;
+        let defects = self.sizes_and_defects(block);
+        let ([mut real, mut imaginary], least) =
+            self.errors_right(block, &factorisation.scales, &defects);
+        factorisation.solve(&mut real, &mut imaginary, self.problem.carried.count());
+        self.take_errors(block, &[real, imaginary], &least);
+        // It does not depend on the jumps, and a cell is solved without them first.
+        if self.problem.growth_tested && self.problem.jumps.is_empty() {
+            let open = self.open(block, &factorisation);
+            self.open.push(open);
+            self.lose(block, &factorisation);
+        }
+        Ok(())
+    }
+
+    /// Store the solution of a block, `[(node - 1) * functions + function]`.
+    #[cfg(target_arch = "x86_64")]
+    fn take(&mut self, block: &Block, values: &Vector, corrections: usize) {
+        let (n, m) = (self.problem.grid.len(), block.components.len());
+        for row in 0..values.real.len() {
+            let place = block.components[row % m] * n + row / m + 1;
+            self.values.real.copy(place, &values.real, row);
+            self.values.imaginary.copy(place, &values.imaginary, row);
+        }
+        self.work.corrections = self.work.corrections.max(corrections);
+    }
+
     /// Solve a block and return its factorised equations.
     fn block(&mut self, block: &Block) -> Result<Factorisation> {
         let singular = || {
@@ -1405,9 +1515,9 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
         }
     }
 
-    /// Sizes, last coefficients, defects at the checks and propagated errors of
-    /// a block that has been solved.
-    fn measure(&mut self, block: &Block, factorisation: &Factorisation) {
+    /// Sizes, last coefficients and defects at the checks of a block that has been solved;
+    /// the defects are returned.
+    fn sizes_and_defects(&mut self, block: &Block) -> Vec<f64> {
         let problem = self.problem;
         let (grid, lanes, lane) = (problem.grid, problem.lanes, problem.lane);
         let (n, m) = (grid.len(), block.components.len());
@@ -1485,7 +1595,7 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
                 *defect = defect.max(value.modulus(0) * check.slope * problem.gaps);
             }
         }
-        self.propagate(block, factorisation, &defects);
+        defects
     }
 
     /// How much of the growth of errors in a block the points leave open, for errors that are
@@ -1881,15 +1991,24 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
     }
 
     /// Carry errors with weights through a block: those of the boundary, and
+    /// Errors with weights are carried through a block: those of the boundary, and
     /// those of earlier cells, defects, samples and rounding. The probes go
     /// through all cells as solutions of the equations; the factor for errors
     /// that add up enters the stated errors only, once and not in every cell.
-    fn propagate(&mut self, block: &Block, factorisation: &Factorisation, defects: &[f64]) {
+    ///
+    /// These are the right-hand sides, whose rows are multiplied by the scales of the
+    /// factors, and the least error of every function.
+    fn errors_right(
+        &mut self,
+        block: &Block,
+        scales: &[i32],
+        defects: &[f64],
+    ) -> (Probes, Vec<f64>) {
         let problem = self.problem;
         let (carried, count) = (problem.carried, problem.carried.count());
         let (grid, lanes, lane) = (problem.grid, problem.lanes, problem.lane);
         let (n, m) = (grid.len(), block.components.len());
-        let size = factorisation.size;
+        let size = scales.len();
         let rounding = scaled(1.0, 2 - problem.bits as i32);
         // The error of a function next to 2^-1022 has no binary64 number any more. It
         // counts as the smallest one, since zero stands for an exact value.
@@ -2006,12 +2125,18 @@ impl<const K: usize, const W: usize> State<'_, K, W> {
         for row in 0..size {
             for part in &mut right {
                 for value in &mut part[row * count..(row + 1) * count] {
-                    *value = scaled(*value, -factorisation.scales[row]);
+                    *value = scaled(*value, -scales[row]);
                 }
             }
         }
-        let [re, im] = &mut right;
-        factorisation.solve(re, im, count);
+        (right, least)
+    }
+
+    /// Store the solutions for the right-hand sides of [`Self::errors_right`].
+    fn take_errors(&mut self, block: &Block, [re, im]: &Probes, least: &[f64]) {
+        let problem = self.problem;
+        let (carried, count) = (problem.carried, problem.carried.count());
+        let (n, m) = (problem.grid.len(), block.components.len());
         for (c, &component) in block.components.iter().enumerate() {
             for node in 1..n {
                 let row = ((node - 1) * m + c) * count;
