@@ -142,6 +142,10 @@
   `Tested`) without `nothing_nearer`, and false poles, where all solutions are regular, cost nothing. See
   `docs/linear-system-source.md`. `SystemSource::on_the_way` says in words what they mean for one way: clear, crossed and regular
   there by a second way, stopped, or not tested.
+- `collocation::cross`: over a true threshold on a straight real way, with samples at real points alone. The solution is taken as
+  a regular part and a regular part times a known power of the distance; the caller states the exponent and the side. A wrong
+  exponent, a logarithm and a wrong place are refused, **a wrong side is not noticed**. `collocation::meetings` lists the walls on
+  a way. See `docs/collocation.md`, "Across a threshold".
 - Differential equations from an unreduced linear system (`linear_source::{LinearSystem, SystemSource}`): a source of `A(x)`
   for transport by collocation that replays one elimination of sparse equations, recorded modulo a 62-bit prime, in
   fixed-point numbers of limbs of 52 bits for eight values of the parameter at once (AVX-512 IFMA if the processor

@@ -285,6 +285,56 @@ A way on which the polynomials do not converge at all is refused with an error t
 the place: a singular point is missing among the walls, the samples are worse than asked
 for, or the options allow too few points or cells.
 
+## Across a threshold
+
+`transport` refuses a way that meets a wall. `cross` passes one wall on a straight real way, if it is a
+threshold at which the solutions are
+
+```text
+y = a(x) + (x - x0)^p b(x),    a, b regular at x0,
+```
+
+with one exponent `p` that is known and no whole number. Then `a' = A a` and `b' = (A - p/(x - x0)) b`, and samples
+of `A` at real points on both sides of `x0` are enough; nothing is sampled at complex points. Both
+parts are polynomials on one cell around `x0`. The start values, and the condition that the equations hold at points
+that are no nodes, fix how much of each part there is.
+
+```rust
+let crossing = Crossing {
+    wall: "s = 9".into(),
+    power: lanes.values.iter().map(|eps| Rational::from(eps * -2)).collect(),
+    order: 1,               // the solution grows at worst like (x - x0)^(p - 1)
+    above: true,            // the form of the wall has a small positive imaginary part
+    least_digits: None,
+    other_places: false,    // true for values that are stored
+};
+let crossed = cross(&source, &start, &target, &crossing, &options, &context)?;
+```
+
+`meetings` lists the walls on a way with their exact places. One call passes one of them: with several, stop
+at a real point between them.
+
+What is noticed, and what is not:
+
+* **The side is not tested by anything.** The other one gives the values of another function, with small errors and
+  `target_met: true`. It has to follow from an argument about the integrals, not from a guess or a setting.
+* A wrong exponent, a wrong place of the wall, a logarithm, or an `order` that is too low leave parts that are
+  not regular. The digits are missed then, which is an error. Whole powers do not matter for `power`; an
+  `order` that is one too high costs about a digit. If in doubt take the higher one.
+* `least_digits` lets a result through that misses the target, with `target_met: false` and its errors.
+* Errors are estimates from two solutions with different numbers of points. The samples of the second one are
+  made worse on purpose, by what they state as lost and four bits more. With `other_places` they are also taken at other
+  points, so that the two solutions share nothing but the equations; this takes 50 to 90 % more time. In 40 tests with
+  known solutions the true errors were below the stated ones.
+* Errors of the start values are carried to the end, as if they were independent of each other, and contained in the
+  errors of the boundary. `target_met` speaks of the sum, `own` and `added` of what the crossing adds, `inherited` of the
+  rest. More points do not help against the rest, so a crossing that adds too little to matter can miss the target
+  because of its start. Two ways with the same start values cannot show that these are wrong: compare them by `added`.
+* Singular points next to the way count as in a transport, see `close_poles`: `target_met` needs a source that
+  knows them, or the statement `nothing_nearer`. One on the way, in the cell with the threshold, is refused, also if
+  all solutions are regular there. One that the points do not resolve asks for more points.
+* The matrix must have no pole at either end of the way. The form of the wall must be real and linear on it.
+
 ## What it cannot see
 
 * **A start value that is wrong in a way the equations allow.** Such an error is

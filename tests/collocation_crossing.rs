@@ -229,6 +229,7 @@ fn crossing(lanes: &LaneSet, order: u32, above: bool) -> Crossing {
         order,
         above,
         least_digits: None,
+        other_places: true,
     }
 }
 
@@ -511,17 +512,23 @@ fn stated_errors_cover_the_roundings_of_the_samples() {
                     guard_digits: guard,
                     ..options(digits)
                 };
-                let result = over(&source, &start, &crossing(&lanes, 1, true), &options).unwrap();
-                let (error, ratio) = errors(&system, &result, true);
-                println!(
-                    "WHERE {place} near {near} digits {digits} guard {guard} lost {lost}: {} points, {} bits, own {:.1e}, misfit {:.1e}, true {error:.1e}, true/stated {ratio:.1e}",
-                    result.report.points,
-                    result.report.working_bits,
-                    result.report.own,
-                    result.report.misfit
-                );
-                worst = worst.max(ratio);
-                assert!(error < 10_f64.powi(-(digits as i32)) * FAIR);
+                for other_places in [true, false] {
+                    let crossing = Crossing {
+                        other_places,
+                        ..crossing(&lanes, 1, true)
+                    };
+                    let result = over(&source, &start, &crossing, &options).unwrap();
+                    let (error, ratio) = errors(&system, &result, true);
+                    println!(
+                        "WHERE {place} near {near} digits {digits} guard {guard} lost {lost} other places {other_places}: {} points, {} bits, own {:.1e}, misfit {:.1e}, true {error:.1e}, true/stated {ratio:.1e}",
+                        result.report.points,
+                        result.report.working_bits,
+                        result.report.own,
+                        result.report.misfit
+                    );
+                    worst = worst.max(ratio);
+                    assert!(error < 10_f64.powi(-(digits as i32)) * FAIR);
+                }
             }
         }
     }
@@ -564,4 +571,168 @@ fn fewer_digits_are_given_on_demand_only_and_with_their_errors() {
         .map(|lane| Rational::from(lane * -4))
         .collect();
     given_up(over(&source, &start, &wrong, &options(16)));
+}
+
+/// A source that knows the zeros of its denominators, or says that it did not find them.
+struct Knowing(SampleSource, Option<Vec<(Rational, Rational)>>);
+struct KnowingLine<'a>(
+    Box<dyn LineConnection + 'a>,
+    Option<Vec<(Rational, Rational)>>,
+);
+
+impl ConnectionSource for Knowing {
+    fn identity(&self) -> &str {
+        self.0.identity()
+    }
+    fn dimension(&self) -> usize {
+        self.0.dimension()
+    }
+    fn walls(&self) -> &[Wall] {
+        self.0.walls()
+    }
+    fn on_line<'a>(&'a self, line: &Line, lanes: &LaneSet) -> Result<Box<dyn LineConnection + 'a>> {
+        // The zeros are places of the variable.
+        let from = &line.from.0[&parameter()].0;
+        let width = Rational::from(&line.to.0[&parameter()].0 - from);
+        let zeros = self.1.as_ref().map(|zeros| {
+            let on_line = |z: &(Rational, Rational)| {
+                let along = Rational::from(&z.0 - from) / &width;
+                (along, Rational::from(&z.1 / &width))
+            };
+            zeros.iter().map(on_line).collect()
+        });
+        Ok(Box::new(KnowingLine(self.0.on_line(line, lanes)?, zeros)))
+    }
+}
+
+impl LineConnection for KnowingLine<'_> {
+    fn pattern(&self) -> &BlockPattern {
+        self.0.pattern()
+    }
+    fn denominator_zeros(&self) -> Option<Vec<(Rational, Rational)>> {
+        self.1.clone()
+    }
+    fn has_denominators(&self) -> bool {
+        true
+    }
+    fn sample(&self, x: &Rational, bits: u32, out: &mut SampleValues) -> Result<SampleReport> {
+        self.0.sample(x, bits, out)
+    }
+}
+
+#[test]
+fn a_target_is_met_only_if_the_singular_points_next_to_the_way_are_known() {
+    let (system, lanes) = (passing(q(3, 8)), lanes(2));
+    let source = || system.source(system.walls(&system.at, true));
+    let start = system.start(&source(), &lanes, true, 60);
+    let strict = crossing(&lanes, 1, true);
+    let silent = CollocationOptions {
+        nothing_nearer: None,
+        ..options(16)
+    };
+    let over = |source: &dyn ConnectionSource, options: &CollocationOptions| {
+        let context = RunContext::default();
+        cross(source, &start, &point(1), &strict, options, &context)
+    };
+    let state = |result: Result<Crossed>| {
+        let result = result.unwrap();
+        let (worst, ratio) = errors(&system, &result, true);
+        assert!(worst < 1e-16 && ratio <= FAIR, "{worst:e} {ratio:e}");
+        println!("{:?}", result.report);
+        (result.report.close_poles, result.report.target_met)
+    };
+    // Nothing known, a statement, and a statement that the points do not test.
+    let plain = source();
+    assert_eq!(state(over(&plain, &silent)), (ClosePoles::NotTested, false));
+    assert_eq!(
+        state(over(&plain, &options(16))),
+        (ClosePoles::Stated, true)
+    );
+    let close = CollocationOptions {
+        nothing_nearer: Some(1e-6),
+        ..options(16)
+    };
+    assert_eq!(state(over(&plain, &close)), (ClosePoles::NotTested, false));
+    // All zeros known: the threshold itself and the far ones.
+    let real = |x: Rational| (x, Rational::new());
+    let mut zeros = vec![real(q(3, 8)), real(q(-1, 1)), real(q(-2, 1)), real(q(3, 1))];
+    let known = |zeros: &[_]| Knowing(source(), Some(zeros.to_vec()));
+    assert_eq!(
+        state(over(&known(&zeros), &silent)),
+        (ClosePoles::Tested, true)
+    );
+    let lost = Knowing(source(), None);
+    assert_eq!(
+        state(over(&lost, &silent)),
+        (ClosePoles::ZerosNotFound, false)
+    );
+    // A pair that is stated, but not in the matrix, far from the threshold: the way is divided,
+    // and the transport of the other part looks at the pair with samples of its own.
+    let pair = |x: Rational| [q(1, 1_000_000), q(-1, 1_000_000)].map(|y| (x.clone(), y));
+    let apart = known(&[zeros.clone(), pair(q(4, 5)).to_vec()].concat());
+    let result = over(&apart, &silent).unwrap();
+    assert!(result.report.cell.1 < 0.8 && result.added.is_none());
+    assert_eq!(state(Ok(result)), (ClosePoles::Tested, true));
+    // Next to the threshold no transport can do that, and the points do not resolve it.
+    let hidden = known(&[zeros.clone(), pair(q(3, 8) + q(1, 1000)).to_vec()].concat());
+    match over(&hidden, &silent) {
+        Ok(result) => {
+            println!("{:?}", result.report);
+            assert!(!result.report.target_met);
+            assert_eq!(result.report.close_poles, ClosePoles::NotTested);
+        }
+        Err(Error::Accuracy(why) | Error::Numerical(why)) => println!("{why}"),
+        Err(other) => panic!("{other:?}"),
+    }
+    // A second singular point on the way, right behind the threshold.
+    zeros.push(real(q(3, 8) + q(1, 1_000_000)));
+    match over(&known(&zeros), &silent) {
+        Err(Error::Unsupported(why)) => println!("{why}"),
+        other => panic!("{:?}", other.map(|r| r.report)),
+    }
+}
+
+#[test]
+fn errors_of_the_start_are_carried_and_no_target_is_met_above_them() {
+    // The crossing adds less than the target, but the start values are good to 10 digits only.
+    let (system, lanes) = (passing(q(3, 8)), lanes(2));
+    let source = system.source(system.walls(&system.at, true));
+    let good = system.start(&source, &lanes, true, 60);
+    let rough = system.start(&source, &lanes, true, 10);
+    let strict = crossing(&lanes, 1, true);
+    let exact = over(&source, &good, &strict, &options(16)).unwrap();
+    let result = over(&source, &rough, &strict, &options(16)).unwrap();
+    let report = &result.report;
+    println!("{report:?}");
+    assert!(exact.report.target_met && !report.target_met);
+    assert!(report.own < 1e-16 && report.inherited > 1e-11 && report.total >= report.inherited);
+    // The values do not depend on the stated errors, and what the crossing adds neither.
+    assert_eq!(exact.boundary.values, result.boundary.values);
+    let (added, errors) = (result.added.as_ref().unwrap(), &result.boundary.errors);
+    for (added, errors) in added.iter().flatten().zip(errors.iter().flatten()) {
+        assert!(*added < 1e-3 * errors);
+    }
+    // Start values moved by their errors change the end by what is stated, and by no less than
+    // a hundredth of it.
+    let mut largest = 0.0_f64;
+    for signs in 0..1 << N {
+        let mut moved = rough.clone();
+        for (values, errors) in moved.values.iter_mut().zip(&rough.errors) {
+            for (c, (value, error)) in values.iter_mut().zip(errors).enumerate() {
+                *value += if signs >> c & 1 == 1 { *error } else { -error };
+            }
+        }
+        let other = over(&source, &moved, &strict, &options(16)).unwrap();
+        for lane in 0..lanes.values.len() {
+            for (c, error) in errors[lane].iter().enumerate() {
+                let (a, b) = (
+                    &other.boundary.values[lane][c],
+                    &result.boundary.values[lane][c],
+                );
+                largest = largest.max(difference(a, b) / error);
+            }
+        }
+    }
+    println!("moved start values: {largest:.2} of the stated error");
+    assert!((0.01..=FAIR).contains(&largest), "{largest}");
 }

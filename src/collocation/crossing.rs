@@ -17,8 +17,8 @@ use super::planner::{LARGEST_RATE, LEAST_RATE, best_cell, restriction, wall_zero
 use super::solver::threshold::{Passed, Test, Threshold, pass};
 use super::solver::{Layout, worse};
 use super::{
-    CollocationOptions, ConnectionSource, ExactPoint, LaneBoundary, Line, LineConnection,
-    SampleValues, Wall, plan, transport,
+    ClosePoles, CollocationOptions, CollocationReport, ConnectionSource, ExactPoint, LaneBoundary,
+    Line, LineConnection, SampleValues, Wall, plan, transport,
 };
 use crate::{Error, Result, RunContext};
 use rug::{Complex, Float, Rational, ops::Pow};
@@ -39,6 +39,11 @@ pub struct Crossing {
     /// If the digits of the options are not reached, values with at least this many are given all
     /// the same, with `target_met: false` in the report and their errors. `None`: an error.
     pub least_digits: Option<u32>,
+    /// Whether the errors come from a second solution with samples at other places, which has
+    /// nothing in common with the first but the equations. It takes 50 to 90 % more time, for
+    /// values that are stored and used again. Otherwise the second solution has the same samples,
+    /// made worse on purpose.
+    pub other_places: bool,
 }
 
 /// A wall that a way meets.
@@ -56,14 +61,19 @@ pub struct Meeting {
 /// The values behind a threshold.
 #[derive(Clone, Debug)]
 pub struct Crossed {
-    /// Its errors are estimates, see [`CrossingReport`].
+    /// Its errors are estimates, see [`CrossingReport`]: those of the start, carried over the
+    /// threshold, and what the crossing adds itself.
     pub boundary: LaneBoundary,
+    /// What the crossing adds itself, by lane and function, without the errors of the start: two
+    /// ways from the same start values should not differ by more. `None` if the way was divided.
+    pub added: Option<Vec<Vec<f64>>>,
     pub report: CrossingReport,
 }
 
 /// What a way over a threshold has taken and reached. All errors are relative to the largest
 /// modulus of the value at the start of the cell and of both parts at its end.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct CrossingReport {
     /// Place of the threshold on the way.
     pub at: f64,
@@ -75,12 +85,15 @@ pub struct CrossingReport {
     pub working_bits: u32,
     /// The most bits that a sample of the cell has stated as lost.
     pub lost_bits: u32,
-    /// Largest difference between the solution with all nodes and two others with four less: one
-    /// with samples that were made worse by 4 bits and by those that they state as lost, and, when
-    /// that one meets the target, one with samples at other places. An estimate of the own error.
+    /// Largest difference between the solution with all nodes and another with four less and with
+    /// samples that were made worse by 4 bits and by those that they state as lost; with
+    /// [`Crossing::other_places`] these samples lie at other places. An estimate of the own error.
     pub own: f64,
-    /// Largest error from those of the start.
+    /// Largest error from those of the start. More points do not help against it. It is estimated
+    /// as if the errors of the start values were independent, whatever the options say.
     pub inherited: f64,
+    /// Largest sum of both for one function.
+    pub total: f64,
     /// What the tests contradict in the start of both parts, over the start values.
     pub misfit: f64,
     /// Smallest pivot of the conditions on these starts.
@@ -89,8 +102,12 @@ pub struct CrossingReport {
     pub second: f64,
     /// Blocks that needed a factorisation in long numbers.
     pub long_blocks: usize,
-    /// Digits per point of the rule, without surfaces that are no walls.
+    /// Digits per point of the rule, without surfaces that neither are walls nor known to the source.
     pub rate: f64,
+    /// Whether the singular points next to the way are known, on all its parts.
+    pub close_poles: ClosePoles,
+    /// Whether the estimates are below the target on all parts of the way. It is false as well if
+    /// nobody knows whether a singular point lies between the points, see `close_poles`.
     pub target_met: bool,
 }
 
@@ -115,6 +132,10 @@ const DISTANCE: (u32, u32) = (1, 256);
 const ELSEWHERE: (u32, u32) = (1, 512);
 /// Digits that every further point has to win, besides one digit in all.
 const LEAST_GAIN: f64 = 0.05;
+/// A zero of a denominator this near to the threshold, as part of the way, is the threshold.
+const THE_SAME: f64 = 1e-12;
+/// Points beyond those that the last gains ask for: a further round costs more.
+const MARGIN: usize = 6;
 
 /// The walls that the real way between two points meets, each at one place.
 pub fn meetings(
@@ -238,13 +259,43 @@ pub fn cross(
         .iter()
         .filter(|w| w.name != wall.name)
         .cloned();
-    let zeros = wall_zeros(&others.collect::<Vec<_>>(), &line)?;
+    let mut zeros = wall_zeros(&others.collect::<Vec<_>>(), &line)?;
+    // All other singular points, if the source knows them.
+    let whole = source.on_line(&line, &start.lanes)?;
+    let known = whole.denominator_zeros().map(|known| {
+        let known = known.iter().map(|z| (z.0.to_f64(), z.1.to_f64()));
+        known
+            .filter(|z| (z.0 - at.to_f64()).hypot(z.1) > THE_SAME)
+            .collect::<Vec<_>>()
+    });
+    zeros.extend(known.iter().flatten());
     let (from, to) = ends(&at, &zeros, options);
+    let on_cell = |z: &&(f64, f64)| z.1 == 0.0 && z.0 >= from && z.0 <= to;
+    if let Some(zero) = zeros.iter().find(on_cell) {
+        return Err(Error::Unsupported(format!(
+            "the matrix has a pole at {:.6} of the way, next to the threshold at {:.6}",
+            zero.0,
+            at.to_f64()
+        )));
+    }
+    let close_poles = match &known {
+        Some(_) => ClosePoles::Tested,
+        None if whole.has_denominators() => ClosePoles::ZerosNotFound,
+        None if options.nothing_nearer.is_some() => ClosePoles::Stated,
+        None => ClosePoles::NotTested,
+    };
+    drop(whole);
+    // A statement about the whole way, for a part of it.
+    let part = |length: Rational| CollocationOptions {
+        nothing_nearer: options.nothing_nearer.map(|d| d / length.to_f64()),
+        ..options.clone()
+    };
     let (mut samples, mut start) = (0, start.clone());
+    let mut parts: Vec<CollocationReport> = vec![];
     if from > 0 {
-        let first = plan(source, &start, &line.at(&from), options)?;
+        let first = plan(source, &start, &line.at(&from), &part(from.clone()))?;
         let first = transport(source, &start, &first, context)?;
-        samples += first.report.samples;
+        parts.push(first.report);
         start = first.boundary;
     }
     let inner = Line {
@@ -262,23 +313,41 @@ pub fn cross(
         rate: rate.min(LARGEST_RATE),
         at: Rational::from(&at - &from) / &width,
         above: crossing.above == rising,
+        close_poles,
+        near: zeros
+            .iter()
+            .map(|z| (scaled(z.0), z.1 / width.to_f64()))
+            .collect(),
         crossing,
-        options,
+        options: &part(width.clone()),
         context,
     };
-    let (mut boundary, mut report) = way.pass(&start)?;
+    let crossed = way.pass(&start)?;
+    let (mut boundary, mut report) = (crossed.boundary, crossed.report);
+    let whole = from == 0 && to == 1;
     boundary.point = inner.to;
-    samples += report.samples;
     if to < 1 {
-        let last = plan(source, &boundary, target, options)?;
+        let length = Rational::from(1 - &to);
+        let last = plan(source, &boundary, target, &part(length))?;
         let last = transport(source, &boundary, &last, context)?;
-        samples += last.report.samples;
+        parts.push(last.report);
         boundary = last.boundary;
     }
-    report.samples = samples;
+    for part in &parts {
+        samples += part.samples;
+        report.target_met &= part.target_met;
+        if !report.close_poles.open() && part.close_poles != ClosePoles::Tested {
+            report.close_poles = part.close_poles;
+        }
+    }
+    report.samples += samples;
     report.at = at.to_f64();
     report.cell = (from.to_f64(), to.to_f64());
-    Ok(Crossed { boundary, report })
+    Ok(Crossed {
+        boundary,
+        added: crossed.added.filter(|_| whole),
+        report,
+    })
 }
 
 /// Ends of the cell with the threshold, such that the whole way needs the fewest points.
@@ -317,9 +386,39 @@ fn ends(at: &Rational, zeros: &[(f64, f64)], options: &CollocationOptions) -> (R
     (best.1, best.2)
 }
 
-/// Relative and absolute errors of `all` from another solution: the largest one over the scale,
-/// the largest one from the start, and by lane and function.
-fn compare(layout: &Layout, all: &Passed, other: &Passed, bits: u32) -> (f64, f64, Vec<Vec<f64>>) {
+/// The errors of a solution.
+struct Estimate {
+    /// The largest one over the scale.
+    own: f64,
+    /// The largest one from the start, over the scale.
+    inherited: f64,
+    /// The largest sum of both for one function.
+    total: f64,
+    /// By lane and function, absolute and with those from the start.
+    errors: Vec<Vec<f64>>,
+    /// The same without those from the start.
+    added: Vec<Vec<f64>>,
+}
+
+impl Estimate {
+    fn or_worse(mut self, other: Self) -> Self {
+        self.own = worse(self.own, other.own);
+        self.inherited = worse(self.inherited, other.inherited);
+        self.total = worse(self.total, other.total);
+        for (all, others) in [
+            (&mut self.errors, &other.errors),
+            (&mut self.added, &other.added),
+        ] {
+            for (error, other) in all.iter_mut().flatten().zip(others.iter().flatten()) {
+                *error = worse(*error, *other);
+            }
+        }
+        self
+    }
+}
+
+/// The errors of `all` from another solution.
+fn compare(layout: &Layout, all: &Passed, other: &Passed, bits: u32) -> Estimate {
     let (mut own, mut inherited) = (0.0, 0.0);
     // By function, over the lanes: a single difference can be small by accident, so the functions
     // of a block, which have their errors together, get the largest one.
@@ -344,16 +443,26 @@ fn compare(layout: &Layout, all: &Passed, other: &Passed, bits: u32) -> (f64, f6
         block.components.iter().for_each(|&c| changes[c] = largest);
         own = worse(own, largest);
     }
-    let errors = all
-        .scale
-        .iter()
-        .zip(&all.inherited)
-        .map(|(scale, inherited)| {
-            let of = scale.iter().zip(inherited).zip(&changes);
-            of.map(|((scale, inherited), change)| change * scale + inherited)
-                .collect()
-        });
-    (own, inherited, errors.collect())
+    let (mut errors, mut added) = (vec![], vec![]);
+    let mut total = 0.0;
+    for (scale, inherited) in all.scale.iter().zip(&all.inherited) {
+        let own = scale.iter().zip(&changes).map(|(s, change)| s * change);
+        let own = own.collect::<Vec<_>>();
+        let sum = own.iter().zip(inherited).map(|(a, b)| a + b);
+        let sum = sum.collect::<Vec<_>>();
+        for (sum, scale) in sum.iter().zip(scale).filter(|x| *x.1 > 0.0) {
+            total = worse(total, sum / scale);
+        }
+        errors.push(sum);
+        added.push(own);
+    }
+    Estimate {
+        own,
+        inherited,
+        total,
+        errors,
+        added,
+    }
 }
 
 /// Samples at one point, with the further entries of the second part.
@@ -373,13 +482,16 @@ struct Way<'a> {
     at: Rational,
     /// Whether the parameter of the way has a small positive imaginary part.
     above: bool,
+    close_poles: ClosePoles,
+    /// The known singular points besides the threshold, in units of the cell.
+    near: Vec<(f64, f64)>,
     crossing: &'a Crossing,
     options: &'a CollocationOptions,
     context: &'a RunContext,
 }
 
 impl Way<'_> {
-    fn pass(&self, start: &LaneBoundary) -> Result<(LaneBoundary, CrossingReport)> {
+    fn pass(&self, start: &LaneBoundary) -> Result<Crossed> {
         let options = self.options;
         let pattern = self.connection.pattern();
         let first = Layout::new(pattern);
@@ -442,52 +554,36 @@ impl Way<'_> {
                 start,
                 false,
             )?;
-            let less = self.solve(
-                &first,
-                &second,
-                &samples,
-                samples.len() - TESTS - LESS,
-                bits,
-                start,
-                true,
-            )?;
-            let (mut own, mut inherited, mut errors) = compare(&first, &all, &less, bits);
-            let mut apart =
-                |own: &mut f64, inherited: &mut f64, errors: &mut Vec<Vec<f64>>| -> Result<()> {
-                    let mut places = points.clone();
-                    places.iter_mut().filter(|x| **x != 1).for_each(|x| {
-                        let step = Rational::from(1 - &*x) * &*x * Rational::from(ELSEWHERE);
-                        *x += step;
-                    });
-                    self.keep_away(&mut places);
-                    let new = places[others.len()..].to_vec();
-                    taken += new.len();
-                    others.extend(self.samples(new, bits, start)?);
-                    let other = self.solve(
-                        &first,
-                        &second,
-                        &others,
-                        count - TESTS - LESS,
-                        bits,
-                        start,
-                        false,
-                    )?;
-                    let second_way = compare(&first, &all, &other, bits);
-                    *own = worse(*own, second_way.0);
-                    *inherited = worse(*inherited, second_way.1);
-                    for (error, other) in errors
-                        .iter_mut()
-                        .flatten()
-                        .zip(second_way.2.iter().flatten())
-                    {
-                        *error = worse(*error, *other);
-                    }
-                    Ok(())
-                };
-            let tested = own <= target;
-            if tested {
-                apart(&mut own, &mut inherited, &mut errors)?;
+            // The second solution has other places. Only the first round, which seldom meets the
+            // target, looks at the samples that are there before it asks for more.
+            let mut elsewhere = || -> Result<Estimate> {
+                let mut places = points.clone();
+                places.iter_mut().filter(|x| **x != 1).for_each(|x| {
+                    let step = Rational::from(1 - &*x) * &*x * Rational::from(ELSEWHERE);
+                    *x += step;
+                });
+                self.keep_away(&mut places);
+                let new = places[others.len()..].to_vec();
+                taken += new.len();
+                others.extend(self.samples(new, bits, start)?);
+                let nodes = count - TESTS - LESS;
+                let other = self.solve(&first, &second, &others, nodes, bits, start, true)?;
+                Ok(compare(&first, &all, &other, bits))
+            };
+            let independent = self.crossing.other_places;
+            let mut tested = !independent || !rounds.is_empty();
+            let mut estimate = if tested && independent {
+                elsewhere()?
+            } else {
+                let nodes = count - TESTS - LESS;
+                let less = self.solve(&first, &second, &samples, nodes, bits, start, true)?;
+                compare(&first, &all, &less, bits)
+            };
+            if !tested && estimate.own <= target {
+                estimate = estimate.or_worse(elsewhere()?);
+                tested = true;
             }
+            let own = estimate.own;
             let missing = (own / target).log10().clamp(0.0, 400.0);
             // The error falls with the points, but not evenly: what counts is the gain since the
             // last round with a fifth less points. Without one more bits are tried once.
@@ -514,39 +610,58 @@ impl Way<'_> {
             let enough =
                 |own: f64| own <= target || last && least.is_some_and(|least| own <= least);
             if !tested && enough(own) {
-                apart(&mut own, &mut inherited, &mut errors)?;
+                estimate = estimate.or_worse(elsewhere()?);
+            }
+            let target_met = estimate.own <= target;
+            let mut close_poles = self.close_poles;
+            if !self.resolved(&points) {
+                // Then a weak singular point could hide between two points.
+                if target_met && close_poles == ClosePoles::Tested && count < options.max_points {
+                    count = (count + count / 2).min(options.max_points);
+                    continue;
+                }
+                if !close_poles.open() {
+                    close_poles = ClosePoles::NotTested;
+                }
             }
             let report = CrossingReport {
+                at: self.at.to_f64(),
+                cell: (0.0, 1.0),
                 samples: taken,
                 points: count,
                 working_bits: bits,
                 lost_bits: samples.iter().map(|s| s.lost).max().unwrap_or(0),
-                own,
-                inherited,
+                own: estimate.own,
+                inherited: estimate.inherited,
+                total: estimate.total,
                 misfit: all.misfit,
                 pivot: all.pivot,
                 second: all.second,
                 long_blocks: all.long_blocks,
                 rate: self.rate,
-                target_met: own <= target,
-                ..Default::default()
+                close_poles,
+                target_met: estimate.total <= target && !close_poles.open(),
             };
-            if enough(own) {
+            if enough(estimate.own) {
                 let boundary = LaneBoundary {
                     values: all.values,
-                    errors,
+                    errors: estimate.errors,
                     ..start.clone()
                 };
-                return Ok((boundary, report));
+                return Ok(Crossed {
+                    boundary,
+                    added: Some(estimate.added),
+                    report,
+                });
             }
             if last {
                 return Err(self.missed(&report));
             }
-            rounds.push((count, own));
+            rounds.push((count, estimate.own));
             if stuck {
                 bits += (missing * std::f64::consts::LOG2_10) as u32 + 16;
             } else {
-                let add = (missing / rate).ceil().max(6.0) as usize;
+                let add = (missing / rate).ceil() as usize + MARGIN;
                 count = (count + add.min(count / 2)).min(options.max_points);
             }
         }
@@ -561,6 +676,23 @@ impl Way<'_> {
             "with {} points in {} bits the two parts of the solution at the wall {} are good to {:.1e} only, not to {} digits: another singular surface of one part lies near, or the exponent or its order is wrong",
             report.points, report.working_bits, self.crossing.wall, report.own, self.options.digits
         ))
+    }
+
+    /// Whether the points would see every singular point that is known, or the nearest one that the
+    /// options allow: they are closer to each other than to it.
+    fn resolved(&self, points: &[Rational]) -> bool {
+        let mut places: Vec<f64> = points.iter().map(Rational::to_f64).collect();
+        places.push(0.0);
+        places.sort_unstable_by(f64::total_cmp);
+        let mut gaps = places.windows(2);
+        if self.close_poles != ClosePoles::Tested {
+            let stated = self.options.nothing_nearer;
+            return stated.is_some_and(|distance| gaps.all(|gap| gap[1] - gap[0] <= distance));
+        }
+        gaps.all(|gap| {
+            let beside = |z: &(f64, f64)| (z.0 - z.0.clamp(gap[0], gap[1])).hypot(z.1);
+            self.near.iter().all(|z| beside(z) >= gap[1] - gap[0])
+        })
     }
 
     /// Move points that are too near to the threshold, always to the same place.

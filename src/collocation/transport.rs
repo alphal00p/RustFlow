@@ -124,7 +124,7 @@ pub enum ClosePoles {
 
 impl ClosePoles {
     /// Whether nobody knows what lies between the points.
-    fn open(self) -> bool {
+    pub(super) fn open(self) -> bool {
         matches!(self, Self::NotTested | Self::ZerosNotFound)
     }
 }
