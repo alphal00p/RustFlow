@@ -241,6 +241,9 @@ itself is made of pseudo-random errors at every point, and these grow there far 
 ones do. In nine systems from pseudo-random numbers, with 3 to 6 functions and 1 to 4 pairs, whose
 growth counted as `Tested`, the stated error was right in four and 270 to `5e10` times too large in five;
 in a tenth system it was `1e42` times too large. The values were right, and far better than stated.
+Since a transport takes more digits also where the start values miss the target by themselves, two of the
+nine are cured, to a factor of 1.1 and 9, and the growth in the tenth is `BeyondBinary64`. In the other
+three the stated error is still `1e4` to `2e7` times too large, and in two systems made for this `5e6` to `7e6` times.
 
 No error that is too small by more than a tenth was found with this version: in 76 systems with 3 to
 11 pairs of zeros, in 90 mixtures of two functions, each with three targets and with known zeros or a

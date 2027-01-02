@@ -86,7 +86,7 @@
   fall and grow by more than binary64 numbers show, in a cell or below the rounding of others (`BeyondBinary64`), the
   stated errors can be wrong by any factor and must not be used. All of
   them are estimates that were tested on examples, no bounds and no certificate, also with `Tested` and
-  `target_met`: in systems whose functions fall and rise next to pairs of zeros the stated errors were up to 1e42 times
+  `target_met`: in systems whose functions fall and rise next to pairs of zeros the stated errors were up to 2e7 times
   too large. `docs/collocation.md` names the systems, and the tests `known_to_be_wrong_…` hold them.
   The end of a cell counts only if it is ten times its own rounding. This new condition divides cells in some systems
   whose errors fall far (15 to 32 cells in one test system); values there changed by less than their stated errors.

@@ -230,7 +230,7 @@ pub struct CollocationReport {
     /// be wrong by any factor after [`ErrorGrowth::BeyondBinary64`], and `target_met` is false then.
     /// **After [`ErrorGrowth::Tested`] they can still be too large by many orders of magnitude**:
     /// where functions fall and rise in a mixture, the estimate of what the transport adds itself
-    /// was up to 1e42 times the true change. None was found that is too small by more than a tenth,
+    /// was up to 2e7 times the true change. None was found that is too small by more than a tenth,
     /// which proves nothing.
     pub error_growth: ErrorGrowth,
     /// Whether the values agree with those of a repeat with more points, which is no proof
@@ -2211,7 +2211,8 @@ fn validate(
 /// on the rest of the way like those of the start values. Where they miss the
 /// target at the end, the whole transport is repeated, at most twice, with as many
 /// more digits in the arithmetic as were missing and in every cell as the way
-/// costs, if the supplier can give them.
+/// costs, if the supplier can give them. This is also done if the errors of the start
+/// values miss the target by themselves, as long as the own error is above theirs.
 ///
 /// The stated errors belong to the values, provided the points resolve the true solution.
 /// [`CollocationReport::error_growth`] says whether the growth of the equations between the
@@ -2251,7 +2252,8 @@ pub fn transport(
                 )
             )
             || !(-1.0..100.0).contains(&missing)
-            || known && largest(&best.report.inherited).log10() > -digits
+            // The start values alone miss the target, and the own error is not above theirs.
+            || known && largest(&best.report.inherited) > defect.max(10_f64.powf(-digits))
         {
             break;
         }

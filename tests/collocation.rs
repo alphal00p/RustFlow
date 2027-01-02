@@ -438,6 +438,33 @@ fn too_few_guard_digits_are_replaced() {
 }
 
 #[test]
+fn guard_digits_are_added_although_the_start_values_miss_the_target() {
+    // Expected: without guard digits rounding costs more than start values that are a little
+    // worse than the target. The repetition with longer numbers leaves only their error, and
+    // what is stated covers the true one.
+    let system = &systems()[3];
+    let source = system.source(system.walls());
+    let options = CollocationOptions {
+        guard_digits: 0,
+        ..options(24)
+    };
+    for digits in 20..=30 {
+        let start = system.start(&source, &lanes(1), digits);
+        let result = run(&source, &start, &point(1), &options).unwrap();
+        let report = &result.report;
+        let largest = |errors: &[f64]| errors.iter().copied().fold(0.0, f64::max);
+        let (own, inherited) = (largest(&report.defect), largest(&report.inherited));
+        println!("{digits} digits: own {own:.1e}, inherited {inherited:.1e}");
+        assert!(own <= inherited.max(1e-24), "{digits} digits: {report:?}");
+        assert!(matches!(
+            report.shortfall,
+            None | Some(Shortfall::StartValues)
+        ));
+        assert_eq!(compare(system, &result.boundary, &q(1, 1)).0, 0);
+    }
+}
+
+#[test]
 fn a_small_solution_next_to_a_growing_one_needs_long_factors() {
     // y_1' = y_2, y_2' = 1600 y_1 with y_1 = exp(-40 x); the other solution grows
     // by exp(40) = 2e17. Expected: binary64 factors do not suffice, the long ones

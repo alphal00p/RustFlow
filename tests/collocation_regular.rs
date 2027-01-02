@@ -2754,18 +2754,15 @@ fn known_case(name: &str, system: &Mixed) -> Option<(CollocationReport, [f64; 3]
 #[test]
 fn known_to_be_wrong_stated_errors_that_are_too_large_by_many_orders() {
     // THIS TEST DESCRIBES A FAULT THAT IS LEFT. The growth counts as tested, a repeat agrees, and
-    // the stated error is 270 to 1e42 times what the errors of the start can change: the estimate
+    // the stated error is 1e4 to 2e7 times what the errors of the start can change: the estimate
     // of the errors that the transport adds itself is far too large where functions fall and rise
     // next to pairs of zeros. The values are right, and far better than stated. If a case is no
     // longer wrong, take it out here and in `docs/collocation.md`.
     let mut systems = vec![
-        ("alone, 1/60".to_string(), Mixed::alone(60)),
-        ("alone, 1/100".to_string(), Mixed::alone(100)),
         ("sum, 1/100".to_string(), Mixed::sum((2, 5), (1, 100), 5)),
         ("sum, 1/20".to_string(), Mixed::sum((1, 2), (1, 20), 8)),
-        ("random 31".to_string(), Mixed::random(31, 12, (20, 200))),
     ];
-    for seed in [104, 107, 113, 117, 119] {
+    for seed in [104, 113, 117] {
         systems.push((format!("random {seed}"), Mixed::random(seed, 7, (8, 70))));
     }
     let mut other = Vec::new();
@@ -2781,12 +2778,33 @@ fn known_to_be_wrong_stated_errors_that_are_too_large_by_many_orders() {
 }
 
 #[test]
+fn stated_errors_that_were_too_large_are_right_with_more_digits() {
+    // The stated errors were 270 to 1e42 times what the errors of the start can change, as long as
+    // start values that miss the target by themselves kept the transport from a second attempt
+    // with longer numbers. Expected: not too small, and too large by a factor of ten at most.
+    let systems = [
+        ("alone, 1/60", Mixed::alone(60)),
+        ("alone, 1/100", Mixed::alone(100)),
+        ("random 107", Mixed::random(107, 7, (8, 70))),
+        ("random 119", Mixed::random(119, 7, (8, 70))),
+    ];
+    for (name, system) in &systems {
+        let (report, [largest, smallest, off]) = known_case(name, system).unwrap();
+        assert!(says_so(&report), "{name}");
+        assert!(largest < 1.1 && smallest > 0.1 && off < 1e-6, "{name}");
+    }
+    // Still 1e35 times too large, but the report says that it cannot be used.
+    let (report, [_, _, off]) = known_case("random 31", &Mixed::random(31, 12, (20, 200))).unwrap();
+    assert_eq!(report.error_growth, ErrorGrowth::BeyondBinary64);
+    assert!(!report.target_met && off < 1e-6);
+}
+
+#[test]
 fn known_to_be_wrong_before_stated_errors_that_were_too_small() {
     // Before the end of a cell had to be ten times its own rounding, the growth counted as tested
     // in these systems, a repeat agreed, and the true error was 1e12, 3e11, 13 and 19 times the
     // stated one. Expected: an error that is not too small, or a growth that does not count as
-    // tested. That no other system is wrong like this is NOT known. The first two are too large now,
-    // see the test above.
+    // tested. That no other system is wrong like this is NOT known.
     let mut small = Vec::new();
     for below in [60, 100] {
         let (report, [largest, ..]) = known_case("alone", &Mixed::alone(below)).unwrap();
