@@ -52,9 +52,8 @@ impl Gap {
 /// The gaps of a cell.
 pub(super) struct Gaps<'a> {
     cell: &'a Cell,
-    /// Nodes at which the equations hold, in `t` and in `x`.
+    /// Nodes at which the equations hold, in `t`.
     zeros: Vec<f64>,
-    nodes: Vec<Rational>,
     list: Vec<Gap>,
 }
 
@@ -66,12 +65,10 @@ impl<'a> Gaps<'a> {
             .map(|x| (cell.position(x), x.clone()))
             .collect::<Vec<_>>();
         let zeros = sorted[1..].iter().map(|node| node.0).collect();
-        let points = nodes[1..].to_vec();
         sorted.sort_unstable_by(|a, b| a.1.cmp(&b.1));
         let mut gaps = Self {
             cell,
             zeros,
-            nodes: points,
             list: Vec::new(),
         };
         gaps.list = sorted

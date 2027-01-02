@@ -642,9 +642,6 @@ struct Rest {
     noise: [Vec<Float>; 2],
     /// These errors themselves.
     errors: [Vec<f64>; 2],
-    /// Of the probes, over `2^exponent`.
-    probes: Probes,
-    exponent: i32,
 }
 
 /// The test of one zero next to a cell.
@@ -1626,12 +1623,10 @@ impl Run<'_> {
         }
     }
 
-    /// Both sides of the equations of one lane at a place, for the solution and for its
-    /// probes. `number` is that of the cell, `rows` are the weights of the nodes for the
-    /// values and the derivatives.
+    /// Both sides of the equations of one lane at a place, for the solution. `rows` are the
+    /// weights of the nodes for the values and the derivatives.
     fn rest(
         &self,
-        (number, place): (usize, usize),
         sample: &Sample,
         rows: &(Vec<Float>, Vec<Float>),
         lane: usize,
@@ -1653,46 +1648,8 @@ impl Run<'_> {
         let values = (0..dimension).map(|c| along(weights, c));
         let values = values.collect::<Vec<_>>();
         let mut rest = (0..dimension).map(|c| along(slopes, c)).collect::<Vec<_>>();
-        // The probes at this place, `[component * count + probe]`, and their derivatives.
-        let count = self.carried.count();
-        let [weights, slopes] = [weights, slopes].map(|row| {
-            let row = row.iter().map(Float::to_f64);
-            row.collect::<Vec<_>>()
-        });
-        let probes = |row: &[f64], part: usize| {
-            let mut sums = vec![0.0; dimension * count];
-            for (index, errors) in solution.probes[part].chunks(count).enumerate() {
-                let (c, weight) = (index / n, row[index % n]);
-                let sums = sums[c * count..][..count].iter_mut();
-                sums.zip(errors)
-                    .for_each(|(sum, error)| *sum += weight * error);
-            }
-            sums
-        };
-        let mut at_place = [0, 1].map(|part| probes(&weights, part));
-        // Between the nodes the polynomials have errors that no probe has at a node.
-        for (c, value) in values.iter().enumerate() {
-            let between = solution.tail[c] + relative * super::modulus(value);
-            let probes = &mut at_place[0][c * count + self.carried.boundary..][..PROBES];
-            for (probe, sum) in probes.iter_mut().enumerate() {
-                *sum += between * weight(Origin::Tail, number, c, 1 + place, PROBES + probe);
-            }
-        }
-        // The entries can be far outside of the range of binary64.
         let entries = self.connection.pattern().entries();
         let values_at = |entry: usize| sample.values.get(entry, lane);
-        let exponent = (0..entries.len())
-            .filter_map(|entry| {
-                let a = values_at(entry);
-                a.real().get_exp().max(a.imag().get_exp())
-            })
-            .fold(0, i32::max);
-        let mut probe_rests = [0, 1].map(|part| {
-            let slopes = probes(&slopes, part).into_iter();
-            slopes
-                .map(|slope| super::arithmetic::scaled(slope, -exponent))
-                .collect::<Vec<_>>()
-        });
         let [inherited, own] = largest_errors(solution);
         let mut noise = [(); 2].map(|()| vec![Float::new(PLACE_BITS); dimension]);
         for (entry, &(row, column)) in entries.iter().enumerate() {
@@ -1703,14 +1660,6 @@ impl Run<'_> {
             for (noise, error) in noise.iter_mut().zip([own, own + inherited[column]]) {
                 noise[row] += Float::with_val(PLACE_BITS, &size * error);
             }
-            let short = |part: &Float| Float::with_val(PLACE_BITS, part >> exponent).to_f64();
-            let (x, y) = (short(a.real()), short(a.imag()));
-            for probe in 0..count {
-                let (from, to) = (column * count + probe, row * count + probe);
-                let (u, v) = (at_place[0][from], at_place[1][from]);
-                probe_rests[0][to] -= x * u - y * v;
-                probe_rests[1][to] -= x * v + y * u;
-            }
             rest[row] -= a * &values[column];
         }
         Rest {
@@ -1720,8 +1669,6 @@ impl Run<'_> {
                 own.clone(),
                 own.iter().zip(&inherited).map(|(a, b)| a + b).collect(),
             ],
-            probes: probe_rests,
-            exponent,
         }
     }
 
@@ -1734,10 +1681,8 @@ impl Run<'_> {
         (tests, samples, rows): (&[Test<'a>], &[Sample], &[(Vec<Float>, Vec<Float>)]),
         solution: &Solution,
     ) -> std::result::Result<Jumps, Obstacle<'a>> {
-        let rests = samples.iter().zip(rows).enumerate();
-        let rests = rests.map(|(index, (sample, rows))| {
-            self.rest((number, index), sample, rows, lane, solution)
-        });
+        let rests = samples.iter().zip(rows);
+        let rests = rests.map(|(sample, rows)| self.rest(sample, rows, lane, solution));
         let rests = rests.collect::<Vec<_>>();
         let (carried, count) = (self.carried, self.carried.count());
         let width = Float::with_val(PLACE_BITS, Rational::from(&cell.to - &cell.from));

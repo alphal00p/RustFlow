@@ -529,13 +529,6 @@ impl SampleValues {
         }
     }
 
-    /// The modulus of a stored entry in binary64.
-    fn modulus(&self, entry: usize, lane: usize) -> f64 {
-        let index = entry * self.lanes + lane;
-        let part = |part: &Words| part.binary64(index, 0);
-        part(&self.real).hypot(self.imaginary.as_ref().map_or(0.0, part))
-    }
-
     /// The stored entry.
     pub fn get(&self, entry: usize, lane: usize) -> Complex {
         let index = entry * self.lanes + lane;
