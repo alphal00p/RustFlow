@@ -279,6 +279,11 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
         CalculationCancelled,
         BoundaryCacheError
     );
+    // Before `__all__`: every `add` appends its name to that list.
+    module.add(
+        "automatic_boundary_generation_available",
+        cfg!(feature = "automatic"),
+    )?;
     module.add(
         "__all__",
         [
@@ -329,10 +334,6 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
                 )
         })
         .collect::<Vec<_>>(),
-    )?;
-    module.add(
-        "automatic_boundary_generation_available",
-        cfg!(feature = "automatic"),
     )?;
     Ok(())
 }

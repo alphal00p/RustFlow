@@ -49,8 +49,13 @@ finally:
         del sys.modules[native_name]
     else:
         sys.modules[native_name] = previous
-native_public = {name for name, value in vars(integration).items()
-                 if isinstance(value, type) and value.__module__ == exposed.__name__}
+native_classes = {name for name, value in vars(integration).items()
+                  if isinstance(value, type) and value.__module__ == exposed.__name__}
+# Besides its classes the module exports these two functions and one flag, and nothing else.
+native_functions = {'higgs_jet_data_manifest', 'install_higgs_jet_data'}
+assert all(callable(getattr(integration, name)) for name in native_functions)
+assert type(integration.automatic_boundary_generation_available) is bool
+native_public = native_classes | native_functions | {'automatic_boundary_generation_available'}
 assert set(exposed.__all__) == native_public
 assert len(exposed.__all__) == len(native_public)
 for name in native_public:
