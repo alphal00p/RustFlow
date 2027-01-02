@@ -62,7 +62,7 @@ use symbolica::domains::{
 use symbolica::poly::factor::Factorize;
 use symbolica::poly::reconstruction::BlackBox;
 use symbolica::poly::{PolyVariable, univariate::UnivariatePolynomial};
-use symbolica::prelude::{NewtonInterpolator, Z};
+use symbolica::prelude::{NewtonInterpolator, Symbol, Z};
 
 /// Highest power of the distance that a regular solution may start with.
 const POWERS: i32 = 4;
@@ -136,6 +136,18 @@ pub(super) struct Surface {
     regular: Option<RegularAt>,
 }
 
+impl Surface {
+    /// The polynomial, in the variables of a source.
+    pub(super) fn form(&self, variables: &[Symbol]) -> Atom {
+        self.form.to_atom(variables)
+    }
+
+    /// The statement that the transported values are regular there.
+    pub(super) fn regular(&self) -> Option<&RegularAt> {
+        self.regular.as_ref()
+    }
+}
+
 /// What the search found and took.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SurfaceReport {
@@ -189,9 +201,10 @@ impl SingularSurfaces {
     /// statements of [`Self::state_regular`].
     pub fn forms(&self, source: &SystemSource) -> Result<Vec<(Atom, Option<&RegularAt>)>> {
         self.belongs_to(source)?;
-        let form = |s: &Surface| s.form.to_atom(&source.variables);
         let all = self.surfaces.iter();
-        Ok(all.map(|s| (form(s), s.regular.as_ref())).collect())
+        Ok(all
+            .map(|s| (s.form(&source.variables), s.regular()))
+            .collect())
     }
 
     /// State that the values which will be transported are regular at a surface, although other

@@ -400,6 +400,15 @@ What is refused, and what is not seen:
   itself, the transport does not converge.
 * The surfaces belong to the equations **and** the functions; `with_surfaces` refuses others.
 
+`source.on_the_way(&line)` gives the answer for one way, to be printed beside a result:
+
+| `OnTheWay` | Meaning | `may_pass` |
+|---|---|---|
+| `Clear` | no singular surface is crossed; the distance of the nearest singular point | yes |
+| `RegularBySecondWay` | surfaces are crossed, and for each the transported values were found to be regular by a second way; every surface is named, with its place, the reason and the largest difference | yes |
+| `Stopped` | surfaces are crossed, and for at least one nobody has shown that; the values need not be singular there | no |
+| `NotTested` | the source has no surfaces, their zeros were not found, or the way goes through complex points | no |
+
 ## Files
 
 `to_bytes` writes everything that a sample needs, with a digest of the content.

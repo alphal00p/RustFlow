@@ -413,7 +413,7 @@ impl SystemSource {
         if line.plan.lanes < LANES && line.plan.lanes * together == LANES {
             let fixed = vec![&line.plan.fixed; together];
             let fixed = side_by_side(&fixed, line.plan.lanes);
-            let mut plan = Plan::new(&stored.program, fixed, LANES, numbers);
+            let mut plan = Plan::new(program, fixed, LANES, numbers);
             plan.period = line.plan.lanes;
             let entries = line.zero.chunks(line.plan.lanes);
             let zero = entries.flat_map(|lanes| lanes.repeat(together)).collect();

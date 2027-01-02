@@ -80,13 +80,15 @@ mod replay;
 mod residues;
 mod sample;
 mod surfaces;
-mod witness;
 #[cfg(test)]
 mod tests;
+mod way;
+mod witness;
 
 pub use relations::{AllValues, StartReport};
 pub use sample::{LaneRow, Word};
 pub use surfaces::{REGULAR, RegularAt, SingularSurfaces, SurfaceOptions, SurfaceReport};
+pub use way::{Crossing, OnTheWay};
 
 /// Version of the meaning of the numbers, part of every identity.
 const METHOD: &str = "rustflow.linear-source.v2";

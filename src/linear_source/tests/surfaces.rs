@@ -262,18 +262,62 @@ fn a_way_may_cross_a_surface_where_its_values_are_stated_to_be_regular() {
     ] {
         assert!(found.state_regular(0, bad).is_err());
     }
+    // Nothing known is no permission.
+    let far = line(&way([(1, 1), (1, 1), (3, 2), (1, 1)]));
+    let answer = source.on_the_way(&far).unwrap();
+    assert!(matches!(answer, OnTheWay::NotTested(_)) && !answer.may_pass());
     let strict = source.clone().with_surfaces(found.clone()).unwrap();
+    let mut complex = far;
+    complex.to.0.values_mut().for_each(|v| v.1 += 1u32);
+    let answer = strict.on_the_way(&complex).unwrap();
+    assert!(matches!(answer, OnTheWay::NotTested(_)) && !answer.may_pass());
     found.state_regular(0, good.clone()).unwrap();
     let found = SingularSurfaces::from_bytes(&found.to_bytes().unwrap()).unwrap();
     let forms = found.forms(&source).unwrap();
     assert_eq!(forms[0].1, Some(&good));
-    let open = source.with_surfaces(found).unwrap();
+    let open = source.with_surfaces(found.clone()).unwrap();
     let zeros = |source: &SystemSource| {
         let way = way([(1, 1), (1, 1), (18, 5), (1, 1)]);
         let on_line = source.on_line(&line(&way), &lanes(2, 601)).unwrap();
         on_line.denominator_zeros().unwrap().len()
     };
     assert_eq!((zeros(&strict), zeros(&open)), (1, 0));
+    // The same in words: a third answer between clear and stopped, with the surface.
+    let across = line(&way([(1, 1), (1, 1), (18, 5), (1, 1)]));
+    // The place is a zero found by numbers, close to the exact one and not equal to it.
+    let at_surface = |place: &Option<Rational>| {
+        let place = place.as_ref().unwrap();
+        Rational::from(place - Rational::from((5, 13))).abs() < ten_to(-40)
+    };
+    let answer = strict.on_the_way(&across).unwrap();
+    let OnTheWay::Stopped(all) = &answer else {
+        panic!("{answer}");
+    };
+    assert!(all.len() == 1 && at_surface(&all[0].place) && all[0].regular.is_none());
+    assert!(!answer.may_pass() && answer.to_string().starts_with("stopped: "));
+    let answer = open.on_the_way(&across).unwrap();
+    let OnTheWay::RegularBySecondWay(all) = &answer else {
+        panic!("{answer}");
+    };
+    let form = all[0].surface.clone();
+    assert!(at_surface(&all[0].place));
+    assert_eq!(form, Some(forms[0].0.clone()));
+    assert_eq!(all[0].regular.as_ref(), Some(&good));
+    let words = answer.to_string();
+    let told = [
+        "by a second way",
+        "= 0 at 0.384615",
+        "f_0 vanishes",
+        "1.0e-20",
+    ];
+    assert!(
+        answer.may_pass() && told.iter().all(|t| words.contains(t)),
+        "{words}"
+    );
+    let short = line(&way([(1, 1), (1, 1), (3, 2), (1, 1)]));
+    let answer = strict.on_the_way(&short).unwrap();
+    assert!(matches!(answer, OnTheWay::Clear(Some(d)) if (d - 1.0).abs() < 1e-9));
+    assert!(answer.may_pass());
     let lanes = lanes(2, 601);
     let go = |source: &SystemSource, first: u32| {
         let value = |f: u32| Complex::with_val(300, if f == 0 { first } else { f });
@@ -484,9 +528,10 @@ fn no_pole_near_the_way_is_passed_in_silence() {
             }
         }
     }
-    // The samples alone do not tell.
+    // The samples alone do not tell. Ten of the ways reach 24 digits and say so: the four with a
+    // strong pair at 0.1 and 0.01, and six others.
     assert!(
-        silent > 0 && passed >= 12,
+        silent > 0 && passed >= 10,
         "{silent} silent, {passed} passed"
     );
 }

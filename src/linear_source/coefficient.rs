@@ -196,7 +196,10 @@ impl Coefficient {
                 product * Atom::var(variables[v as usize]).pow(i64::from(power))
             })
         };
-        self.0.iter().map(term).fold(Atom::new(), |sum, term| sum + term)
+        self.0
+            .iter()
+            .map(term)
+            .fold(Atom::new(), |sum, term| sum + term)
     }
 
     /// The largest number of a variable, for the check of files.

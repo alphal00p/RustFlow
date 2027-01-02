@@ -136,7 +136,8 @@
   `linear_source::SingularSurfaces`): the surfaces on which some solution is singular, found once and exactly for all lines
   and values of the parameter and stored in a file. A transport then tests what lies close to the way (`close_poles` is
   `Tested`) without `nothing_nearer`, and false poles, where all solutions are regular, cost nothing. See
-  `docs/linear-system-source.md`.
+  `docs/linear-system-source.md`. `SystemSource::on_the_way` says in words what they mean for one way: clear, crossed and regular
+  there by a second way, stopped, or not tested.
 - Differential equations from an unreduced linear system (`linear_source::{LinearSystem, SystemSource}`): a source of `A(x)`
   for transport by collocation that replays one elimination of sparse equations, recorded modulo a 62-bit prime, in
   fixed-point numbers of limbs of 52 bits for eight values of the parameter at once (AVX-512 IFMA if the processor
