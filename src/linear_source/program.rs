@@ -97,6 +97,48 @@ pub(crate) struct Layout {
     pub size: usize,
 }
 
+/// The free intervals of a store, by start and by size, so that the first one that is
+/// long enough is found without a look at all.
+struct Free {
+    rooms: std::collections::BTreeMap<usize, usize>,
+    /// The starts of all intervals with `2^k <= room < 2^(k + 1)`.
+    classes: [std::collections::BTreeSet<usize>; usize::BITS as usize],
+}
+
+impl Default for Free {
+    fn default() -> Self {
+        Self {
+            rooms: Default::default(),
+            classes: std::array::from_fn(|_| Default::default()),
+        }
+    }
+}
+
+impl Free {
+    fn insert(&mut self, start: usize, room: usize) {
+        self.rooms.insert(start, room);
+        self.classes[room.ilog2() as usize].insert(start);
+    }
+
+    fn remove(&mut self, start: usize) -> Option<usize> {
+        let room = self.rooms.remove(&start)?;
+        self.classes[room.ilog2() as usize].remove(&start);
+        Some(room)
+    }
+
+    /// The first interval with this room, removed.
+    fn take(&mut self, length: usize) -> Option<(usize, usize)> {
+        let class = length.ilog2() as usize;
+        // All longer ones in the classes above, and some in the own one.
+        let above = self.classes[class + 1..].iter().filter_map(|c| c.first());
+        let above = above.min().copied().unwrap_or(usize::MAX);
+        let own = self.classes[class].range(..above);
+        let start = own.copied().find(|start| self.rooms[start] >= length);
+        let start = start.unwrap_or(above);
+        Some((start, self.remove(start)?))
+    }
+}
+
 /// Numbers that a program can be replayed with. Slot 0 of the working row takes
 /// what goes to columns that the record found to vanish, slot 1 is the pivot.
 pub(crate) trait Engine {
@@ -209,15 +251,14 @@ impl Program {
             }
         }
         // First free interval that is long enough, from the start of the store.
-        let mut free = std::collections::BTreeMap::from([(size, usize::MAX)]);
+        let mut free = Free::default();
+        free.insert(size, usize::MAX);
         for (time, &row) in schedule.iter().enumerate() {
             let row = row as usize;
             if row < self.pivots {
-                let (&start, &room) = free
-                    .iter()
-                    .find(|&(_, &room)| room >= length(row))
+                let (start, room) = free
+                    .take(length(row))
                     .expect("the last interval has no end");
-                free.remove(&start);
                 let end = start + length(row);
                 if room > length(row) {
                     free.insert(
@@ -238,14 +279,14 @@ impl Program {
                     continue;
                 }
                 let (mut start, mut room) = (at[step] as usize, length(step));
-                if let Some(next) = free.remove(&(start + room)) {
+                if let Some(next) = free.remove(start + room) {
                     room = next.saturating_add(room);
                 }
-                let before = free.range(..start).next_back();
+                let before = free.rooms.range(..start).next_back();
                 if let Some((before, length)) = before.map(|(&at, &length)| (at, length))
                     && before + length == start
                 {
-                    free.remove(&before);
+                    free.remove(before);
                     start = before;
                     room = room.saturating_add(length);
                 }
@@ -307,6 +348,44 @@ impl Program {
         }
         for &column in entries.iter().chain(steps) {
             place[column as usize] = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Free;
+
+    #[test]
+    fn the_first_interval_that_is_long_enough_is_taken() {
+        // Expected: the same as from a look at all intervals in order.
+        let random = |k: u64| crate::linear_source::mix(k.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut free = Free::default();
+        free.insert(1 << 30, usize::MAX);
+        let mut at = 0;
+        for k in 0..3000 {
+            let room = 1 + (random(k) % 97) as usize;
+            free.insert(at, room);
+            at += room + 1 + (random(k + 5000) % 3) as usize;
+        }
+        for k in 0..4000 {
+            let length = 1 + (random(k + 10_000) % 120) as usize;
+            let mut all = free.rooms.iter().map(|(&start, &room)| (start, room));
+            let expected = all.find(|&(_, room)| room >= length);
+            assert_eq!(free.take(length), expected);
+            let (start, room) = expected.unwrap();
+            if room > length {
+                let rest = if room == usize::MAX {
+                    room
+                } else {
+                    room - length
+                };
+                free.insert(start + length, rest);
+            }
+        }
+        for class in 0..free.classes.len() {
+            let right = |start: &usize| free.rooms[start].ilog2() as usize == class;
+            assert!(free.classes[class].iter().all(right));
         }
     }
 }
