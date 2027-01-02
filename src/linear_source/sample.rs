@@ -1,8 +1,8 @@
 //! The matrix on one line, and rows for given linear combinations at one point.
 use super::coefficient::{Coefficient, OnLine, evaluate};
 use super::lengths::{MOST, Plan, Rounded, Values, agreement, bits_of, rounded};
-use super::limbs::LIMB_BITS;
-use super::loss::{Lengths, MARGIN, Unknown};
+use super::limbs::{LANES, LIMB_BITS};
+use super::loss::{Lengths, MARGIN, Unknown, first_limbs, needed, worst};
 use super::program::{Program, Target};
 use super::{Random, SystemSource};
 use crate::collocation::{
@@ -11,6 +11,7 @@ use crate::collocation::{
 };
 use crate::{Error, Result, RunContext};
 use rug::{Float, Rational};
+use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// The most bits that a request may ask for.
@@ -45,6 +46,9 @@ pub struct LaneRow {
 pub(super) struct SystemLine<'a> {
     source: &'a SystemSource,
     pub plan: Plan<'a>,
+    /// For two, four or eight points together, if their lanes fill one vector: the plan
+    /// with all these lanes, and the entries that vanish.
+    wide: Option<(Plan<'a>, Vec<bool>)>,
     /// The coefficients that depend on the point.
     moving: Vec<(u32, OnLine)>,
     /// The coefficients of the derivatives: sums of quotients.
@@ -329,6 +333,7 @@ impl SystemSource {
         let mut line = SystemLine {
             source: self,
             plan,
+            wide: None,
             moving: (0..)
                 .zip(coefficients)
                 .filter(|(_, on_line)| !on_line.is_fixed())
@@ -365,6 +370,16 @@ impl SystemSource {
         line.zero = entries
             .flat_map(|entry| zero.iter().map(move |lane| lane[entry]))
             .collect();
+        let together = line.plan.points_together();
+        if line.plan.lanes < LANES && line.plan.lanes * together == LANES {
+            let fixed = vec![&line.plan.fixed; together];
+            let fixed = side_by_side(&fixed, line.plan.lanes);
+            let mut plan = Plan::new(&stored.program, fixed, LANES, numbers);
+            plan.period = line.plan.lanes;
+            let entries = line.zero.chunks(line.plan.lanes);
+            let zero = entries.flat_map(|lanes| lanes.repeat(together)).collect();
+            line.wide = Some((plan, zero));
+        }
         Ok(line)
     }
 
@@ -380,7 +395,64 @@ impl SystemSource {
     }
 }
 
+/// The values of a few points as those of one with the lanes of all.
+fn side_by_side(points: &[&Values], lanes: usize) -> Values {
+    let all = |index: usize| {
+        let values = points.iter().flat_map(|values| {
+            let values = &values[index].1;
+            (0..lanes).map(move |lane| values[lane.min(values.len() - 1)].clone())
+        });
+        (points[0][index].0, values.collect())
+    };
+    (0..points[0].len()).map(all).collect()
+}
+
 impl SystemLine<'_> {
+    /// [`Plan::settle_at_once`] for one point.
+    fn at_once(
+        &self,
+        at: &Values,
+        bits: u32,
+        guess: u32,
+        out: &mut SampleValues,
+    ) -> Option<(usize, (u32, usize))> {
+        if self.wide.is_none() {
+            return self.plan.settle_at_once(at, &self.zero, bits, guess, out);
+        }
+        let mut limbs = first_limbs(bits, guess);
+        loop {
+            let losses = self.side_by_side(&[at], limbs, &mut [&mut *out])?;
+            let needed = needed(bits, losses[0].0);
+            if needed <= limbs {
+                return Some((limbs, losses[0]));
+            }
+            limbs = needed;
+        }
+    }
+
+    /// One replay for a few points whose lanes fill one vector: the largest loss of every point
+    /// with its lane. The numbers of a point do not depend on the others.
+    fn side_by_side(
+        &self,
+        at: &[&Values],
+        limbs: usize,
+        out: &mut [&mut SampleValues],
+    ) -> Option<Vec<(u32, usize)>> {
+        let (plan, zero) = self.wide.as_ref()?;
+        let lanes = self.plan.lanes;
+        // Places that stay free repeat the last point.
+        let points: Vec<&Values> = (0..LANES / lanes)
+            .map(|k| at[k.min(at.len() - 1)])
+            .collect();
+        let mut all = out[0].with_lanes(LANES);
+        let values = side_by_side(&points, lanes);
+        let losses = plan.settle_with(limbs, &values, zero, &mut all)?;
+        for (point, out) in out.iter_mut().enumerate() {
+            out.take_lanes(&all, point * lanes);
+        }
+        Some(losses.chunks(lanes).take(at.len()).map(worst).collect())
+    }
+
     /// Exact values of everything that depends on the point; `None` at a zero of
     /// a denominator.
     pub(super) fn values(&self, x: &Rational) -> Option<Values> {
@@ -479,9 +551,7 @@ impl SystemLine<'_> {
         let guess = LIMB_BITS * LIMBS - MARGIN;
         let lanes = self.plan.lanes;
         let mut out = SampleValues::new(self.plan.entries(), lanes, LIMB_BITS * LIMBS).ok()?;
-        let (limbs, (loss, lane)) = self
-            .plan
-            .settle_at_once(at, &self.zero, 0, guess, &mut out)?;
+        let (limbs, (loss, lane)) = self.at_once(at, 0, guess, &mut out)?;
         if controlled {
             let good = bits_of(limbs).saturating_sub(loss + MARGIN);
             let other = self.plan.second_opinion(limbs, lane, &rounded(at, limbs));
@@ -536,8 +606,8 @@ impl LineConnection for SystemLine<'_> {
     }
 
     fn sample(&self, x: &Rational, bits: u32, out: &mut SampleValues) -> Result<SampleReport> {
-        let (points, out) = (std::slice::from_ref(x), std::slice::from_mut(out));
-        self.together(points, bits, out).map(|reports| reports[0])
+        let reports = self.together(&[x], bits, &mut [out])?;
+        Ok(reports[0])
     }
 
     /// Lanes that do not fill a vector share it with those of other points.
@@ -555,30 +625,104 @@ impl LineConnection for SystemLine<'_> {
             ));
         }
         let most = points.len().div_ceil(threads.max(1)).max(1);
-        let together = self.plan.points_together().min(most);
-        let groups = points.chunks(together).zip(out.chunks_mut(together));
-        let groups: Vec<_> = groups.map(Mutex::new).collect();
-        let reports = parallel::map(threads, groups.len(), |index| {
+        let together = match self.wide {
+            // They look for points with the same length among a few more.
+            Some(_) => most.min(8 * self.plan.points_together()),
+            None => self.plan.points_together().min(most),
+        };
+        // Points next to each other on the way need numbers of about the same length.
+        let mut all: Vec<_> = points.iter().zip(out).enumerate().collect();
+        if together > 1 {
+            all.sort_by(|a, b| a.1.0.cmp(b.1.0));
+        }
+        let (mut groups, mut all) = (vec![], all.into_iter());
+        loop {
+            let (mut places, mut at, mut own) = (vec![], vec![], vec![]);
+            for (place, (point, out)) in all.by_ref().take(together) {
+                places.push(place);
+                at.push(point);
+                own.push(out);
+            }
+            if places.is_empty() {
+                break;
+            }
+            groups.push(Mutex::new((places, at, own)));
+        }
+        let found = parallel::map(threads, groups.len(), |index| {
             context.cancellation.check()?;
             let mut group = groups[index].lock().unwrap_or_else(PoisonError::into_inner);
-            let (points, out) = &mut *group;
+            let (_, points, out) = &mut *group;
             self.together(points, bits, out)
         });
-        let reports = reports.into_iter().collect::<Result<Vec<_>>>()?;
-        Ok(reports.into_iter().flatten().collect())
+        let mut reports = vec![POLE; points.len()];
+        for (found, group) in found.into_iter().zip(groups) {
+            let (places, ..) = group.into_inner().unwrap_or_else(PoisonError::into_inner);
+            for (report, place) in found?.into_iter().zip(places) {
+                reports[place] = report;
+            }
+        }
+        Ok(reports)
     }
 }
 
 impl SystemLine<'_> {
+    /// Points that start with the same length in the same replays, and those that need longer
+    /// numbers again with each other. Each goes through the lengths that it has alone, so its
+    /// numbers are the same. What is left has no report.
+    fn in_shared_vectors(
+        &self,
+        regular: &[(usize, Values)],
+        bits: u32,
+        guess: impl Fn(usize) -> u32,
+        out: &mut [&mut SampleValues],
+        reports: &mut [SampleReport],
+    ) {
+        // Values of other precision cannot share a vector.
+        let mut open = BTreeMap::<(usize, usize), Vec<&(usize, Values)>>::new();
+        for item in regular {
+            let key = (first_limbs(bits, guess(item.0)), out[item.0].words());
+            open.entry(key).or_default().push(item);
+        }
+        while let Some(((limbs, words), mut items)) = open.pop_first() {
+            items.sort_by_key(|item| item.0);
+            for group in items.chunks(self.plan.points_together()) {
+                let at: Vec<&Values> = group.iter().map(|item| &item.1).collect();
+                let mut own: Vec<&mut SampleValues> = out
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(point, _)| group.iter().any(|item| item.0 == *point))
+                    .map(|(_, out)| &mut **out)
+                    .collect();
+                let Some(losses) = self.side_by_side(&at, limbs, &mut own) else {
+                    continue;
+                };
+                for (item, (loss, _)) in group.iter().zip(losses) {
+                    let needed = needed(bits, loss);
+                    if needed <= limbs {
+                        reports[item.0] = SampleReport::default();
+                    } else {
+                        open.entry((needed, words)).or_default().push(item);
+                    }
+                }
+            }
+        }
+    }
+
     /// Samples at a few points in one replay. Every point is judged by itself, so
     /// its numbers do not depend on the others.
     fn together(
         &self,
-        points: &[Rational],
+        points: &[&Rational],
         bits: u32,
-        out: &mut [SampleValues],
+        out: &mut [&mut SampleValues],
     ) -> Result<Vec<SampleReport>> {
         check_bits(bits)?;
+        let (entries, lanes) = (self.plan.entries(), self.plan.lanes);
+        if !out.iter().all(|out| out.has_size(entries, lanes)) {
+            return Err(Error::InvalidInput(format!(
+                "the values have to have {entries} entries in {lanes} lanes"
+            )));
+        }
         let guess = self.guess()?;
         let lengths = Lengths::new(bits, guess.usual());
         let mut reports = vec![POLE; points.len()];
@@ -587,16 +731,22 @@ impl SystemLine<'_> {
             .enumerate()
             .filter_map(|(point, x)| Some((point, self.values(x)?)))
             .collect();
-        let mut regular = regular;
-        regular.retain(|(point, at)| {
-            let out = &mut out[*point];
-            let guess = guess.at(points[*point].to_f64());
-            let settled = self.plan.settle_at_once(at, &self.zero, bits, guess, out);
-            if settled.is_some() {
-                reports[*point] = SampleReport::default();
+        let guess = |point: usize| guess.at(points[point].to_f64());
+        if self.wide.is_some() {
+            self.in_shared_vectors(&regular, bits, guess, out, &mut reports);
+        }
+        for (point, at) in &regular {
+            let point = *point;
+            if reports[point].pole
+                && self
+                    .at_once(at, bits, guess(point), &mut *out[point])
+                    .is_some()
+            {
+                reports[point] = SampleReport::default();
             }
-            settled.is_none()
-        });
+        }
+        let mut regular = regular;
+        regular.retain(|(point, _)| reports[*point].pole);
         if regular.is_empty() {
             return Ok(reports);
         }
@@ -613,7 +763,7 @@ impl SystemLine<'_> {
             let lanes = self.plan.lanes;
             for (index, value) in settled.values.iter().enumerate() {
                 let set = out[*point].set_real(index / lanes, index % lanes, value);
-                set.map_err(|error| at_point(error, &points[*point]))?;
+                set.map_err(|error| at_point(error, points[*point]))?;
             }
             reports[*point] = SampleReport::default();
         }

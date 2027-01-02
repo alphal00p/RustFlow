@@ -70,6 +70,8 @@ pub(super) struct Plan<'a> {
     /// Bits that are asked for, if the plan serves for them alone. Else zero.
     pub bits: u32,
     pub lanes: usize,
+    /// After how many lanes those of the next point come, if several points share the plan.
+    pub period: usize,
     /// How many numbers there are.
     numbers: usize,
     /// Without special instructions, for tests.
@@ -184,6 +186,7 @@ impl<'a> Plan<'a> {
             bits: 0,
             fixed,
             lanes,
+            period: lanes,
             numbers,
             portable: false,
             #[cfg(target_arch = "x86_64")]
@@ -288,9 +291,8 @@ impl<'a> Plan<'a> {
     }
 
     /// One replay of all lanes at one point that carries its own loss, with `limbs`
-    /// limbs. The values go to `out`; the result is the largest loss of an entry with
-    /// its lane.
-    /// `None` if they are not to be used.
+    /// limbs. The values go to `out`; the result is the largest loss of an entry in every
+    /// lane. `None` if they are not to be used.
     #[cfg(target_arch = "x86_64")]
     pub(super) fn carried(
         &self,
@@ -298,7 +300,7 @@ impl<'a> Plan<'a> {
         values: &Rounded,
         zero: &[bool],
         out: &mut SampleValues,
-    ) -> Option<(u32, usize)> {
+    ) -> Option<Vec<u32>> {
         if self.portable || self.lanes % LANES != 0 {
             return None;
         }
@@ -318,14 +320,11 @@ impl<'a> Plan<'a> {
             11 => Box::new(WithLoss::<11, 12, 13>::default()),
             _ => Box::new(WithLoss::<12, 13, 14>::default()),
         });
-        let mut worst = (0, 0);
+        let mut all = Vec::with_capacity(self.lanes);
         for group in 0..self.lanes / LANES {
-            let losses = carrying.replay(self, streams, group, values, zero, out)?;
-            for (loss, lane) in losses.into_iter().zip(LANES * group..) {
-                worst = worst.max((loss, lane));
-            }
+            all.extend(carrying.replay(self, streams, group, values, zero, out)?);
         }
-        Some(worst)
+        Some(all)
     }
 
     #[cfg(not(target_arch = "x86_64"))]
@@ -335,7 +334,7 @@ impl<'a> Plan<'a> {
         _: &Rounded,
         _: &[bool],
         _: &mut SampleValues,
-    ) -> Option<(u32, usize)> {
+    ) -> Option<Vec<u32>> {
         None
     }
 
@@ -405,7 +404,7 @@ impl<'a> Plan<'a> {
             self.digests[lane],
             self.bits.into(),
             limbs as u64,
-            lane as u64,
+            (lane % self.period) as u64,
             at.map_or(0, |(_, bits)| 1 + u64::from(bits)),
         ];
         let values = at.into_iter().flat_map(|(values, _)| values);

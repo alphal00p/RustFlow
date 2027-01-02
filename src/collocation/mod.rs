@@ -397,6 +397,38 @@ impl SampleValues {
         self.real.spoil(index, word, bit);
     }
 
+    /// Whether there is a place for every entry in every lane, and no other.
+    pub(crate) fn has_size(&self, entries: usize, lanes: usize) -> bool {
+        self.lanes == lanes && self.written.len() == entries * lanes
+    }
+
+    /// Words of 64 bits of every value.
+    pub(crate) fn words(&self) -> usize {
+        self.real.words()
+    }
+
+    /// Space for as many entries of as many bits in `lanes` lanes.
+    pub(crate) fn with_lanes(&self, lanes: usize) -> Self {
+        let length = self.real.len() / self.lanes * lanes;
+        Self {
+            lanes,
+            real: Words::new(self.real.words(), length),
+            imaginary: None,
+            written: vec![false; length],
+        }
+    }
+
+    /// Take the lanes `first ..` of a real sample from [`Self::with_lanes`].
+    pub(crate) fn take_lanes(&mut self, from: &Self, first: usize) {
+        for index in 0..self.real.len() {
+            let (entry, lane) = (index / self.lanes, index % self.lanes);
+            let other = entry * from.lanes + first + lane;
+            self.real.copy(index, &from.real, other);
+            self.written[index] = from.written[other];
+        }
+        self.imaginary = None;
+    }
+
     /// The real part of an entry.
     pub(crate) fn real_part(&self, index: usize) -> Float {
         self.real.float(index)

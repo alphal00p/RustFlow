@@ -620,6 +620,39 @@ fn points_together_give_the_bits_of_single_points() {
 }
 
 #[test]
+fn lanes_of_several_points_in_one_vector_are_exact() {
+    // One, two and four lanes do not fill a vector: two, four or eight points share it.
+    // Expected: the exact matrix to all requested bits at every point.
+    for (count, seed) in [(1, 3), (2, 4), (4, 5), (4, 6)] {
+        let (example, way) = (random_system(seed, 40), some_way());
+        let (source, lanes) = (example.record(), lanes(count, 2003));
+        let on_line = source.on_line(&line(&way), &lanes).unwrap();
+        let entries = on_line.pattern().entries().len();
+        let xs: Vec<_> = (1..14).map(|k| Rational::from((k * k, 173))).collect();
+        for bits in [60, 200] {
+            let empty = SampleValues::new(entries, lanes.values.len(), bits + 60).unwrap();
+            let mut out = vec![empty; xs.len()];
+            let context = RunContext::default();
+            let reports = on_line
+                .sample_many(&xs, bits, 1, &context, &mut out)
+                .unwrap();
+            assert!(reports.iter().all(|report| !report.pole));
+            for (x, out) in xs.iter().zip(&out) {
+                let exact = lanes
+                    .values
+                    .iter()
+                    .map(|lane| example.matrix(&way, x, lane));
+                let lane = |entry: usize, lane: usize| out.get(entry, lane).into_real_imag().0;
+                let row = |entry: usize| (0..lanes.values.len()).map(|l| lane(entry, l)).collect();
+                let values: Vec<Vec<Float>> = (0..entries).map(row).collect();
+                let good = worst_agreement(&source, exact.collect(), &values);
+                assert!(good >= bits, "{count} lanes, {bits} bits: {good}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_lane_that_needs_a_larger_unit_does_not_change_the_others() {
     // The derivative is sum_k I_k with I_k = q_k I_0 / p_k, about 5 I_0. The
     // sum outgrows its unit late in every lane, and at once in the first one,

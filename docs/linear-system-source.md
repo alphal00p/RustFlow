@@ -180,7 +180,9 @@ through the same steps and has to be the sum again in every finished row. If a c
 a pivot moves by a noticeable part of itself, or an entry has no 32 good bits, the sample is done
 in the other way, with two replays. So are systems with a row of 16,384 or more eliminated and
 remaining entries. Which entries vanish exactly is found modulo three primes of 50 bits, eight
-lanes at once.
+lanes at once. With 4, 2 or 1 lanes the vectors hold the lanes of two, four or eight points that
+start with the same length, if the transport asks for several; each point has the same bits as
+alone.
 
 The work space of a thread stays in the line object. Its size follows from the
 lifetimes of the rows and not from their number.

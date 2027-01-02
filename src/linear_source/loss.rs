@@ -108,6 +108,22 @@ impl Lengths {
     }
 }
 
+/// Limbs of the first replay that carries its loss, for a guess of the loss.
+pub(super) fn first_limbs(bits: u32, guess: u32) -> usize {
+    limbs_for(bits + guess + MARGIN)
+}
+
+/// Limbs that it has to have with the loss that it found.
+pub(super) fn needed(bits: u32, loss: u32) -> usize {
+    limbs_for(bits + loss + IN_HAND)
+}
+
+/// The largest loss with its lane.
+pub(super) fn worst(losses: &[u32]) -> (u32, usize) {
+    let lanes = losses.iter().copied().zip(0..);
+    lanes.max().unwrap_or_default()
+}
+
 /// Entries that are good to the bits that were asked for.
 #[derive(Clone, Debug)]
 pub(super) struct Settled {
@@ -172,18 +188,29 @@ impl Plan<'_> {
         guess: u32,
         out: &mut SampleValues,
     ) -> Option<(usize, (u32, usize))> {
-        let mut limbs = limbs_for(bits + guess + MARGIN);
+        let mut limbs = first_limbs(bits, guess);
         loop {
-            if limbs > MOST {
-                return None;
-            }
-            let loss = self.carried(limbs, &rounded(at, limbs), zero, out)?;
-            let needed = limbs_for(bits + loss.0 + IN_HAND);
+            let loss = worst(&self.settle_with(limbs, at, zero, out)?);
+            let needed = needed(bits, loss.0);
             if needed <= limbs {
                 return Some((limbs, loss));
             }
             limbs = needed;
         }
+    }
+
+    /// One replay of this kind: the loss in every lane.
+    pub(super) fn settle_with(
+        &self,
+        limbs: usize,
+        at: &Values,
+        zero: &[bool],
+        out: &mut SampleValues,
+    ) -> Option<Vec<u32>> {
+        if limbs > MOST {
+            return None;
+        }
+        self.carried(limbs, &rounded(at, limbs), zero, out)
     }
 
     /// The entries at one point, good to `bits` bits relative to each of them.
