@@ -1,6 +1,7 @@
 //! The variable of one cell, nested points and the matrix of the derivative.
 use super::arithmetic::Words;
 use rug::{Float, Rational, ops::CompleteRound};
+use std::collections::BTreeSet;
 
 /// The variable `u(x)` of a cell. The moved wall goes to infinity.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,7 +143,14 @@ impl DefectShape {
 /// times `a / (x - z) + b / (x - z*)`. The two terms can cancel at one place, so two
 /// places are needed for `a` and `b`. With the angle `w` of `x - z` the value at the
 /// first place alone belongs to `sin(w - w_2) / sin(w_1 - w_2)`.
-pub(super) fn defect_shape(gaps: &Gaps<'_>, zero: &(Rational, Rational)) -> DefectShape {
+///
+/// A place of another zero, one of `used`, is taken again if the defect of this one is at least
+/// half as large there as at its best place: many zeros need few samples then.
+pub(super) fn defect_shape(
+    gaps: &Gaps<'_>,
+    zero: &(Rational, Rational),
+    used: &BTreeSet<Rational>,
+) -> DefectShape {
     let gaps = gaps.towards(zero);
     let imaginary = zero.1.to_f64().abs();
     // Logarithm of the size, and the angle.
@@ -154,10 +162,15 @@ pub(super) fn defect_shape(gaps: &Gaps<'_>, zero: &(Rational, Rational)) -> Defe
             (size, imaginary.atan2(along))
         })
         .collect::<Vec<_>>();
+    let again = (0..gaps.len()).filter(|&gap| used.contains(&gaps[gap].middle));
+    let again = again.collect::<Vec<_>>();
     let best = |score: &dyn Fn(usize) -> f64| {
-        (0..gaps.len())
-            .max_by(|&a, &b| score(a).total_cmp(&score(b)))
-            .expect("a cell has a gap")
+        let larger = |a: &usize, b: &usize| score(*a).total_cmp(&score(*b));
+        let best = (0..gaps.len()).max_by(larger).expect("a cell has a gap");
+        let again = again.iter().copied().max_by(larger);
+        again
+            .filter(|&gap| score(gap) >= score(best) - std::f64::consts::LN_2)
+            .unwrap_or(best)
     };
     let turn = |a: usize, b: usize| (shape[a].1 - shape[b].1).sin();
     let first = best(&|gap| shape[gap].0);

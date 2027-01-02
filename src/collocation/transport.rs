@@ -19,7 +19,7 @@ use super::solver::{
 use super::{ConnectionSource, LaneBoundary, LineConnection, SampleValues, parallel};
 use crate::{Error, Result, RunContext};
 use rug::{Complex, Float, Rational};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Distance from a zero of a denominator, over the length of the cell, at which a
 /// point counts as a pole of the matrix.
@@ -651,11 +651,8 @@ struct Rest {
 struct Test<'a> {
     near: &'a Near,
     look: Option<&'a Look>,
-    samples: &'a [Sample],
-    /// Number of the first of its places in the cell.
-    first: usize,
-    /// Weights of the nodes at every place, for values and derivatives.
-    rows: Vec<(Vec<Float>, Vec<Float>)>,
+    /// Numbers of its samples among those next to all zeros that the points resolve.
+    samples: Vec<usize>,
     /// Which nodes lie behind the zero, and [`Grid::step`] there.
     after: Vec<bool>,
     step: Vec<f64>,
@@ -1342,32 +1339,30 @@ impl Run<'_> {
             Kind::Resolved(shape) => Some(&shape.places),
             Kind::Close => None,
         });
-        let places = shapes.flatten().cloned().collect::<Vec<_>>();
+        // Zeros can share their places.
+        let places = shapes.flatten().cloned().collect::<BTreeSet<_>>();
+        let places = places.into_iter().collect::<Vec<_>>();
         let (samples, _) = self.samples(cell, &places, false, self.bits)?;
         self.samples += samples.len();
         for sample in &samples {
             self.lost_bits = self.lost_bits.max(sample.lost_bits);
         }
         let grid = Grid::new(cell, nodes, self.words);
-        let (mut looks, mut others) = (looks.iter(), &samples[..]);
-        let mut first = 0;
+        // Weights of the nodes at every place, for values and derivatives.
+        let rows = samples.iter().map(|sample| grid.between(cell, &sample.x));
+        let rows = rows.collect::<Vec<_>>();
+        let mut looks = looks.iter();
         let tests = near.iter().map(|near| {
-            let (count, look) = match &near.kind {
-                Kind::Resolved(shape) => (shape.places.len(), None),
-                Kind::Close => (0, looks.next()),
+            let number = |place: &Rational| places.binary_search(place).expect("its own place");
+            let (samples, look) = match &near.kind {
+                Kind::Resolved(shape) => (shape.places.iter().map(number).collect(), None),
+                Kind::Close => (vec![], looks.next()),
             };
-            let samples;
-            (samples, others) = others.split_at(count);
-            let rows = samples.iter().map(|sample| grid.between(cell, &sample.x));
-            let rows = rows.collect();
             let after = nodes.iter().map(|x| *x > near.next || *x == cell.to);
-            first += samples.len();
             Test {
                 near,
                 look,
                 samples,
-                first: first - samples.len(),
-                rows,
                 after: after.collect(),
                 step: grid.step(cell, &near.next),
             }
@@ -1385,7 +1380,7 @@ impl Run<'_> {
         }
         let mut all = Vec::with_capacity(lanes.len());
         for (lane, solution) in lanes.iter().enumerate() {
-            let jumps = self.jumps((number, lane), cell, &tests, solution);
+            let jumps = self.jumps((number, lane), cell, (&tests, &samples, &rows), solution);
             match jumps {
                 Ok(jumps) => all.push(jumps),
                 Err(obstacle) if may_split && obstacle.divide => return Ok(true),
@@ -1736,9 +1731,14 @@ impl Run<'_> {
         &self,
         (number, lane): (usize, usize),
         cell: &Cell,
-        tests: &[Test<'a>],
+        (tests, samples, rows): (&[Test<'a>], &[Sample], &[(Vec<Float>, Vec<Float>)]),
         solution: &Solution,
     ) -> std::result::Result<Jumps, Obstacle<'a>> {
+        let rests = samples.iter().zip(rows).enumerate();
+        let rests = rests.map(|(index, (sample, rows))| {
+            self.rest((number, index), sample, rows, lane, solution)
+        });
+        let rests = rests.collect::<Vec<_>>();
         let (carried, count) = (self.carried, self.carried.count());
         let width = Float::with_val(PLACE_BITS, Rational::from(&cell.to - &cell.from));
         let dimension = solution.tail.len();
@@ -1805,12 +1805,9 @@ impl Run<'_> {
                     });
                 }
             };
-            let rests = test.samples.iter().zip(&test.rows).enumerate();
-            let rests = rests.map(|(index, (sample, rows))| {
-                self.rest((number, test.first + index), sample, rows, lane, solution)
-            });
-            let rests = rests.collect::<Vec<_>>();
-            let gains = (0..dimension).map(|c| self.resolved(test, shape, &rests, c));
+            let own = test.samples.iter().map(|&i| (&samples[i], &rests[i]));
+            let own = own.collect::<Vec<_>>();
+            let gains = (0..dimension).map(|c| self.resolved(test, shape, &own, c));
             let mut probes = self.no_probes(dimension);
             for (c, ((change, size), needed)) in gains.enumerate() {
                 // What only the inherited errors explain is one of them.
@@ -1869,12 +1866,12 @@ impl Run<'_> {
         &self,
         test: &Test<'_>,
         shape: &DefectShape,
-        rests: &[Rest],
+        rests: &[(&Sample, &Rest)],
         c: usize,
     ) -> (Change, usize) {
         let mut needed = 0;
         let mut parts = Vec::with_capacity(rests.len());
-        for (sample, rest) in test.samples.iter().zip(rests) {
+        for (sample, rest) in rests {
             let away = distance(&sample.x, &test.near.zero);
             let left = Complex::with_val(PLACE_BITS, &rest.solution[c] * &away);
             let size = Float::with_val(PLACE_BITS, left.abs_ref());
@@ -1976,6 +1973,7 @@ impl Run<'_> {
         let mut sorted = nodes.iter().collect::<Vec<_>>();
         sorted.sort_unstable();
         let mut gaps = None;
+        let mut used = BTreeSet::new();
         let mut result = Vec::new();
         let Some(zeros) = &self.zeros else {
             return result;
@@ -2013,7 +2011,9 @@ impl Run<'_> {
                 away,
                 around,
                 kind: if resolved {
-                    Kind::Resolved(defect_shape(gaps, zero))
+                    let shape = defect_shape(gaps, zero, &used);
+                    used.extend(shape.places.iter().cloned());
+                    Kind::Resolved(shape)
                 } else {
                     Kind::Close
                 },
