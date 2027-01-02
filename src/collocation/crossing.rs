@@ -107,7 +107,8 @@ pub struct CrossingReport {
     /// Whether the singular points next to the way are known, on all its parts.
     pub close_poles: ClosePoles,
     /// Whether the estimates are below the target on all parts of the way. It is false as well if
-    /// nobody knows whether a singular point lies between the points, see `close_poles`.
+    /// nobody knows whether a singular point lies between the points, see `close_poles`. Integrals
+    /// that follow from these functions by relations can have larger errors, see `all_values`.
     pub target_met: bool,
 }
 

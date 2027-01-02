@@ -333,6 +333,10 @@ What is noticed, and what is not:
   errors of the boundary. `target_met` speaks of the sum, `own` and `added` of what the crossing adds, `inherited` of the
   rest. More points do not help against the rest, so a crossing that adds too little to matter can miss the target
   because of its start. Two ways with the same start values cannot show that these are wrong: compare them by `added`.
+* `own`, `inherited`, `total` and `target_met` are about the functions of the boundary, over the largest modulus on
+  the way. Integrals that follow from them by relations can have much larger errors, if large terms of a relation
+  cancel: in one case `own` was `5e-29` and an integral was good to `6e-15`. `all_values` states these errors, also for
+  a boundary with `added` as its errors. Test them against what is needed.
 * Singular points next to the way count as in a transport, see `close_poles`: `target_met` needs a source that
   knows them, or the statement `nothing_nearer`. One on the way, in the cell with the threshold, is refused, also if
   all solutions are regular there. One that the points do not resolve asks for more points.
