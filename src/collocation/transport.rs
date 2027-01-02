@@ -250,6 +250,27 @@ pub struct LaneTransport {
     pub solution: LineSolution,
     /// Evidence.
     pub report: CollocationReport,
+    /// What the changes of the start values become at the target, from [`transport_with_shifts`]
+    /// only.
+    pub shifts: Option<EndShifts>,
+}
+
+/// Number of sets of changes that a transport carries beside the values.
+pub const SHIFTS: usize = PROBES;
+
+/// Changes of the values of all functions in [`SHIFTS`] sets, each with real and imaginary part:
+/// `[lane][function][set]`. One set holds one change of every function, of the size of its error,
+/// so that a sum of functions changes by the sum of their changes and errors that cancel in it do
+/// so here too. The moduli of errors cannot show that.
+pub type Shifts = Vec<Vec<[[f64; 2]; SHIFTS]>>;
+
+/// The shifts at the end of a transport.
+#[derive(Clone, Debug)]
+pub struct EndShifts {
+    /// What the given ones have become.
+    pub inherited: Shifts,
+    /// Those from the errors of the transport itself. Their signs are the same in every lane.
+    pub own: Shifts,
 }
 
 /// The solution as polynomials on the cells of one line.
@@ -2175,9 +2196,55 @@ pub fn transport(
     plan: &CollocationPlan,
     context: &RunContext,
 ) -> Result<LaneTransport> {
+    repeated(source, start, None, plan, context)
+}
+
+/// [`transport`] with given changes of the start values, which it carries along in the place of
+/// those that it makes from the errors of `start`; [`LaneTransport::shifts`] has them at the
+/// target. They cost nothing beyond the estimate of the errors, and can go on into the next
+/// transport, which an error for every function cannot without losing what cancels.
+///
+/// The inherited errors are estimated from these shifts, for any
+/// [`CollocationOptions::start_errors`]. Shifts are binary64 numbers: with
+/// [`ErrorGrowth::BeyondBinary64`] they say nothing.
+pub fn transport_with_shifts(
+    source: &dyn ConnectionSource,
+    start: &LaneBoundary,
+    shifts: &Shifts,
+    plan: &CollocationPlan,
+    context: &RunContext,
+) -> Result<LaneTransport> {
+    let fits = shifts.len() == start.values.len()
+        && shifts
+            .iter()
+            .zip(&start.values)
+            .all(|(shifts, values)| shifts.len() == values.len());
+    if !fits
+        || !shifts
+            .iter()
+            .flatten()
+            .flatten()
+            .flatten()
+            .all(|x| x.is_finite())
+    {
+        return Err(Error::InvalidInput(
+            "finite shifts are needed for every lane and function of the start values".into(),
+        ));
+    }
+    repeated(source, start, Some(shifts), plan, context)
+}
+
+fn repeated(
+    source: &dyn ConnectionSource,
+    start: &LaneBoundary,
+    shifts: Option<&Shifts>,
+    plan: &CollocationPlan,
+    context: &RunContext,
+) -> Result<LaneTransport> {
     let largest = |errors: &[f64]| errors.iter().copied().fold(0.0, worse);
     let digits = f64::from(plan.options.digits);
-    let (mut best, mut own, mut known) = transport_with(source, start, plan, context, false, 0.0)?;
+    let (mut best, mut own, mut known) =
+        transport_with(source, start, shifts, plan, context, false, 0.0)?;
     let mut plan = plan.clone();
     for _ in 0..REPETITIONS {
         // Every cell was good by itself, or the transport would have been refused:
@@ -2219,7 +2286,7 @@ pub fn transport(
             0.0
         };
         let reserve = growth.max(missing).clamp(0.0, 100.0) + 1.0;
-        match transport_with(source, start, &plan, context, false, reserve) {
+        match transport_with(source, start, shifts, &plan, context, false, reserve) {
             Ok((next, errors, reliable)) => {
                 let samples = best.report.samples + next.report.samples;
                 let better = largest(&next.report.defect) < defect;
@@ -2281,6 +2348,7 @@ pub fn required_start_digits(
 pub(super) fn transport_with(
     source: &dyn ConnectionSource,
     start: &LaneBoundary,
+    shifts: Option<&Shifts>,
     plan: &CollocationPlan,
     context: &RunContext,
     long: bool,
@@ -2293,7 +2361,7 @@ pub(super) fn transport_with(
     for _ in 0..ATTEMPTS {
         let (mut result, own, known);
         (result, own, known, followed) =
-            attempt(source, start, plan, context, long, reserve, further)?;
+            attempt(source, start, shifts, plan, context, long, reserve, further)?;
         samples += result.report.samples;
         if followed.largest <= 1.0 {
             result.report.samples = samples;
@@ -2326,10 +2394,42 @@ struct Followed {
     zeros: Vec<(Rational, Rational)>,
 }
 
+/// Given shifts as the probes for errors of the boundary.
+fn given_probes(shifts: &[[[f64; 2]; SHIFTS]], carried: Carried) -> Probes {
+    [0, 1].map(|part| {
+        let of = |shift: &[[f64; 2]; SHIFTS]| {
+            let mut probes = vec![0.0; carried.count()];
+            probes
+                .iter_mut()
+                .zip(shift)
+                .for_each(|(probe, shift)| *probe = shift[part]);
+            probes
+        };
+        shifts.iter().flat_map(of).collect()
+    })
+}
+
+/// [`SHIFTS`] probes of every lane and function, from the number `first` on.
+fn part_of(state: &Start, carried: Carried, first: usize) -> Shifts {
+    let lane = |lane: &StartLane| {
+        let [real, imaginary] = &lane.probes;
+        let rows = real
+            .chunks(carried.count())
+            .zip(imaginary.chunks(carried.count()));
+        rows.map(|(real, imaginary)| {
+            std::array::from_fn(|set| [real[first + set], imaginary[first + set]])
+        })
+        .collect()
+    };
+    state.iter().map(lane).collect()
+}
+
 /// One transport with this number of bits for [`Run::further`].
+#[allow(clippy::too_many_arguments)]
 fn attempt(
     source: &dyn ConnectionSource,
     start: &LaneBoundary,
+    shifts: Option<&Shifts>,
     plan: &CollocationPlan,
     context: &RunContext,
     long: bool,
@@ -2348,7 +2448,7 @@ fn attempt(
     let words = words_for(least).expect("validated with the options");
     let most = 64 * words as u32;
     let bits = connection.suited_bits(least, most).clamp(least, most);
-    let sum = options.start_errors.are_summed(source.dimension());
+    let sum = shifts.is_none() && options.start_errors.are_summed(source.dimension());
     // One more for changes that the inherited errors explain.
     let boundary = if sum { source.dimension() + 1 } else { PROBES };
     let carried = Carried { boundary, sum };
@@ -2406,13 +2506,16 @@ fn attempt(
     run.regular_start()?;
     let begin = || {
         let lanes = start.values.iter().zip(&start.errors);
-        let lanes = lanes.map(|(values, errors)| StartLane {
+        let lanes = lanes.enumerate().map(|(lane, (values, errors))| StartLane {
             point: Point {
                 values: values.clone(),
                 inherited: errors.clone(),
                 defect: vec![0.0; errors.len()],
             },
-            probes: first_probes(errors, carried),
+            probes: match shifts {
+                Some(shifts) => given_probes(&shifts[lane], carried),
+                None => first_probes(errors, carried),
+            },
             lost: nothing_lost(errors.len()),
         });
         lanes.collect::<Vec<_>>()
@@ -2654,6 +2757,10 @@ fn attempt(
         boundary: solution.at(&Rational::from(1))?,
         solution,
         report,
+        shifts: shifts.map(|_| EndShifts {
+            inherited: part_of(&state, carried, 0),
+            own: part_of(&state, carried, carried.boundary),
+        }),
     };
     Ok((result, largest_own, known, followed))
 }

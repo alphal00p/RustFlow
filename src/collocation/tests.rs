@@ -42,7 +42,7 @@ fn long_factorisation_and_binary64_factorisation_agree() {
     let plan = plan(&source, &start, &target, &options).unwrap();
     let context = RunContext::default();
     let [short, long] = [false, true].map(|long| {
-        transport_with(&source, &start, &plan, &context, long, 0.0)
+        transport_with(&source, &start, None, &plan, &context, long, 0.0)
             .unwrap()
             .0
     });
@@ -58,4 +58,47 @@ fn long_factorisation_and_binary64_factorisation_agree() {
         ));
         assert!(error <= result.boundary.errors[0][0] && error < 1e-40);
     }
+}
+
+#[test]
+fn given_shifts_become_what_shifted_start_values_become() {
+    let (source, start) = oscillator();
+    let target = ExactPoint::real([(symbol!("collocation_unit::x"), Rational::from(1))]);
+    let options = CollocationOptions {
+        digits: 40,
+        nothing_nearer: Some(0.2),
+        ..Default::default()
+    };
+    let plan = plan(&source, &start, &target, &options).unwrap();
+    let context = RunContext::default();
+    let mut shifts: Shifts = vec![vec![[[0.0; 2]; SHIFTS]; 2]];
+    for set in 0..SHIFTS {
+        // The second one cancels what the first one does to a solution of the other sign.
+        let size = 1e-20 * (1.0 + set as f64);
+        shifts[0][0][set] = [size, -0.5 * size];
+        shifts[0][1][set] = [1.5 * size, if set % 2 == 0 { -3.0 * size } else { size }];
+    }
+    let found = transport_with_shifts(&source, &start, &shifts, &plan, &context).unwrap();
+    let plain = transport(&source, &start, &plan, &context).unwrap();
+    assert!(plain.shifts.is_none());
+    assert_eq!(found.boundary.values, plain.boundary.values);
+    let ends = found.shifts.unwrap();
+    for set in 0..SHIFTS {
+        let mut changed = start.clone();
+        for (value, shift) in changed.values[0].iter_mut().zip(&shifts[0]) {
+            *value += Complex::with_val(300, (shift[set][0], shift[set][1]));
+        }
+        let changed = transport(&source, &changed, &plan, &context).unwrap();
+        for function in 0..2 {
+            let true_change = Complex::with_val(
+                300,
+                &changed.boundary.values[0][function] - &plain.boundary.values[0][function],
+            );
+            let [re, im] = ends.inherited[0][function][set];
+            let apart = modulus(&(true_change - Complex::with_val(300, (re, im))));
+            assert!(apart < 1e-30, "set {set}, function {function}: {apart:e}");
+        }
+    }
+    let wrong = vec![vec![[[0.0; 2]; SHIFTS]; 1]];
+    assert!(transport_with_shifts(&source, &start, &wrong, &plan, &context).is_err());
 }

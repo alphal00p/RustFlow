@@ -10,8 +10,8 @@ use super::record::Residue;
 use super::sample::{LaneRow, Word};
 use super::{ModularPoint, Random, SystemSource};
 use crate::collocation::{
-    ConnectionSource, ExactPoint, LaneBoundary, LaneSet, LineSolution, error_number,
-    long_modulus as modulus,
+    ConnectionSource, ExactPoint, LaneBoundary, LaneSet, LineSolution, SHIFTS, Shifts,
+    error_number, long_modulus as modulus,
 };
 use crate::{Error, Result};
 use rug::{Complex, Float, Rational};
@@ -366,6 +366,48 @@ impl SystemSource {
         let words: Vec<Word> = dependent.iter().map(word).collect();
         let rows = self.reduce_words(at, lanes, &words, bits)?;
         rows.into_iter().collect()
+    }
+
+    /// Changes of all free unknowns of the system from those of the functions of `boundary`, for
+    /// example from [`LaneTransport::shifts`](crate::collocation::LaneTransport::shifts): what
+    /// [`Self::all_values`] is for the values.
+    pub fn all_shifts(&self, boundary: &LaneBoundary, shifts: &Shifts) -> Result<Shifts> {
+        let count = self.functions().len();
+        let refuse = |why: &str| Err(Error::InvalidInput(why.into()));
+        if boundary.identity != self.identity() {
+            return refuse("the values belong to different equations");
+        }
+        if shifts.len() != boundary.lanes.values.len() || shifts.iter().any(|s| s.len() != count) {
+            return refuse("shifts are needed for every lane and function");
+        }
+        let bits = boundary.values.iter().flatten().map(|v| v.prec().0).max();
+        let bits = bits.unwrap_or(64);
+        let rows = self.dependent_rows(&boundary.point, &boundary.lanes, bits)?;
+        let place = |unknowns: &[u32], unknown: &u32| unknowns.iter().position(|u| u == unknown);
+        let mut all = vec![Vec::with_capacity(self.stored.functions.len()); shifts.len()];
+        for unknown in &self.stored.functions {
+            let independent = place(self.functions(), unknown);
+            let dependent = place(&self.stored.report.dependent_free, unknown);
+            for (lane, shifts) in shifts.iter().enumerate() {
+                let shift = match (independent, dependent) {
+                    (Some(f), _) => shifts[f],
+                    (None, Some(d)) => {
+                        let mut sum = [[0.0; 2]; SHIFTS];
+                        for (factors, shift) in rows[d].values.iter().zip(shifts) {
+                            let factor = factors[lane].to_f64();
+                            for (sum, shift) in sum.iter_mut().zip(shift) {
+                                sum[0] += factor * shift[0];
+                                sum[1] += factor * shift[1];
+                            }
+                        }
+                        sum
+                    }
+                    (None, None) => return refuse("a function that the record does not know"),
+                };
+                all[lane].push(shift);
+            }
+        }
+        Ok(all)
     }
 
     /// Number of relations by block of the pattern, found at one random point.
