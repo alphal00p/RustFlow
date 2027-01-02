@@ -17,11 +17,13 @@
 //!
 //! All of it is written once in terms of [`Vector`]. Integer operations and
 //! binary64 divisions have exactly defined results, so the portable version and
-//! the one with AVX-512 agree in every bit.
+//! those with AVX-512 and with AVX2 agree in every bit.
 //!
 //! `K` is the number of limbs of a stored number and `N` that of the working
 //! row: `N = K`, or `N = K + 1` with one guard limb, which keeps the truncation
 //! of the products below the rounding of the stored rows.
+use crate::wide::array;
+
 mod convert;
 #[cfg(test)]
 mod tests;
@@ -180,7 +182,7 @@ fn mask_of(f: impl Fn(usize) -> bool) -> u8 {
 
 #[inline(always)]
 fn lanes(f: impl Fn(usize) -> u64) -> Lanes {
-    Lanes(std::array::from_fn(f))
+    Lanes(array(f))
 }
 
 /// Add `multiplier` times the entries of a stored row to the working row. Entry
@@ -203,15 +205,15 @@ pub(crate) fn add_products<V: Vector, const K: usize, const N: usize>(
 ) {
     let guard = const { N - K };
     let sign = v.splat(SIGN);
-    let c: [V::V; K] = std::array::from_fn(|i| v.load(&multiplier[i]));
+    let c: [V::V; K] = array(|i| v.load(&multiplier[i]));
     let c_negative = v.test(c[K - 1], sign);
     for (e, (entry, &column)) in entries.iter().zip(columns).enumerate() {
         if let Some(next) = next.get(e) {
             v.prefetch(next);
         }
         let target = &mut work[place[column as usize] as usize];
-        let r: [V::V; K] = std::array::from_fn(|i| v.load(&entry[i]));
-        let mut w: [V::V; N] = std::array::from_fn(|i| v.load(&target[i]));
+        let r: [V::V; K] = array(|i| v.load(&entry[i]));
+        let mut w: [V::V; N] = array(|i| v.load(&target[i]));
         let r_negative = v.test(r[K - 1], sign);
         for (i, &c) in c.iter().enumerate() {
             for (j, &r) in r.iter().enumerate() {
@@ -243,7 +245,7 @@ pub(crate) type Factor<const K: usize> = [[Lanes; K]; 3];
 #[inline(always)]
 pub(crate) fn negative<V: Vector, const K: usize>(v: V, x: &[Lanes; K]) -> [Lanes; K] {
     let limb = v.splat(LIMB_MASK);
-    let mut m: [V::V; K] = std::array::from_fn(|i| v.and(v.xor(v.load(&x[i]), limb), limb));
+    let mut m: [V::V; K] = array(|i| v.and(v.xor(v.load(&x[i]), limb), limb));
     m[0] = v.add(m[0], v.splat(1));
     carry(v, &mut m);
     m[K - 1] = v.and(m[K - 1], limb);
@@ -257,8 +259,8 @@ pub(crate) fn negative<V: Vector, const K: usize>(v: V, x: &[Lanes; K]) -> [Lane
 /// An eighth of the conjugate of a complex number that is as long as its limbs allow.
 #[inline(always)]
 pub(crate) fn conjugate<V: Vector, const K: usize>(v: V, x: &[[Lanes; K]; 2]) -> Factor<K> {
-    let [re, im] = [0, 1].map(|part| {
-        let mut m: [V::V; K] = std::array::from_fn(|i| v.load(&x[part][i]));
+    let [re, im] = array(|part| {
+        let mut m: [V::V; K] = array(|i| v.load(&x[part][i]));
         lower(v, &mut m, v.splat(3));
         m[K - 1] = v.and(m[K - 1], v.splat(LIMB_MASK));
         let mut out = [Lanes::default(); K];
@@ -282,10 +284,10 @@ pub(crate) fn add_complex_product<V: Vector, const K: usize, const N: usize>(
     let guard = const { N - K };
     let sign = v.splat(SIGN);
     for (part, pairs) in [[(0, 0), (2, 1)], [(0, 1), (1, 0)]].into_iter().enumerate() {
-        let mut w: [V::V; N] = std::array::from_fn(|i| v.load(&target[part][i]));
+        let mut w: [V::V; N] = array(|i| v.load(&target[part][i]));
         for (of_factor, of_entry) in pairs {
-            let c: [V::V; K] = std::array::from_fn(|i| v.load(&factor[of_factor][i]));
-            let r: [V::V; K] = std::array::from_fn(|i| v.load(&entry[of_entry][i]));
+            let c: [V::V; K] = array(|i| v.load(&factor[of_factor][i]));
+            let r: [V::V; K] = array(|i| v.load(&entry[of_entry][i]));
             for (i, &c) in c.iter().enumerate() {
                 for (j, &r) in r.iter().enumerate() {
                     let at = i + j + guard;
@@ -315,7 +317,7 @@ pub(crate) fn add_complex_product<V: Vector, const K: usize, const N: usize>(
 pub(crate) fn settle<V: Vector, const N: usize>(v: V, work: &mut [[Lanes; N]]) -> u8 {
     let mut full = 0;
     for entry in work {
-        let mut x: [V::V; N] = std::array::from_fn(|i| v.load(&entry[i]));
+        let mut x: [V::V; N] = array(|i| v.load(&entry[i]));
         carry(v, &mut x);
         full |= exceeds(v, x[N - 1], LIMB_BITS + 6);
         for i in 0..N {
@@ -330,7 +332,7 @@ pub(crate) fn settle<V: Vector, const N: usize>(v: V, work: &mut [[Lanes; N]]) -
 pub(crate) fn rescale<V: Vector, const N: usize>(v: V, work: &mut [[Lanes; N]], mask: u8) {
     let by = v.splat(u64::from(RESCALE_BITS));
     for entry in work {
-        let mut x: [V::V; N] = std::array::from_fn(|i| v.load(&entry[i]));
+        let mut x: [V::V; N] = array(|i| v.load(&entry[i]));
         carry(v, &mut x);
         let mut shifted = x;
         lower(v, &mut shifted, by);
@@ -351,7 +353,7 @@ pub(crate) fn multiplier<V: Vector, const K: usize, const N: usize>(
     pivot: &[Lanes],
     out: &mut [Lanes; K],
 ) -> u8 {
-    let mut x: [V::V; N] = std::array::from_fn(|i| v.load(&entry[i]));
+    let mut x: [V::V; N] = array(|i| v.load(&entry[i]));
     carry(v, &mut x);
     let mut full = exceeds(v, x[N - 1], LIMB_BITS - 1);
     x[N - 1] = v.and(x[N - 1], v.splat(LIMB_MASK));
@@ -389,7 +391,7 @@ pub(crate) fn finish<V: Vector, const K: usize, const N: usize>(
     // One limb more on top for the bits above the range.
     let mut any = [zero; MAX_LIMBS + 2];
     for entry in work.iter_mut() {
-        let mut x: [V::V; N] = std::array::from_fn(|i| v.load(&entry[i]));
+        let mut x: [V::V; N] = array(|i| v.load(&entry[i]));
         carry(v, &mut x);
         let sign = v.sign(x[N - 1]);
         for i in 0..N - 1 {
@@ -406,7 +408,7 @@ pub(crate) fn finish<V: Vector, const K: usize, const N: usize>(
         v.store(bits, any);
     }
     // Free bits below the sign bit of the longer number.
-    let free: [Option<u32>; LANES] = std::array::from_fn(|l| {
+    let free: [Option<u32>; LANES] = array(|l| {
         (0..=N).rev().find(|&i| bits[i].0[l] != 0).map(|i| {
             let used = 64 - bits[i].0[l].leading_zeros() + LIMB_BITS * i as u32;
             LIMB_BITS * (N as u32 + 1) - 1 - used
@@ -439,9 +441,7 @@ pub(crate) fn leading<const K: usize>(number: &[Lanes; K]) -> [f64; LANES] {
     let top = number[K - 1].0.map(|top| top as i64 as f64);
     let lower = number[..K - 1].iter().rev();
     // The first sums, at which leading zeros cancel, are exact.
-    lower.fold(top, |sum, x| {
-        std::array::from_fn(|l| sum[l] * limb + x.0[l] as f64)
-    })
+    lower.fold(top, |sum, x| array(|l| sum[l] * limb + x.0[l] as f64))
 }
 
 /// Prepare the pivot `p` of a finished row: `out[..=K]` is `M` with `K` limbs
@@ -472,7 +472,7 @@ pub(crate) fn reciprocal<V: Vector, const K: usize>(
     for (absolute, m) in absolute.iter_mut().zip(m) {
         v.store(absolute, m);
     }
-    let zeros: [u32; LANES] = std::array::from_fn(|l| {
+    let zeros: [u32; LANES] = array(|l| {
         let top = (0..K).rev().find(|&i| absolute[i].0[l] != 0);
         top.map_or(LIMB_BITS * K as u32, |i| {
             (absolute[i].0[l] << 12).leading_zeros() + LIMB_BITS * (K - 1 - i) as u32

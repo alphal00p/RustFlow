@@ -148,15 +148,19 @@
   a way. See `docs/collocation.md`, "Across a threshold".
 - Differential equations from an unreduced linear system (`linear_source::{LinearSystem, SystemSource}`): a source of `A(x)`
   for transport by collocation that replays one elimination of sparse equations, recorded modulo a 62-bit prime, in
-  fixed-point numbers of limbs of 52 bits for eight values of the parameter at once (AVX-512 IFMA if the processor
-  has it, the same bits without it); beyond 12 limbs in MPFR. Exact control of the record on every line, modulo two primes;
+  fixed-point numbers of limbs of 52 bits for eight values of the parameter at once (AVX-512 IFMA or AVX2 if the
+  processor has them, the same bits without them); beyond 12 limbs in MPFR. Exact control of the record on every line, modulo two primes;
   the loss of every entry measured at every sample, an estimate and no bound; files with a digest, `reduce_words` for linear combinations at one point, also for those that reduce only
   as a whole. Functions that the equations express by others are taken out of the matrix; their relations test the start
   values (`start`) and give them at the end (`all_values`). See `docs/linear-system-source.md`.
-  With AVX-512 IFMA a sample is one replay in place of two: it carries its own loss, and a checksum in every row stands for
+  A sample is one replay in place of two: it carries its own loss, and a checksum in every row stands for
   the comparison. Blocks with real equations are solved eight lanes at once. Five transports took 2.1 to 2.7 times fewer
   instructions. Rows of up to 16,383 entries stay in the vectors, several points with four, two or one lanes share one, and
   a source may offer the bits that cost it little (`suited_bits`).
+  The kernels, also those of complex points and of `collocation::cross`, are chosen when the program runs: AVX-512 IFMA,
+  AVX2 with FMA, or ordinary Rust on every other processor, all with the same bits. Three whole transports took 2.5 to 3.3
+  times as long with AVX2 as with AVX-512 and 11 to 13 times as long in ordinary Rust. `collocation::instructions` names
+  the running one, `RUSTFLOW_VECTORS` forces a slower one.
   - Lines through complex points: the record serves them as it is, and a replay with real and imaginary parts in the same
     limbs gives the samples. A way around a threshold is a transport for each straight part. Words and relations
     still need real points.

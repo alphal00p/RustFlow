@@ -25,6 +25,7 @@ use super::replay::DISTURBANCE;
 use crate::collocation::{
     BlockPattern, LaneSet, Line, LineConnection, SampleReport, SampleValues, at_point, parallel,
 };
+use crate::wide::Way;
 use crate::{Error, Result, RunContext};
 use rug::{Assign, Complex, Float, Rational};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -224,6 +225,8 @@ pub(super) struct ComplexLine<'a> {
     from: Vec<[Rational; 2]>,
     step: Vec<[Rational; 2]>,
     lanes: Vec<Rational>,
+    /// The instructions of the replays with limbs.
+    way: Way,
     first: OnceLock<std::result::Result<First, String>>,
 }
 
@@ -272,6 +275,7 @@ impl<'a> ComplexLine<'a> {
             from,
             step,
             lanes: lanes.values.clone(),
+            way: Way::best(),
             first: OnceLock::new(),
         })
     }
@@ -362,7 +366,8 @@ impl<'a> ComplexLine<'a> {
         } else if vectors {
             let [value, other] =
                 [(limbs[0], None), (limbs[1], Some(&seeds[..]))].map(|(limbs, random)| {
-                    complex_replay::replay(program, &self.layouts[0], limbs, &regular, random)
+                    let layout = &self.layouts[0];
+                    complex_replay::replay(self.way, program, layout, limbs, &regular, random)
                 });
             value.into_iter().zip(other).collect()
         } else {
@@ -593,6 +598,17 @@ mod tests {
         let all: Vec<(&Rational, usize)> = all.collect();
         for at in all.chunks(LANES) {
             let limbs = complex.pairs(at, [300, 200]);
+            // The same bits with the instructions of every processor.
+            for bits in [[150, 100], [300, 200], [624, 312]] {
+                let all = Way::all().into_iter().map(|way| {
+                    let mut one = ComplexLine::new(&source, &line, &lanes).unwrap();
+                    one.way = way;
+                    let pairs = one.pairs(at, bits).into_iter().map(|pair| pair.ok());
+                    pairs.collect::<Vec<_>>()
+                });
+                let all: Vec<_> = all.collect();
+                assert!(all.iter().all(|other| *other == all[0]), "{bits:?}");
+            }
             let ordinary = complex.pairs(at, [1000, 800]);
             for ((limbs, ordinary), &one) in limbs.into_iter().zip(ordinary).zip(at) {
                 let (Ok((limbs, short)), Ok((ordinary, _))) = (limbs, ordinary) else {

@@ -9,6 +9,7 @@ use crate::collocation::{
     LaneSet, Line, LineConnection, SampleReport, SampleValues, Shortfall, StartErrors,
     TabulatedSource, plan, transport,
 };
+use crate::wide;
 use rug::{Complex, Float, ops::Pow};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -538,19 +539,22 @@ fn groups_threads_and_instructions_do_not_change_a_bit() {
             .into_iter()
             .for_each(|thread| thread.join().unwrap());
     });
-    // Without special instructions, for every number of limbs.
+    // With the instructions of every processor, for every number of limbs.
     for limbs in 3..=lengths::MOST {
-        let [fast, portable] = [false, true].map(|portable| {
+        let all = wide::Way::all().into_iter().map(|vectors| {
             let mut one = source.line(&line(&way), &lanes).unwrap();
-            one.plan.portable = portable;
+            one.plan.way = vectors;
             let values = lengths::rounded(&one.values(&xs[3]).unwrap(), limbs);
             [None, Some(100)].map(|disturbed| {
                 let table = one.plan.table(limbs, disturbed, &values);
                 (table.pivots, bits_of_all(&[table.values]))
             })
         });
-        assert_eq!(fast, portable, "{limbs} limbs");
-        assert_ne!(fast[0].1, fast[1].1, "nothing was disturbed");
+        let all: Vec<_> = all.collect();
+        for other in &all {
+            assert_eq!(&all[0], other, "{limbs} limbs");
+        }
+        assert_ne!(all[0][0].1, all[0][1].1, "nothing was disturbed");
     }
     // Limbs and ordinary numbers name the same pivots.
     let one = source.line(&line(&way), &lanes).unwrap();
@@ -1451,13 +1455,48 @@ fn long_rows_are_exact() {
                 );
             }
         }
-        #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx512ifma") {
-            let values = on_line.values(&Rational::from((1, 3))).unwrap();
-            let values = lengths::rounded(&values, lengths::MOST);
-            let mut out = SampleValues::new(entries, 8, 200).unwrap();
-            let carried = on_line.plan.carried(4, &values, &on_line.zero, &mut out);
-            assert!(carried.is_some(), "{n}: left to the other way");
+        let values = on_line.values(&Rational::from((1, 3))).unwrap();
+        let values = lengths::rounded(&values, lengths::MOST);
+        let mut out = SampleValues::new(entries, 8, 200).unwrap();
+        let carried = on_line.plan.carried(4, &values, &on_line.zero, &mut out);
+        assert!(carried.is_some(), "{n}: left to the other way");
+    }
+}
+
+#[test]
+fn every_processor_has_the_same_samples() {
+    // The whole sample: the entries that vanish, the values and what they lost.
+    let (some, lanes) = (some_way(), lanes(11, 601));
+    let long = way([(2, 1), (1, 1), (4, 1), (2, 1)]);
+    for (source, way) in [
+        (triangle(4).record(), &some),
+        (with_a_long_row(5000, false).record(), &long),
+    ] {
+        let samples = wide::Way::all().into_iter().map(|vectors| {
+            let mut one = source.line(&line(way), &lanes).unwrap();
+            one.plan.way = vectors;
+            let entries = one.pattern().entries().len();
+            let mut results = vec![];
+            for x in [(1, 2), (1, 3), (5, 7)].map(Rational::from) {
+                let exact = one.plan.exact_lanes(&one.values(&x).unwrap());
+                let zero: Vec<_> = exact
+                    .into_iter()
+                    .map(|exact| exact.map(|exact| (exact.zero_pivot.is_some(), exact.zero)))
+                    .collect();
+                for bits in [60, 130, 190, 300] {
+                    let mut out = SampleValues::new(entries, 11, bits + 60).unwrap();
+                    let report = one.sample(&x, bits, &mut out).unwrap();
+                    let values: Vec<_> = (0..entries * 11)
+                        .map(|k| out.get(k / 11, k % 11).to_string_radix(16, None))
+                        .collect();
+                    results.push((zero.clone(), report, values));
+                }
+            }
+            results
+        });
+        let samples: Vec<_> = samples.collect();
+        for other in &samples {
+            assert!(&samples[0] == other);
         }
     }
 }

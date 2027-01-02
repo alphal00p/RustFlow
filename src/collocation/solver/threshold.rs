@@ -11,6 +11,7 @@
 //! The side of the threshold enters as the phase of `(x - x0)^p` behind it and nowhere else.
 use super::super::batch::{self, Batch, Derivative, Eight, Equations, LANES};
 use super::*;
+use crate::wide::Way;
 use rug::Float;
 
 /// One point at which the equations are tested and that is no node.
@@ -81,11 +82,7 @@ struct Sides<'a, const K: usize, const W: usize> {
 pub(in crate::collocation) fn pass<const K: usize, const W: usize>(
     c: &Threshold<'_>,
 ) -> Result<Passed> {
-    let Some(batch) = Batch::detect() else {
-        return Err(Error::Unsupported(
-            "the way over a threshold needs a processor with AVX-512 IFMA".into(),
-        ));
-    };
+    let batch = Batch(Way::best());
     let lanes = c.start.len();
     let mut out = Passed {
         values: vec![],

@@ -110,6 +110,8 @@ pub mod transport_cache;
 pub mod vacuum;
 #[cfg(feature = "automatic")]
 mod vacuum_peel;
+#[cfg(feature = "native")]
+mod wide;
 pub use asymptotic::AsymptoticConstraint;
 #[cfg(feature = "automatic")]
 pub use cut_flow::PreparedCutFlow;

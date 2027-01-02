@@ -7,9 +7,9 @@ use super::program::{Layout, Program};
 use super::record::{PRIMES, Residue};
 use super::replay::{PIVOT_ITEMS, Replay, Sink, Space};
 use super::{Random, mix};
-#[cfg(target_arch = "x86_64")]
 use super::{carried, residues};
 use crate::collocation::SampleValues;
+use crate::wide::Way;
 use rug::{Assign, Float, Rational};
 use std::sync::{Mutex, OnceLock};
 use symbolica::domains::{
@@ -74,17 +74,13 @@ pub(super) struct Plan<'a> {
     pub period: usize,
     /// How many numbers there are.
     numbers: usize,
-    /// Without special instructions, for tests.
-    pub portable: bool,
+    /// The instructions of the kernels.
+    pub way: Way,
     /// For tests: a fault in the next replays that carry their loss.
-    #[cfg(target_arch = "x86_64")]
     pub fault: Mutex<Option<carried::Fault>>,
     /// For the replays that carry their loss, if the processor can run them.
-    #[cfg(target_arch = "x86_64")]
     streams: OnceLock<Option<carried::Streams>>,
-    #[cfg(target_arch = "x86_64")]
     carrying: [OnceLock<Box<dyn Carrying>>; MOST - FEWEST + 1],
-    #[cfg(target_arch = "x86_64")]
     rounded: [OnceLock<Rounded>; MOST - FEWEST + 1],
     first: Vec<usize>,
     /// By the number of limbs, also for the disturbed replays: every length keeps
@@ -188,14 +184,10 @@ impl<'a> Plan<'a> {
             lanes,
             period: lanes,
             numbers,
-            portable: false,
-            #[cfg(target_arch = "x86_64")]
+            way: Way::best(),
             fault: Mutex::default(),
-            #[cfg(target_arch = "x86_64")]
             streams: OnceLock::new(),
-            #[cfg(target_arch = "x86_64")]
             carrying: Default::default(),
-            #[cfg(target_arch = "x86_64")]
             rounded: Default::default(),
             first: first_entries(program),
             lengths: Default::default(),
@@ -203,7 +195,6 @@ impl<'a> Plan<'a> {
     }
 
     /// The fixed values for replays with this number of limbs.
-    #[cfg(target_arch = "x86_64")]
     fn fixed_rounded(&self, limbs: usize) -> &Rounded {
         self.rounded[limbs - FEWEST].get_or_init(|| rounded(&self.fixed, limbs))
     }
@@ -293,7 +284,6 @@ impl<'a> Plan<'a> {
     /// One replay of all lanes at one point that carries its own loss, with `limbs`
     /// limbs. The values go to `out`; the result is the largest loss of an entry in every
     /// lane. `None` if they are not to be used.
-    #[cfg(target_arch = "x86_64")]
     pub(super) fn carried(
         &self,
         limbs: usize,
@@ -301,12 +291,12 @@ impl<'a> Plan<'a> {
         zero: &[bool],
         out: &mut SampleValues,
     ) -> Option<Vec<u32>> {
-        if self.portable || self.lanes % LANES != 0 {
+        if self.lanes % LANES != 0 {
             return None;
         }
         let streams = self
             .streams
-            .get_or_init(|| carried::Streams::new(self.program))
+            .get_or_init(|| carried::Streams::new(self.program, self.way))
             .as_ref()?;
         let carrying = self.carrying[limbs - FEWEST].get_or_init(|| match limbs {
             3 => Box::new(WithLoss::<3, 4, 5>::default()),
@@ -325,17 +315,6 @@ impl<'a> Plan<'a> {
             all.extend(carrying.replay(self, streams, group, values, zero, out)?);
         }
         Some(all)
-    }
-
-    #[cfg(not(target_arch = "x86_64"))]
-    pub(super) fn carried(
-        &self,
-        _: usize,
-        _: &Rounded,
-        _: &[bool],
-        _: &mut SampleValues,
-    ) -> Option<Vec<u32>> {
-        None
     }
 
     /// The same at one point.
@@ -448,7 +427,6 @@ impl<'a> Plan<'a> {
     /// What is exactly true in every lane at one point, for all lanes at once if the
     /// processor can do it and no pivot vanishes. See [`Self::exact`].
     pub(super) fn exact_lanes(&self, values: &Values) -> Vec<Option<Exact>> {
-        #[cfg(target_arch = "x86_64")]
         if let Some(zero) = self.vanishing(values) {
             let entries = self.entries();
             return (0..self.lanes)
@@ -470,14 +448,10 @@ impl<'a> Plan<'a> {
 
     /// For every eight lanes and every entry the lanes in which it is zero. `None`
     /// also if a pivot vanishes or a prime divides a denominator.
-    #[cfg(target_arch = "x86_64")]
     fn vanishing(&self, values: &Values) -> Option<Vec<u8>> {
-        if self.portable {
-            return None;
-        }
         let streams = self
             .streams
-            .get_or_init(|| carried::Streams::new(self.program))
+            .get_or_init(|| carried::Streams::new(self.program, self.way))
             .as_ref()?;
         let entries = self.entries();
         let mut zero = vec![u8::MAX; self.lanes.div_ceil(LANES) * entries];
@@ -573,7 +547,6 @@ fn write<const K: usize, T>(
 }
 
 /// Whether the numbers are the values, up to the last bits.
-#[cfg(target_arch = "x86_64")]
 fn are_right<const K: usize>(
     numbers: &[Number<K>],
     values: &Rounded,
@@ -668,7 +641,7 @@ impl<const K: usize, const N: usize> Length for WithLimbs<K, N> {
                 numbers: &workspace.numbers,
                 disturbed: self.disturbed,
             }
-            .run(plan.portable, &mut workspace.space, sink)
+            .run(plan.way, &mut workspace.space, sink)
         };
         let mut workspace = workspace.unwrap_or_else(|| {
             let mut new = Workspace {
@@ -695,7 +668,6 @@ impl<const K: usize, const N: usize> Length for WithLimbs<K, N> {
 }
 
 /// Replays with one number of limbs that carry their loss.
-#[cfg(target_arch = "x86_64")]
 trait Carrying: Send + Sync {
     /// Replay the lanes `8 group ..`; see [`Plan::carried`].
     fn replay(
@@ -710,7 +682,6 @@ trait Carrying: Send + Sync {
 }
 
 /// As [`Workspace`], with what the fixed rows say about themselves.
-#[cfg(target_arch = "x86_64")]
 struct CarryingWorkspace<const K: usize, const S: usize, const T: usize> {
     group: usize,
     numbers: Vec<Number<K>>,
@@ -718,7 +689,6 @@ struct CarryingWorkspace<const K: usize, const S: usize, const T: usize> {
     fixed: carried::Carried,
 }
 
-#[cfg(target_arch = "x86_64")]
 #[derive(Default)]
 struct WithLoss<const K: usize, const S: usize, const T: usize> {
     pool: Mutex<Vec<CarryingWorkspace<K, S, T>>>,
@@ -726,10 +696,8 @@ struct WithLoss<const K: usize, const S: usize, const T: usize> {
 
 /// Pivots may move by this part of themselves at most, or the first order says too
 /// little about the loss.
-#[cfg(target_arch = "x86_64")]
 const LOOSE: f64 = 1.0 / (1 << 24) as f64;
 
-#[cfg(target_arch = "x86_64")]
 impl<const K: usize, const S: usize, const T: usize> Carrying for WithLoss<K, S, T> {
     fn replay(
         &self,

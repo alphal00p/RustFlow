@@ -1,6 +1,6 @@
 //! The way over a true threshold with samples at real points: exact solutions, and what a wrong
 //! exponent, a wrong place, a logarithm and the other side do. Synthetic numbers only.
-#![cfg(all(feature = "native", target_arch = "x86_64"))]
+#![cfg(feature = "native")]
 #[path = "common/collocation.rs"]
 #[allow(dead_code)]
 mod common;

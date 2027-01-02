@@ -1,6 +1,5 @@
 //! The transport over the cells of a plan, its error estimate and its solution.
 use super::arithmetic::{Words, dispatch, words_for};
-#[cfg(target_arch = "x86_64")]
 use super::batch::{self, Batch};
 use super::close::{Close, Place};
 use super::grid::{Cell, DefectShape, Gaps, Grid, defect_shape};
@@ -10,13 +9,13 @@ use super::planner::{
 };
 use super::regular::Solutions;
 use super::repeats::{ErrorGrowth, REPEAT_CHECKS, Repeat, ValueTest, compare, more_points};
-#[cfg(target_arch = "x86_64")]
 use super::solver::solve_together;
 use super::solver::{
     Carried, Check, Jump, LARGEST_OPEN, Layout, Origin, PROBE_FACTOR, PROBE_SEED, PROBES, Probes,
     Problem, Solution, Work, first_probes, ratio, solve, weight, worse,
 };
 use super::{ConnectionSource, LaneBoundary, LineConnection, SampleValues, parallel};
+use crate::wide::Way;
 use crate::{Error, Result, RunContext};
 use rug::{Complex, Float, Rational};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2041,12 +2040,11 @@ impl Run<'_> {
             })
             .collect::<Vec<_>>();
         // The long way and the test of the growth of errors go lane by lane.
-        #[cfg(target_arch = "x86_64")]
         let together = |problem: &Problem<'_>| {
             !problem.long && !(problem.growth_tested && problem.jumps.is_empty())
         };
-        #[cfg(target_arch = "x86_64")]
-        if let Some(batch) = Batch::detect().filter(|_| together(&problems[0])) {
+        if together(&problems[0]) {
+            let batch = Batch(Way::best());
             // On one thread: it is faster than the lanes on eight, and the numbers do not
             // depend on the threads.
             let mut solutions = Vec::with_capacity(lanes);

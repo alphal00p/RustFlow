@@ -8,7 +8,6 @@
 //! without loss. The factorisation is repeated in long arithmetic if the
 //! corrections do not converge.
 use super::arithmetic::{Sum, Words, largest_product, scaled};
-#[cfg(target_arch = "x86_64")]
 use super::batch::{self, Batch, Eight, Equations};
 use super::grid::Grid;
 use super::{BlockPattern, SampleValues};
@@ -16,7 +15,6 @@ use crate::{Error, Result, RunContext};
 use rug::{Complex, ops::CompleteRound};
 use std::ops::Range;
 
-#[cfg(target_arch = "x86_64")]
 pub(super) mod threshold;
 
 /// Solves with pseudo-random weights that measure the propagation of errors.
@@ -1092,7 +1090,6 @@ pub(super) fn solve<const K: usize, const W: usize>(problem: &Problem<'_>) -> Re
 
 /// Solve one cell in up to eight lanes, whose problems differ in the lane only. A block
 /// that the batch refuses is solved in one lane after the other.
-#[cfg(target_arch = "x86_64")]
 pub(super) fn solve_together<const K: usize, const W: usize>(
     problems: &[Problem<'_>],
     batch: Batch,
@@ -1261,7 +1258,6 @@ impl<'a, const K: usize, const W: usize> State<'a, K, W> {
     }
 
     /// Store the solution of a block, `[(node - 1) * functions + function]`.
-    #[cfg(target_arch = "x86_64")]
     fn take(&mut self, block: &Block, values: &Vector, corrections: usize) {
         let (n, m) = (self.problem.grid.len(), block.components.len());
         for row in 0..values.real.len() {

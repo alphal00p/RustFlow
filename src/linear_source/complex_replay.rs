@@ -12,6 +12,7 @@ use super::limbs::{
 };
 use super::program::{Engine, Layout, Program};
 use super::replay::disturb;
+use crate::wide::{Way, by_way};
 use rug::Float;
 
 /// Items of the store beside the entries of a row: one pair with the prepared pivot.
@@ -211,8 +212,9 @@ struct Replay<'a> {
 }
 
 /// Replay lanes with `limbs` limbs, at most [`MOST`]. What a lane gives does not depend on the
-/// others. The layout has [`PIVOT_ITEMS`].
+/// others, and nothing depends on the way. The layout has [`PIVOT_ITEMS`].
 pub(super) fn replay(
+    way: Way,
     program: &Program,
     layout: &Layout,
     limbs: usize,
@@ -226,34 +228,23 @@ pub(super) fn replay(
         random,
     };
     match limbs {
-        ..=3 => replay.run::<3, 4>(),
-        4 => replay.run::<4, 5>(),
-        5 => replay.run::<5, 6>(),
-        6 => replay.run::<6, 7>(),
-        7 => replay.run::<7, 8>(),
-        8 => replay.run::<8, 9>(),
-        9 => replay.run::<9, 10>(),
-        10 => replay.run::<10, 11>(),
-        11 => replay.run::<11, 12>(),
-        MOST => replay.run::<12, 13>(),
+        ..=3 => replay.run::<3, 4>(way),
+        4 => replay.run::<4, 5>(way),
+        5 => replay.run::<5, 6>(way),
+        6 => replay.run::<6, 7>(way),
+        7 => replay.run::<7, 8>(way),
+        8 => replay.run::<8, 9>(way),
+        9 => replay.run::<9, 10>(way),
+        10 => replay.run::<10, 11>(way),
+        11 => replay.run::<11, 12>(way),
+        MOST => replay.run::<12, 13>(way),
         _ => unreachable!("longer numbers are ordinary ones"),
     }
 }
 
 impl Replay<'_> {
-    fn run<const K: usize, const N: usize>(&self) -> Vec<Replayed> {
-        #[cfg(target_arch = "x86_64")]
-        if let Some(v) = limbs::Ifma::detect() {
-            // SAFETY: the value exists only on processors with these features.
-            return unsafe { self.run_ifma::<K, N>(v) };
-        }
-        self.run_either::<_, K, N>(limbs::Portable)
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f,avx512dq,avx512ifma")]
-    fn run_ifma<const K: usize, const N: usize>(&self, v: limbs::Ifma) -> Vec<Replayed> {
-        self.run_either::<_, K, N>(v)
+    fn run<const K: usize, const N: usize>(&self, way: Way) -> Vec<Replayed> {
+        by_way!(way, run::<K, N>(self))
     }
 
     #[inline(always)]
@@ -310,5 +301,43 @@ impl Replay<'_> {
             out.lost = lost;
         }
         engine.out
+    }
+}
+
+/// The replay in a function that is compiled for AVX-512.
+#[cfg(target_arch = "x86_64")]
+mod avx512 {
+    use super::*;
+    use crate::wide::avx512::{NATIVE, featured};
+
+    featured! {
+        pub(super) fn run<const K: usize, const N: usize>(replay: &Replay<'_>) -> Vec<Replayed> {
+            replay.run_either::<_, K, N>(NATIVE)
+        }
+    }
+}
+
+/// The replay in a function that is compiled for AVX2.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::*;
+    use crate::wide::avx2::{NATIVE, featured};
+
+    featured! {
+        pub(super) fn run<const K: usize, const N: usize>(replay: &Replay<'_>) -> Vec<Replayed> {
+            replay.run_either::<_, K, N>(NATIVE)
+        }
+    }
+}
+
+/// The replay in a function that is compiled for every processor.
+mod plain {
+    use super::*;
+    use crate::wide::plain::{NATIVE, featured};
+
+    featured! {
+        pub(super) fn run<const K: usize, const N: usize>(replay: &Replay<'_>) -> Vec<Replayed> {
+            replay.run_either::<_, K, N>(NATIVE)
+        }
     }
 }

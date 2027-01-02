@@ -4,6 +4,7 @@ use super::limbs::{
     products_between_carries,
 };
 use super::program::{Engine, Layout, Program};
+use crate::wide::{Way, array, by_way};
 
 /// The numbers of one replay with `K` limbs, kept between replays.
 pub(crate) struct Space<const K: usize, const N: usize> {
@@ -51,7 +52,7 @@ pub(crate) fn disturb<V: Vector, const K: usize, const N: usize>(
     work: &mut [[Lanes; N]],
 ) {
     let shifts = [13, 7, 17, BELOW, LIMB_BITS - BELOW];
-    let [a, b, c, rest, up] = shifts.map(|by| v.splat(by.into()));
+    let [a, b, c, rest, up] = array(|i| v.splat(shifts[i].into()));
     let (middle, below) = (v.splat(1 << DISTURBANCE), v.splat((1 << BELOW) - 1));
     let mut x = v.load(random);
     for entry in work {
@@ -236,33 +237,14 @@ pub(crate) struct Replay<'a, const K: usize> {
 }
 
 impl<const K: usize> Replay<'_, K> {
-    /// Replay with the instructions that the processor has, or without special
-    /// ones. The numbers are the same.
+    /// Replay with these instructions. The numbers do not depend on them.
     pub(crate) fn run<const N: usize>(
         &self,
-        portable: bool,
+        way: Way,
         space: &mut Space<K, N>,
         sink: &mut impl Sink<N>,
     ) {
-        #[cfg(target_arch = "x86_64")]
-        if let Some(v) = limbs::Ifma::detect().filter(|_| !portable) {
-            // SAFETY: the value exists only on processors with these features.
-            return unsafe { self.run_ifma(v, space, sink) };
-        }
-        self.run_either(limbs::Portable, space, sink)
-    }
-
-    /// The replay in a function that is compiled for the instructions of the
-    /// vector.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f,avx512dq,avx512ifma")]
-    fn run_ifma<const N: usize>(
-        &self,
-        v: limbs::Ifma,
-        space: &mut Space<K, N>,
-        sink: &mut impl Sink<N>,
-    ) {
-        self.run_either(v, space, sink)
+        by_way!(way, run(self, space, sink))
     }
 
     #[inline(always)]
@@ -299,6 +281,56 @@ impl<const K: usize> Replay<'_, K> {
         self.program
             .run(self.layout, self.fixed, &mut engine, &mut place);
         space.place = place;
+    }
+}
+
+/// The replay in a function that is compiled for AVX-512.
+#[cfg(target_arch = "x86_64")]
+mod avx512 {
+    use super::*;
+    use crate::wide::avx512::{NATIVE, featured};
+
+    featured! {
+        pub(super) fn run<const K: usize, const N: usize>(
+            replay: &Replay<'_, K>,
+            space: &mut Space<K, N>,
+            sink: &mut impl Sink<N>,
+        ) {
+            replay.run_either(NATIVE, space, sink)
+        }
+    }
+}
+
+/// The same for AVX2.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::*;
+    use crate::wide::avx2::{NATIVE, featured};
+
+    featured! {
+        pub(super) fn run<const K: usize, const N: usize>(
+            replay: &Replay<'_, K>,
+            space: &mut Space<K, N>,
+            sink: &mut impl Sink<N>,
+        ) {
+            replay.run_either(NATIVE, space, sink)
+        }
+    }
+}
+
+/// The same without special instructions.
+mod plain {
+    use super::*;
+    use crate::wide::plain::{NATIVE, featured};
+
+    featured! {
+        pub(super) fn run<const K: usize, const N: usize>(
+            replay: &Replay<'_, K>,
+            space: &mut Space<K, N>,
+            sink: &mut impl Sink<N>,
+        ) {
+            replay.run_either(NATIVE, space, sink)
+        }
     }
 }
 

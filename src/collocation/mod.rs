@@ -31,10 +31,8 @@ use std::sync::{Mutex, PoisonError};
 use symbolica::prelude::{Atom, Symbol};
 
 mod arithmetic;
-#[cfg(target_arch = "x86_64")]
 mod batch;
 mod close;
-#[cfg(target_arch = "x86_64")]
 mod crossing;
 mod grid;
 pub(crate) mod parallel;
@@ -49,7 +47,6 @@ mod tests;
 mod transport;
 
 use arithmetic::Words;
-#[cfg(target_arch = "x86_64")]
 pub use crossing::{Crossed, Crossing, CrossingReport, Meeting, cross, meetings};
 pub use pattern::BlockPattern;
 pub use planner::{CollocationOptions, CollocationPlan, StartErrors, plan};
@@ -318,6 +315,15 @@ pub(crate) fn at_point(error: Error, x: &Rational) -> Error {
         Error::Accuracy(why) => Error::Accuracy(named(why)),
         other => other,
     }
+}
+
+/// The instructions with which transports and the samples of
+/// [`linear_source`](crate::linear_source) run in this program: `"avx512"`, `"avx2"` or
+/// `"plain"`. The numbers are the same with all of them, the time is not. It is the fastest
+/// that the processor has, unless the environment variable `RUSTFLOW_VECTORS` was set to a
+/// slower one of these three words when the program first asked.
+pub fn instructions() -> &'static str {
+    crate::wide::Way::best().name()
 }
 
 /// What a supplier states about one sample.

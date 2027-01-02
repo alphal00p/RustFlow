@@ -164,20 +164,28 @@ bits in two's complement. The working row has one guard limb. If a sum outgrows
 the unit, a larger unit is taken on the spot; if a pivot is much smaller than its
 row, the row to which it is added gets a larger unit first.
 
-The instructions of AVX-512 with IFMA are used if the processor has them. The
-portable version gives the same bits, and so does any number of threads and any
-grouping of the points. Lanes that do not fill a vector share it with
+The kernels exist three times: with the instructions of AVX-512 with IFMA, with those of
+AVX2 and FMA, and in ordinary Rust for everything else. The program takes the fastest
+that the processor has when it runs; one library serves all. All three give the same
+bits, and so does any number of threads and any grouping of the points.
+`collocation::instructions()` says which is running: `"avx512"`, `"avx2"` or `"plain"`. To
+force a slower one for a test, set the environment variable `RUSTFLOW_VECTORS` to `avx2` or
+`plain` before the program starts. A word that is none of the three, or one that the
+processor cannot do, changes nothing or gives the next slower one, so ask
+`instructions()` in such a test. Lanes that do not fill a vector share it with
 those of other points if the transport asks for several samples at once
 (`sample_many`): with 11 lanes, two points take three vectors and not four. With 8
 or 16 lanes there is nothing to share. In whole samples of 3 * 10^5 to 4 * 10^6 products
 at 160 good bits, five or six limbs, one product for all eight lanes took 40 to
-60 ns with these instructions, everything included (measured on one core of a
-server processor). The portable version is many times slower. Beyond twelve limbs,
+60 ns with AVX-512, everything included (measured on one core of a
+server processor). In three whole transports with 100, 250 and 433 functions AVX2 took
+2.5 to 3.3 times as long, and ordinary Rust 11 to 13 times, on a processor that has all
+three. Beyond twelve limbs,
 or if limbs cannot hold the numbers, the program runs with ordinary
 multi-precision numbers, one lane after the other. That is slower by more than
 an order of magnitude, but has no limit.
 
-With these instructions and whole vectors of lanes a sample is one replay and not two: every
+With whole vectors of lanes a sample is one replay and not two: every
 number has beside its limbs, in binary64, how far it moves to first order if every number of
 every row is changed at random by up to 8 units in the last place, and this gives the loss that
 the next section describes. Such a replay cannot see a fault of the arithmetic by comparison, so

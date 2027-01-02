@@ -103,7 +103,7 @@ pub(crate) fn add_number<V: Vector, const K: usize, const N: usize>(
     unit: &[i32; LANES],
     out: &mut [Lanes; N],
 ) {
-    let shift: [u32; LANES] = std::array::from_fn(|l| {
+    let shift: [u32; LANES] = array(|l| {
         let by = unit[l] - number.exponent[l];
         debug_assert!(by >= 0);
         (by.max(0) as u32).min(LIMB_BITS * N as u32)

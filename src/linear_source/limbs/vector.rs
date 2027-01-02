@@ -1,7 +1,7 @@
-//! Eight 64-bit lanes: the few operations that the kernels are written in, once
-//! with AVX-512 and once in portable Rust.
+//! Eight 64-bit lanes: the few operations that these kernels are written in, with
+//! AVX-512, with AVX2 and in portable Rust.
 //!
-//! Every operation is one of integers with an exactly defined result, so both
+//! Every operation is one of integers with an exactly defined result, so all
 //! versions, and with them all kernels, give the same bits. The products are
 //! those of `VPMADD52LUQ` and `VPMADD52HUQ`: the factors are the low 52 bits of
 //! each lane, and the low or high 52 bits of the 104-bit product are added to a
@@ -61,7 +61,7 @@ pub(crate) struct Portable;
 
 #[inline(always)]
 fn each(f: impl Fn(usize) -> u64) -> [u64; LANES] {
-    std::array::from_fn(f)
+    super::array(f)
 }
 
 impl Vector for Portable {
@@ -142,111 +142,19 @@ fn product(a: u64, b: u64) -> u128 {
     u128::from(a & LIMB_MASK) * u128::from(b & LIMB_MASK)
 }
 
+/// With the instructions of AVX-512.
 #[cfg(target_arch = "x86_64")]
-pub(crate) use ifma::Ifma;
-
-#[cfg(target_arch = "x86_64")]
-mod ifma {
+pub(crate) mod avx512 {
     use super::{LANES, LIMB_BITS, Lanes, Vector};
-    use std::arch::x86_64::*;
+    use crate::wide::avx512::*;
+    include!("native.rs");
+}
 
-    /// The operations with AVX-512. Values exist only where [`Ifma::detect`]
-    /// found the instructions, which makes every call below sound.
-    ///
-    /// The methods become single instructions only inside a function that is
-    /// compiled for these features, like the one that runs a replay.
-    #[derive(Clone, Copy, Debug)]
-    pub(crate) struct Ifma(());
-
-    impl Ifma {
-        /// Ask the processor.
-        pub(crate) fn detect() -> Option<Self> {
-            (is_x86_feature_detected!("avx512f")
-                && is_x86_feature_detected!("avx512dq")
-                && is_x86_feature_detected!("avx512ifma"))
-            .then_some(Self(()))
-        }
-    }
-
-    // SAFETY of every block: an `Ifma` exists, so the processor has the features
-    // the intrinsics need; loads and stores go through references to 64 bytes.
-    impl Vector for Ifma {
-        type V = __m512i;
-
-        #[inline(always)]
-        fn load(self, from: &Lanes) -> Self::V {
-            unsafe { _mm512_load_si512(from.0.as_ptr().cast()) }
-        }
-        #[inline(always)]
-        fn store(self, to: &mut Lanes, v: Self::V) {
-            const { assert!(size_of::<Lanes>() == 8 * LANES && align_of::<Lanes>() == 64) }
-            unsafe { _mm512_store_si512(to.0.as_mut_ptr().cast(), v) }
-        }
-        #[inline(always)]
-        fn splat(self, x: u64) -> Self::V {
-            unsafe { _mm512_set1_epi64(x as i64) }
-        }
-        #[inline(always)]
-        fn add(self, a: Self::V, b: Self::V) -> Self::V {
-            unsafe { _mm512_add_epi64(a, b) }
-        }
-        #[inline(always)]
-        fn sub(self, a: Self::V, b: Self::V) -> Self::V {
-            unsafe { _mm512_sub_epi64(a, b) }
-        }
-        #[inline(always)]
-        fn and(self, a: Self::V, b: Self::V) -> Self::V {
-            unsafe { _mm512_and_si512(a, b) }
-        }
-        #[inline(always)]
-        fn or(self, a: Self::V, b: Self::V) -> Self::V {
-            unsafe { _mm512_or_si512(a, b) }
-        }
-        #[inline(always)]
-        fn xor(self, a: Self::V, b: Self::V) -> Self::V {
-            unsafe { _mm512_xor_si512(a, b) }
-        }
-        #[inline(always)]
-        fn sub_where(self, mask: u8, a: Self::V, b: Self::V) -> Self::V {
-            unsafe { _mm512_mask_sub_epi64(a, mask, a, b) }
-        }
-        #[inline(always)]
-        fn select(self, mask: u8, a: Self::V, b: Self::V) -> Self::V {
-            unsafe { _mm512_mask_mov_epi64(a, mask, b) }
-        }
-        #[inline(always)]
-        fn test(self, a: Self::V, b: Self::V) -> u8 {
-            unsafe { _mm512_test_epi64_mask(a, b) }
-        }
-        #[inline(always)]
-        fn carry(self, a: Self::V) -> Self::V {
-            unsafe { _mm512_srai_epi64::<LIMB_BITS>(a) }
-        }
-        #[inline(always)]
-        fn sign(self, a: Self::V) -> Self::V {
-            unsafe { _mm512_srai_epi64::<63>(a) }
-        }
-        #[inline(always)]
-        fn lower(self, a: Self::V, by: Self::V) -> Self::V {
-            unsafe { _mm512_srlv_epi64(a, _mm512_and_si512(by, _mm512_set1_epi64(63))) }
-        }
-        #[inline(always)]
-        fn raise(self, a: Self::V, by: Self::V) -> Self::V {
-            unsafe { _mm512_sllv_epi64(a, _mm512_and_si512(by, _mm512_set1_epi64(63))) }
-        }
-        #[inline(always)]
-        fn add_low(self, sum: Self::V, a: Self::V, b: Self::V) -> Self::V {
-            unsafe { _mm512_madd52lo_epu64(sum, a, b) }
-        }
-        #[inline(always)]
-        fn add_high(self, sum: Self::V, a: Self::V, b: Self::V) -> Self::V {
-            unsafe { _mm512_madd52hi_epu64(sum, a, b) }
-        }
-        #[inline(always)]
-        fn prefetch(self, numbers: &[Lanes]) {
-            for number in numbers {
-                unsafe { _mm_prefetch::<_MM_HINT_T0>(number.0.as_ptr().cast()) }
-            }
-        }
-    }
+/// With those of AVX2.
+#[cfg(target_arch = "x86_64")]
+#[allow(unused_unsafe)]
+pub(crate) mod avx2 {
+    use super::{LANES, LIMB_BITS, Lanes, Vector};
+    use crate::wide::avx2::*;
+    include!("native.rs");
 }

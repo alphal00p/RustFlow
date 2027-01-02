@@ -1,5 +1,6 @@
 //! Every operation against exact integers, and the versions against each other.
 use super::*;
+use crate::wide::Way;
 use rug::{Float, Integer};
 
 struct Random(u64);
@@ -187,9 +188,16 @@ fn round<V: Vector, const K: usize, const N: usize>(v: V, random: &mut Random) -
 fn rounds<const K: usize, const N: usize>() {
     for seed in 0..200 {
         let portable = round::<_, K, N>(Portable, &mut Random(seed));
-        #[cfg(target_arch = "x86_64")]
-        if let Some(v) = Ifma::detect() {
-            assert_eq!(portable, round::<_, K, N>(v, &mut Random(seed)));
+        for way in Way::all() {
+            let random = &mut Random(seed);
+            let result = match way {
+                #[cfg(target_arch = "x86_64")]
+                Way::Avx512(_) => round::<_, K, N>(avx512::Native, random),
+                #[cfg(target_arch = "x86_64")]
+                Way::Avx2(_) => round::<_, K, N>(avx2::Native, random),
+                Way::Plain => continue,
+            };
+            assert_eq!(portable, result, "{way:?}");
         }
     }
 }

@@ -64,7 +64,6 @@ use symbolica::domains::{
 use symbolica::poly::polynomial::MultivariatePolynomial;
 use symbolica::prelude::{Atom, AtomView, Symbol};
 
-#[cfg(target_arch = "x86_64")]
 mod carried;
 mod coefficient;
 mod complex;
@@ -78,7 +77,6 @@ mod program;
 mod record;
 mod relations;
 mod replay;
-#[cfg(target_arch = "x86_64")]
 mod residues;
 mod sample;
 mod surfaces;
@@ -86,6 +84,13 @@ mod surfaces;
 mod tests;
 mod way;
 mod witness;
+
+/// For the kernels of [`crate::wide`]: the operations of [`limbs::Vector`] in each way.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const NATIVE_512: limbs::avx512::Native = limbs::avx512::Native;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const NATIVE_2: limbs::avx2::Native = limbs::avx2::Native;
+pub(crate) const NATIVE_PLAIN: limbs::Portable = limbs::Portable;
 
 pub use relations::{AllValues, NOT_ONE_VALUE, StartReport};
 pub use sample::{LaneRow, Word};
