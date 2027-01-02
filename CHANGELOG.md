@@ -6,6 +6,8 @@
 - `collocation::transport_with_shifts`: changes of the start values in twelve sets go through a transport beside the values
   (`LaneTransport::shifts`, at no cost beyond the estimate of the errors), and `SystemSource::all_shifts` gives those of all
   functions. A sum of integrals then knows how its errors cancel, which moduli of errors do not show.
+- `collocation::transport_with_shifts_at`: the shifts also at given places of the way (`LaneTransport::shifts_at`), so that one
+  transport makes start values with their shifts for several others.
 - Guards for programs that run a flow in steps (`guards`): a state file bound to all settings, the content of the inputs
   and the digest of the program (`RunIdentity`, `StateFile`), start values in their own equations (`check_start`), turns
   around a singular end point with a log that has every tail, refused ones too (`Turns`, `TurnLog`), and a regular part

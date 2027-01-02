@@ -253,6 +253,8 @@ pub struct LaneTransport {
     /// What the changes of the start values become at the target, from [`transport_with_shifts`]
     /// only.
     pub shifts: Option<EndShifts>,
+    /// The same at the places of [`transport_with_shifts_at`], in their order.
+    pub shifts_at: Vec<EndShifts>,
 }
 
 /// Number of sets of changes that a transport carries beside the values.
@@ -264,13 +266,20 @@ pub const SHIFTS: usize = PROBES;
 /// so here too. The moduli of errors cannot show that.
 pub type Shifts = Vec<Vec<[[f64; 2]; SHIFTS]>>;
 
-/// The shifts at the end of a transport.
+/// The shifts at the end of a transport or at a place on its way.
 #[derive(Clone, Debug)]
 pub struct EndShifts {
     /// What the given ones have become.
     pub inherited: Shifts,
     /// Those from the errors of the transport itself. Their signs are the same in every lane.
     pub own: Shifts,
+}
+
+/// The changes that a transport carries along, and where it gives them out on its way.
+#[derive(Clone, Copy)]
+pub(super) struct Given<'a> {
+    shifts: &'a Shifts,
+    places: &'a [Rational],
 }
 
 /// The solution as polynomials on the cells of one line.
@@ -381,29 +390,35 @@ impl Solved {
 }
 
 impl SolvedCell {
-    /// The start of the next cell. The probes are taken out of the solution.
-    fn end(&mut self, number: usize, carried: Carried) -> Start {
-        let count = carried.count();
-        let to = self.cell.to.clone();
-        let jumps = std::mem::take(&mut self.jumps);
-        let points = self.at(&to);
-        let n = self.nodes.len();
-        // The end is a node, unless the matrix has a pole there.
-        let weights = match self.nodes.iter().position(|node| *node == to) {
-            Some(end) => (0..n).map(|j| f64::from(u8::from(j == end))).collect(),
+    /// What the values at the nodes weigh in the one at `x`.
+    fn weights(&self, x: &Rational) -> Vec<f64> {
+        match self.nodes.iter().position(|node| node == x) {
+            Some(place) => (0..self.nodes.len())
+                .map(|j| f64::from(u8::from(j == place)))
+                .collect(),
             None => {
                 let grid = Grid::new(&self.cell, &self.nodes, self.words);
-                let (weights, _) = grid.between(&self.cell, &to);
-                weights.iter().map(|w| w.to_f64()).collect::<Vec<_>>()
+                let (weights, _) = grid.between(&self.cell, x);
+                weights.iter().map(|w| w.to_f64()).collect()
             }
-        };
+        }
+    }
+
+    /// The probes at `x` by lane, as long as [`Self::end`] has not taken them.
+    fn probes(&self, number: usize, carried: Carried, x: &Rational) -> Vec<Probes> {
+        let count = carried.count();
+        let n = self.nodes.len();
+        let weights = self.weights(x);
+        // A step between two nodes counts from the lower one on: where it lies is not kept.
+        let next = (0..n)
+            .filter(|&i| self.nodes[i] >= *x)
+            .min_by(|&i, &j| self.nodes[i].cmp(&self.nodes[j]));
         self.lanes
-            .iter_mut()
-            .zip(points)
+            .iter()
             .enumerate()
-            .map(|(index, (lane, point))| {
-                let nodes = std::mem::take(&mut lane.probes);
-                let mut probes = nodes.map(|errors| {
+            .map(|(index, lane)| {
+                let mut probes = [0, 1].map(|part| {
+                    let errors = &lane.probes[part];
                     (0..lane.tail.len() * count)
                         .map(|index| {
                             let (component, probe) = (index / count, index % count);
@@ -414,10 +429,11 @@ impl SolvedCell {
                         .collect::<Vec<f64>>()
                 });
                 // The polynomials between the nodes do not see a step.
-                for jump in jumps.get(index).into_iter().flatten() {
+                for jump in self.jumps.get(index).into_iter().flatten() {
                     let seen = weights.iter().zip(&jump.after);
                     let seen = seen.map(|(weight, after)| weight * f64::from(u8::from(*after)));
-                    let missing = 1.0 - seen.sum::<f64>();
+                    let behind = next.is_none_or(|next| jump.after[next]);
+                    let missing = f64::from(u8::from(behind)) - seen.sum::<f64>();
                     for (probes, change) in probes.iter_mut().zip(&jump.probes) {
                         let change = change.iter().map(|change| missing * change);
                         probes.iter_mut().zip(change).for_each(|(p, c)| *p += c);
@@ -431,6 +447,26 @@ impl SolvedCell {
                             * weight(Origin::Tail, number, component, 0, probe);
                     }
                 }
+                probes
+            })
+            .collect()
+    }
+
+    /// The start of the next cell. The probes are taken out of the solution.
+    fn end(&mut self, number: usize, carried: Carried) -> Start {
+        let to = self.cell.to.clone();
+        let points = self.at(&to);
+        let probes = self.probes(number, carried, &to);
+        // The end is a node, unless the matrix has a pole there.
+        let weights = self.weights(&to);
+        let n = self.nodes.len();
+        self.jumps = Vec::new();
+        self.lanes
+            .iter_mut()
+            .zip(points)
+            .zip(probes)
+            .map(|((lane, point), probes)| {
+                lane.probes = Probes::default();
                 let lost = std::mem::take(&mut lane.lost).map(|lost| {
                     let mut end = vec![0.0; lane.tail.len() * PROBES];
                     for (place, lost) in lost.chunks(PROBES).enumerate() {
@@ -2214,6 +2250,23 @@ pub fn transport_with_shifts(
     plan: &CollocationPlan,
     context: &RunContext,
 ) -> Result<LaneTransport> {
+    transport_with_shifts_at(source, start, shifts, &[], plan, context)
+}
+
+/// [`transport_with_shifts`] that also gives the shifts at `places`, points `0 <= x <= 1` of the way, in
+/// [`LaneTransport::shifts_at`]; the values there are those of [`LineSolution::at`]. One transport then
+/// makes start values for several others, each with its shifts.
+///
+/// [`CollocationReport::error_growth`] speaks of the ends of the cells. Errors that grow and fall
+/// again inside a cell can lose more digits there than it says.
+pub fn transport_with_shifts_at(
+    source: &dyn ConnectionSource,
+    start: &LaneBoundary,
+    shifts: &Shifts,
+    places: &[Rational],
+    plan: &CollocationPlan,
+    context: &RunContext,
+) -> Result<LaneTransport> {
     let fits = shifts.len() == start.values.len()
         && shifts
             .iter()
@@ -2231,20 +2284,26 @@ pub fn transport_with_shifts(
             "finite shifts are needed for every lane and function of the start values".into(),
         ));
     }
-    repeated(source, start, Some(shifts), plan, context)
+    if places.iter().any(|x| *x < 0 || *x > 1) {
+        return Err(Error::InvalidInput(
+            "the places for shifts lie on the way, 0 <= x <= 1".into(),
+        ));
+    }
+    let given = Given { shifts, places };
+    repeated(source, start, Some(given), plan, context)
 }
 
 fn repeated(
     source: &dyn ConnectionSource,
     start: &LaneBoundary,
-    shifts: Option<&Shifts>,
+    given: Option<Given>,
     plan: &CollocationPlan,
     context: &RunContext,
 ) -> Result<LaneTransport> {
     let largest = |errors: &[f64]| errors.iter().copied().fold(0.0, worse);
     let digits = f64::from(plan.options.digits);
     let (mut best, mut own, mut known) =
-        transport_with(source, start, shifts, plan, context, false, 0.0)?;
+        transport_with(source, start, given, plan, context, false, 0.0)?;
     let mut plan = plan.clone();
     for _ in 0..REPETITIONS {
         // Every cell was good by itself, or the transport would have been refused:
@@ -2286,7 +2345,7 @@ fn repeated(
             0.0
         };
         let reserve = growth.max(missing).clamp(0.0, 100.0) + 1.0;
-        match transport_with(source, start, shifts, &plan, context, false, reserve) {
+        match transport_with(source, start, given, &plan, context, false, reserve) {
             Ok((next, errors, reliable)) => {
                 let samples = best.report.samples + next.report.samples;
                 let better = largest(&next.report.defect) < defect;
@@ -2348,7 +2407,7 @@ pub fn required_start_digits(
 pub(super) fn transport_with(
     source: &dyn ConnectionSource,
     start: &LaneBoundary,
-    shifts: Option<&Shifts>,
+    given: Option<Given>,
     plan: &CollocationPlan,
     context: &RunContext,
     long: bool,
@@ -2361,7 +2420,7 @@ pub(super) fn transport_with(
     for _ in 0..ATTEMPTS {
         let (mut result, own, known);
         (result, own, known, followed) =
-            attempt(source, start, shifts, plan, context, long, reserve, further)?;
+            attempt(source, start, given, plan, context, long, reserve, further)?;
         samples += result.report.samples;
         if followed.largest <= 1.0 {
             result.report.samples = samples;
@@ -2410,18 +2469,24 @@ fn given_probes(shifts: &[[[f64; 2]; SHIFTS]], carried: Carried) -> Probes {
 }
 
 /// [`SHIFTS`] probes of every lane and function, from the number `first` on.
-fn part_of(state: &Start, carried: Carried, first: usize) -> Shifts {
-    let lane = |lane: &StartLane| {
-        let [real, imaginary] = &lane.probes;
-        let rows = real
-            .chunks(carried.count())
-            .zip(imaginary.chunks(carried.count()));
-        rows.map(|(real, imaginary)| {
-            std::array::from_fn(|set| [real[first + set], imaginary[first + set]])
-        })
-        .collect()
-    };
-    state.iter().map(lane).collect()
+fn part_of(probes: &Probes, carried: Carried, first: usize) -> Vec<[[f64; 2]; SHIFTS]> {
+    let [real, imaginary] = probes;
+    let rows = real
+        .chunks(carried.count())
+        .zip(imaginary.chunks(carried.count()));
+    rows.map(|(real, imaginary)| {
+        std::array::from_fn(|set| [real[first + set], imaginary[first + set]])
+    })
+    .collect()
+}
+
+/// The shifts from the probes of all lanes.
+fn shifts_from<'a>(lanes: impl Iterator<Item = &'a Probes> + Clone, carried: Carried) -> EndShifts {
+    let part = |first| lanes.clone().map(|p| part_of(p, carried, first)).collect();
+    EndShifts {
+        inherited: part(0),
+        own: part(carried.boundary),
+    }
 }
 
 /// One transport with this number of bits for [`Run::further`].
@@ -2429,7 +2494,7 @@ fn part_of(state: &Start, carried: Carried, first: usize) -> Shifts {
 fn attempt(
     source: &dyn ConnectionSource,
     start: &LaneBoundary,
-    shifts: Option<&Shifts>,
+    given: Option<Given>,
     plan: &CollocationPlan,
     context: &RunContext,
     long: bool,
@@ -2448,7 +2513,7 @@ fn attempt(
     let words = words_for(least).expect("validated with the options");
     let most = 64 * words as u32;
     let bits = connection.suited_bits(least, most).clamp(least, most);
-    let sum = shifts.is_none() && options.start_errors.are_summed(source.dimension());
+    let sum = given.is_none() && options.start_errors.are_summed(source.dimension());
     // One more for changes that the inherited errors explain.
     let boundary = if sum { source.dimension() + 1 } else { PROBES };
     let carried = Carried { boundary, sum };
@@ -2512,8 +2577,8 @@ fn attempt(
                 inherited: errors.clone(),
                 defect: vec![0.0; errors.len()],
             },
-            probes: match shifts {
-                Some(shifts) => given_probes(&shifts[lane], carried),
+            probes: match given {
+                Some(given) => given_probes(&given.shifts[lane], carried),
                 None => first_probes(errors, carried),
             },
             lost: nothing_lost(errors.len()),
@@ -2521,6 +2586,11 @@ fn attempt(
         lanes.collect::<Vec<_>>()
     };
     let mut state = begin();
+    let places_of_shifts = given.map_or(&[][..], |given| given.places);
+    let at_start = |x: &Rational| {
+        (*x == 0).then(|| shifts_from(state.iter().map(|lane| &lane.probes), carried))
+    };
+    let mut shifts_at = places_of_shifts.iter().map(at_start).collect::<Vec<_>>();
     // The repeat goes along with the transport, so that it can use its samples.
     let mut repeat = if options.repeat {
         Repeat::At(begin(), usize::MAX)
@@ -2635,6 +2705,12 @@ fn attempt(
                 largest_own = worse(largest_own, own);
                 reserve_digits = reserve_digits.max(reserve);
                 slowest = slowest.min(rate);
+                for (x, found) in places_of_shifts.iter().zip(&mut shifts_at) {
+                    if *x > cell.cell.from && *x <= cell.cell.to {
+                        let probes = cell.probes(cells.len(), run.carried, x);
+                        *found = Some(shifts_from(probes.iter(), run.carried));
+                    }
+                }
                 state = cell.end(cells.len(), run.carried);
                 if let Repeat::At(from, fewest) = &repeat {
                     let points = [&cell.nodes[1..], &after].concat();
@@ -2757,10 +2833,11 @@ fn attempt(
         boundary: solution.at(&Rational::from(1))?,
         solution,
         report,
-        shifts: shifts.map(|_| EndShifts {
-            inherited: part_of(&state, carried, 0),
-            own: part_of(&state, carried, carried.boundary),
-        }),
+        shifts: given.map(|_| shifts_from(state.iter().map(|lane| &lane.probes), carried)),
+        shifts_at: shifts_at
+            .into_iter()
+            .map(|found| found.expect("the cells cover the way"))
+            .collect(),
     };
     Ok((result, largest_own, known, followed))
 }

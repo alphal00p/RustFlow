@@ -55,7 +55,7 @@ pub(crate) use source::zeros as denominator_zeros;
 pub use source::{ExplicitSource, SampleSource, TabulatedSource};
 pub use transport::{
     ClosePoles, CollocationReport, EndShifts, LaneTransport, LineSolution, SHIFTS, Shifts,
-    Shortfall, required_start_digits, transport, transport_with_shifts,
+    Shortfall, required_start_digits, transport, transport_with_shifts, transport_with_shifts_at,
 };
 
 /// Exact coordinates, real and imaginary part, by variable.
