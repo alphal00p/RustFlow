@@ -1665,6 +1665,10 @@ fn start_values_are_tested_by_their_relations() {
         let (start, report) = source.start(&at, &lanes, &values, 32).unwrap();
         assert!(report.stated_too_much(), "{report:?}");
         assert!((20.0..20.4).contains(&report.digits), "{report:?}");
+        // 12 digits are missing: refused if fewer are allowed to be.
+        let error = report.refuse_contradiction(5.0).unwrap_err().to_string();
+        assert!(error.contains("stated to 32 digits"), "{error}");
+        report.refuse_contradiction(13.0).unwrap();
         let relative = start.errors[0][0] * x.to_f64();
         assert!((3e-21..1e-20).contains(&relative), "{relative}");
         let (_, report) = source.start(&at, &lanes, &values, 15).unwrap();
@@ -1751,6 +1755,9 @@ fn a_relation_removes_a_false_pole_from_the_way() {
     let source = related(false).record();
     assert_eq!(source.dimension(), 2);
     let at = point(&[from.clone(), 1.into()]);
+    let (_, report) = source.start(&at, &lanes, &values, 32).unwrap();
+    let error = report.refuse_contradiction(5.0).unwrap_err().to_string();
+    assert!(error.contains("nothing tested"), "{error}");
     let start = LaneBoundary::supplied(&source, at.clone(), lanes.clone(), values.clone(), 32);
     let error = go(&source, &start).expect_err("a transport over a pole");
     assert!(error.to_string().contains("no convergence"), "{error}");

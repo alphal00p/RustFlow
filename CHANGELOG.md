@@ -3,6 +3,11 @@
 ## Unreleased
 
 ### Added
+- Guards for programs that run a flow in steps (`guards`): a state file bound to all settings, the content of the inputs
+  and the digest of the program (`RunIdentity`, `StateFile`), start values in their own equations (`check_start`), turns
+  around a singular end point with a log that has every tail, refused ones too (`Turns`, `TurnLog`), and a regular part
+  that one more turn has to confirm (`Turns::regular_part`). `linear_source::StartReport::refuse_contradiction` refuses
+  start values that their relations contradict. See `docs/run-guards.md`.
 - Canonical kernel (`algebraic::CanonicalKernel`, `RustFlow::transport_from`, `RustFlow::evaluate_single_pass`): single-pass
   transport of canonical d-log systems along real segments without exact path algebra, in Symbolica's `DoubleFloat` or MPFR,
   with shared-reference calls for concurrent use; the checked `evaluate_to` is unchanged. See `docs/canonical-kernel.md`.
