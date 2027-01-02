@@ -66,6 +66,16 @@ pub(super) struct Factors {
     order: Vec<usize>,
     /// Row `i` of the equations was multiplied by `2^-scales[i]`.
     pub(super) scales: Vec<i32>,
+    /// The factors with twice the digits, instead of `matrix` and `inverse`.
+    double: Option<Double>,
+}
+
+/// A number in every lane as the sum of two.
+type Pair = [Eight; 2];
+
+struct Double {
+    matrix: Vec<Pair>,
+    inverse: Vec<Pair>,
 }
 
 /// The solution of a block, `[(node - 1) * functions + function]` by lane.
@@ -236,6 +246,43 @@ impl Batch {
         )
     }
 
+    /// The factors for [`Self::solve_with`], under the conditions of [`Self::solve`], on demand
+    /// with twice the digits of a number of 64 bits.
+    pub(super) fn factors(
+        self,
+        equations: &Equations<'_>,
+        derivative: &Derivative,
+        double: bool,
+    ) -> Option<Factors> {
+        let size = (derivative.nodes - 1) * equations.block.components.len();
+        let real = equations.samples.iter().all(|s| s.imaginary.is_none());
+        if !real || size > MOST_UNKNOWNS || equations.block.components.len() > MOST_TERMS {
+            return None;
+        }
+        // SAFETY: the processor has the instructions, or `self` would not exist.
+        unsafe {
+            if double {
+                equations.factorise_double()
+            } else {
+                equations.factorise()
+            }
+        }
+    }
+
+    /// Solve a block with its factors, which come back with the solution.
+    pub(super) fn solve_with(
+        self,
+        equations: &Equations<'_>,
+        derivative: &Derivative,
+        right: &[Vector],
+        factors: Factors,
+    ) -> Option<Solved> {
+        by_limbs!(
+            derivative.limbs,
+            self.correct(equations, derivative, right, factors)
+        )
+    }
+
     fn correct<const L: usize, const R: usize>(
         self,
         equations: &Equations<'_>,
@@ -256,7 +303,7 @@ impl Batch {
             x.extend_from_slice(&right[row * count..(row + 1) * count]);
         }
         // SAFETY: as in `solve`.
-        unsafe { factors.substitute(&mut x, count) };
+        unsafe { factors.solve(&mut x, &mut vec![], count) };
         *right = x;
     }
 }
@@ -352,7 +399,8 @@ impl Equations<'_> {
 
     /// `None` for a vanishing pivot.
     #[target_feature(enable = "avx512f,avx512dq,avx512ifma")]
-    fn factorise(&self) -> Option<Factors> {
+    /// Exponents of the largest entries of the rows.
+    fn scales(&self) -> Option<Vec<i32>> {
         let (n, m) = (self.grid.len(), self.block.components.len());
         let size = (n - 1) * m;
         let derivative = &self.grid.derivative;
@@ -368,6 +416,53 @@ impl Equations<'_> {
                 }
             }
         }
+        Some(scales)
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512ifma")]
+    fn factorise_double(&self) -> Option<Factors> {
+        let (n, m) = (self.grid.len(), self.block.components.len());
+        let size = (n - 1) * m;
+        let derivative = &self.grid.derivative;
+        let scales = self.scales()?;
+        let mut matrix = vec![Pair::default(); size * size];
+        for i in 1..n {
+            for c in 0..m {
+                let row = (i - 1) * m + c;
+                for j in 1..n {
+                    let value = pair(derivative, i * n + j, scales[row]);
+                    matrix[row * size + (j - 1) * m + c] = value.map(|x| Eight([x; LANES]));
+                }
+            }
+            for &(c, column, entry) in &self.block.inside {
+                let row = (i - 1) * m + c;
+                let place = &mut matrix[row * size + (i - 1) * m + column];
+                for lane in 0..LANES {
+                    let real = &self.samples[i - 1].real;
+                    let entry = pair(real, self.index(entry, lane), scales[row]);
+                    let (sum, rest) = two_sum(place[0].0[lane], -entry[0]);
+                    place[0].0[lane] = sum;
+                    place[1].0[lane] += rest - entry[1];
+                }
+            }
+        }
+        let mut factors = Factors {
+            size,
+            matrix: vec![],
+            inverse: vec![],
+            order: (0..size).collect(),
+            scales,
+            double: None,
+        };
+        factors.reduce_double(matrix).then_some(factors)
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512ifma")]
+    fn factorise(&self) -> Option<Factors> {
+        let (n, m) = (self.grid.len(), self.block.components.len());
+        let size = (n - 1) * m;
+        let derivative = &self.grid.derivative;
+        let scales = self.scales()?;
         let mut matrix = vec![Eight::default(); size * size];
         for i in 1..n {
             for c in 0..m {
@@ -392,6 +487,7 @@ impl Equations<'_> {
             inverse: vec![Eight::default(); size],
             order: (0..size).collect(),
             scales,
+            double: None,
         };
         factors.reduce().then_some(factors)
     }
@@ -430,18 +526,25 @@ impl Equations<'_> {
         let zeros = whole.map(|w| w <= NOTHING / 2);
         let whole = whole.map(|w| if w <= NOTHING / 2 { 0 } else { w });
         let mut b = vec![Eight::default(); size * parts];
+        // What the numbers of `b` miss, for factors with more digits.
+        let double = factors.double.is_some();
+        let mut b_rest = vec![Eight::default(); if double { size * parts } else { 0 }];
         for row in 0..size {
             for p in 0..parts {
-                b[row * parts + p] = Eight(std::array::from_fn(|lane| {
-                    part(lane, p).binary64(row, factors.scales[row] + whole[lane])
-                }));
+                for lane in 0..LANES {
+                    let shift = factors.scales[row] + whole[lane];
+                    if double {
+                        let [value, rest] = pair(part(lane, p), row, shift);
+                        b[row * parts + p].0[lane] = value;
+                        b_rest[row * parts + p].0[lane] = rest;
+                    } else {
+                        b[row * parts + p].0[lane] = part(lane, p).binary64(row, shift);
+                    }
+                }
             }
         }
-        let mut x = vec![Eight::default(); size * parts];
-        for (&row, x) in factors.order.iter().zip(x.chunks_exact_mut(parts)) {
-            x.copy_from_slice(&b[row * parts..(row + 1) * parts]);
-        }
-        factors.substitute(&mut x, parts);
+        let mut x = factors.ordered(&b, parts);
+        factors.solve(&mut x, &mut factors.ordered(&b_rest, parts), parts);
         // Units of the functions from the first solution: `|y| < 2^(unit - 1)`.
         let mut units = vec![[NOTHING; LANES]; m];
         for (c, units) in units.iter_mut().enumerate() {
@@ -686,13 +789,25 @@ impl Equations<'_> {
                             _mm512_add_epi64(load_whole(&own[limb]), change)
                         });
                         carry(&mut sum);
-                        let mut value = _mm512_cvtepi64_pd(sum[R - 1]);
-                        for limb in (0..R - 1).rev() {
-                            let next = _mm512_cvtepi64_pd(sum[limb]);
-                            let unit = _mm512_set1_pd((1_u64 << LIMB) as f64);
-                            value = _mm512_fmadd_pd(value, unit, next);
-                        }
                         let scale = load(&scales[row]);
+                        let unit = _mm512_set1_pd((1_u64 << LIMB) as f64);
+                        let mut value = _mm512_cvtepi64_pd(sum[R - 1]);
+                        if double {
+                            let mut rest = _mm512_setzero_pd();
+                            for limb in (0..R - 1).rev() {
+                                let next = _mm512_cvtepi64_pd(sum[limb]);
+                                let sum = tidy([_mm512_mul_pd(value, unit), next]);
+                                value = sum[0];
+                                rest = _mm512_fmadd_pd(rest, unit, sum[1]);
+                            }
+                            let to = &mut b_rest[row * parts + p];
+                            keep(to, _mm512_scalef_pd(rest, scale));
+                        } else {
+                            for limb in (0..R - 1).rev() {
+                                let next = _mm512_cvtepi64_pd(sum[limb]);
+                                value = _mm512_fmadd_pd(value, unit, next);
+                            }
+                        }
                         keep(&mut b[row * parts + p], _mm512_scalef_pd(value, scale));
                         for (to, from) in own.iter_mut().zip(sum) {
                             keep_whole(to, from);
@@ -701,10 +816,8 @@ impl Equations<'_> {
                     first = last;
                 }
             }
-            for (&row, x) in factors.order.iter().zip(x.chunks_exact_mut(parts)) {
-                x.copy_from_slice(&b[row * parts..(row + 1) * parts]);
-            }
-            factors.substitute(&mut x, parts);
+            x = factors.ordered(&b, parts);
+            factors.solve(&mut x, &mut factors.ordered(&b_rest, parts), parts);
         }
         None
     }
@@ -731,7 +844,182 @@ fn finish<const L: usize, const R: usize>(
     carry(sum);
 }
 
+/// A number over `2^shift` as the sum of two.
+fn pair(words: &Words, index: usize, shift: i32) -> [f64; 2] {
+    let value = words.binary64(index, shift);
+    if value == 0.0 {
+        return [0.0; 2];
+    }
+    let whole = words.float(index) >> shift;
+    [value, (whole - value).to_f64()]
+}
+
+/// The sum and what its rounding misses.
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let sum = a + b;
+    let other = sum - a;
+    (sum, (a - (sum - other)) + (b - other))
+}
+
+/// The same value with a second part below the last place of the first.
+#[target_feature(enable = "avx512f,avx512dq,avx512ifma")]
+#[inline]
+fn tidy([a, b]: [__m512d; 2]) -> [__m512d; 2] {
+    let sum = _mm512_add_pd(a, b);
+    let other = _mm512_sub_pd(sum, a);
+    let rest = _mm512_sub_pd(a, _mm512_sub_pd(sum, other));
+    [sum, _mm512_add_pd(rest, _mm512_sub_pd(b, other))]
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512ifma")]
+#[inline]
+fn load_pair(from: &Pair) -> [__m512d; 2] {
+    [load(&from[0]), load(&from[1])]
+}
+
+#[target_feature(enable = "avx512f,avx512dq,avx512ifma")]
+#[inline]
+fn keep_pair(to: &mut Pair, value: [__m512d; 2]) {
+    let value = tidy(value);
+    keep(&mut to[0], value[0]);
+    keep(&mut to[1], value[1]);
+}
+
+/// `a b` with the digits of two numbers.
+#[target_feature(enable = "avx512f,avx512dq,avx512ifma")]
+#[inline]
+fn times(a: [__m512d; 2], b: [__m512d; 2]) -> [__m512d; 2] {
+    let product = _mm512_mul_pd(a[0], b[0]);
+    let rest = _mm512_fmsub_pd(a[0], b[0], product);
+    let rest = _mm512_fmadd_pd(a[1], b[0], rest);
+    [product, _mm512_fmadd_pd(a[0], b[1], rest)]
+}
+
+/// `x - a b`; the second part of the result gathers the roundings.
+#[target_feature(enable = "avx512f,avx512dq,avx512ifma")]
+#[inline]
+fn less(x: [__m512d; 2], a: [__m512d; 2], b: [__m512d; 2]) -> [__m512d; 2] {
+    let [product, rest] = times(a, b);
+    let difference = _mm512_sub_pd(x[0], product);
+    let other = _mm512_sub_pd(difference, x[0]);
+    let missed = _mm512_sub_pd(x[0], _mm512_sub_pd(difference, other));
+    let missed = _mm512_sub_pd(missed, _mm512_add_pd(product, other));
+    [difference, _mm512_add_pd(x[1], _mm512_sub_pd(missed, rest))]
+}
+
 impl Factors {
+    /// Rows `[row * count + k]` of the equations in the order of the factors.
+    fn ordered(&self, rows: &[Eight], count: usize) -> Vec<Eight> {
+        let mut all = Vec::with_capacity(rows.len());
+        if !rows.is_empty() {
+            for &row in &self.order {
+                all.extend_from_slice(&rows[row * count..(row + 1) * count]);
+            }
+        }
+        all
+    }
+
+    /// Solve in place for rows in the order of the factors. `rest` is what the numbers of `x`
+    /// miss, or empty.
+    #[target_feature(enable = "avx512f,avx512dq,avx512ifma")]
+    fn solve(&self, x: &mut [Eight], rest: &mut Vec<Eight>, count: usize) {
+        match &self.double {
+            Some(double) => {
+                rest.resize(x.len(), Eight::default());
+                double.substitute(x, rest, count);
+            }
+            None => self.substitute(x, count),
+        }
+    }
+
+    /// As [`Self::reduce`], with numbers of twice the digits.
+    #[target_feature(enable = "avx512f,avx512dq,avx512ifma")]
+    fn reduce_double(&mut self, mut a: Vec<Pair>) -> bool {
+        const COLUMNS: usize = 4;
+        let n = self.size;
+        let mut inverses = vec![Pair::default(); n];
+        let mut packed = [[Pair::default(); COLUMNS]; PANEL];
+        for first in (0..n).step_by(PANEL) {
+            let last = (first + PANEL).min(n);
+            for c in first..last {
+                let mut pivot = (c, 0.0);
+                for i in c..n {
+                    let size = _mm512_reduce_min_pd(_mm512_abs_pd(load(&a[i * n + c][0])));
+                    if size > pivot.1 {
+                        pivot = (i, size);
+                    }
+                }
+                if pivot.1 == 0.0 {
+                    return false;
+                }
+                if pivot.0 != c {
+                    self.order.swap(c, pivot.0);
+                    let (above, below) = a.split_at_mut(pivot.0 * n);
+                    above[c * n..(c + 1) * n].swap_with_slice(&mut below[..n]);
+                }
+                let own = load_pair(&a[c * n + c]);
+                let one = _mm512_set1_pd(1.0);
+                let inverse = _mm512_div_pd(one, own[0]);
+                let missing = _mm512_fnmadd_pd(inverse, own[0], one);
+                let missing = _mm512_fnmadd_pd(inverse, own[1], missing);
+                let inverse = tidy([inverse, _mm512_mul_pd(missing, inverse)]);
+                keep_pair(&mut inverses[c], inverse);
+                if !inverses[c]
+                    .iter()
+                    .all(|x| x.0.iter().all(|x| x.is_finite()))
+                {
+                    return false;
+                }
+                let (above, below) = a.split_at_mut((c + 1) * n);
+                let pivot = &above[c * n..][c + 1..last];
+                for row in below.chunks_exact_mut(n) {
+                    let factor = tidy(times(load_pair(&row[c]), inverse));
+                    keep_pair(&mut row[c], factor);
+                    for (x, u) in row[c + 1..last].iter_mut().zip(pivot) {
+                        keep_pair(x, less(load_pair(x), factor, load_pair(u)));
+                    }
+                }
+            }
+            for start in (last..n).step_by(COLUMNS) {
+                let end = (start + COLUMNS).min(n);
+                for i in first + 1..last {
+                    let (above, below) = a.split_at_mut(i * n);
+                    for k in first..i {
+                        let factor = load_pair(&below[k]);
+                        let pivot = &above[k * n..][start..end];
+                        for (x, u) in below[start..end].iter_mut().zip(pivot) {
+                            keep_pair(x, less(load_pair(x), factor, load_pair(u)));
+                        }
+                    }
+                }
+                for (k, packed) in packed.iter_mut().enumerate().take(last - first) {
+                    let row = (first + k) * n;
+                    packed[..end - start].copy_from_slice(&a[row + start..row + end]);
+                }
+                for row in a[last * n..].chunks_exact_mut(n) {
+                    let (factors, rest) = row.split_at_mut(last);
+                    let rest = &mut rest[start - last..end - last];
+                    let mut x = [[_mm512_setzero_pd(); 2]; COLUMNS];
+                    x.iter_mut()
+                        .zip(&*rest)
+                        .for_each(|(x, r)| *x = load_pair(r));
+                    for (factor, pivot) in factors[first..].iter().zip(&packed) {
+                        let factor = load_pair(factor);
+                        for column in 0..COLUMNS {
+                            x[column] = less(x[column], factor, load_pair(&pivot[column]));
+                        }
+                    }
+                    rest.iter_mut().zip(x).for_each(|(r, x)| keep_pair(r, x));
+                }
+            }
+        }
+        self.double = Some(Double {
+            matrix: a,
+            inverse: inverses,
+        });
+        true
+    }
+
     /// Factorise in place with the same row exchanges in all lanes.
     #[target_feature(enable = "avx512f,avx512dq,avx512ifma")]
     fn reduce(&mut self) -> bool {
@@ -826,6 +1114,38 @@ impl Factors {
             let inverse = load(&self.inverse[i]);
             for x in row {
                 keep(x, _mm512_mul_pd(load(x), inverse));
+            }
+        }
+    }
+}
+
+impl Double {
+    /// `x + rest` has the order of the factors.
+    #[target_feature(enable = "avx512f,avx512dq,avx512ifma")]
+    fn substitute(&self, x: &mut [Eight], rest: &mut [Eight], count: usize) {
+        let n = self.inverse.len();
+        let sum =
+            |i: usize, k: usize, from: std::ops::Range<usize>, x: &[Eight], rest: &[Eight]| {
+                let at = |j: usize| [load(&x[j * count + k]), load(&rest[j * count + k])];
+                let mut value = at(i);
+                for (j, factor) in from.clone().zip(&self.matrix[i * n..][from]) {
+                    value = less(value, load_pair(factor), at(j));
+                }
+                tidy(value)
+            };
+        for i in 0..n {
+            for k in 0..count {
+                let value = sum(i, k, 0..i, x, rest);
+                keep(&mut x[i * count + k], value[0]);
+                keep(&mut rest[i * count + k], value[1]);
+            }
+        }
+        for i in (0..n).rev() {
+            let inverse = load_pair(&self.inverse[i]);
+            for k in 0..count {
+                let value = tidy(times(sum(i, k, i + 1..n, x, rest), inverse));
+                keep(&mut x[i * count + k], value[0]);
+                keep(&mut rest[i * count + k], value[1]);
             }
         }
     }

@@ -34,6 +34,8 @@ mod arithmetic;
 #[cfg(target_arch = "x86_64")]
 mod batch;
 mod close;
+#[cfg(target_arch = "x86_64")]
+mod crossing;
 mod grid;
 pub(crate) mod parallel;
 mod pattern;
@@ -47,6 +49,8 @@ mod tests;
 mod transport;
 
 use arithmetic::Words;
+#[cfg(target_arch = "x86_64")]
+pub use crossing::{Crossed, Crossing, CrossingReport, Meeting, cross, meetings};
 pub use pattern::BlockPattern;
 pub use planner::{CollocationOptions, CollocationPlan, StartErrors, plan};
 pub use repeats::{ErrorGrowth, ValueTest};

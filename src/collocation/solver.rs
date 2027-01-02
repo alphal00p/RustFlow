@@ -16,6 +16,9 @@ use crate::{Error, Result, RunContext};
 use rug::{Complex, ops::CompleteRound};
 use std::ops::Range;
 
+#[cfg(target_arch = "x86_64")]
+pub(super) mod threshold;
+
 /// Solves with pseudo-random weights that measure the propagation of errors.
 pub(super) const PROBES: usize = 12;
 /// Factor on the largest of them, for errors that add up; `docs/collocation.md` has

@@ -12,7 +12,7 @@ use symbolica::prelude::{
 };
 
 /// Digits per point below which a cell is split.
-const LEAST_RATE: f64 = 0.4;
+pub(super) const LEAST_RATE: f64 = 0.4;
 /// Digits per point that are assumed where no wall is known.
 pub(super) const LARGEST_RATE: f64 = 1.2;
 
@@ -225,7 +225,7 @@ impl CollocationPlan {
 
 /// The restriction of a wall to the line: Gaussian rational coefficients of the
 /// powers of `x`.
-fn restriction(
+pub(super) fn restriction(
     wall: &Wall,
     line: &Line,
 ) -> Result<Vec<(symbolica::prelude::Rational, symbolica::prelude::Rational)>> {
@@ -284,7 +284,7 @@ fn restriction(
 
 /// The zeros of all walls in the parameter of the line, after the exact test
 /// that none lies on the way, ends included.
-fn wall_zeros(walls: &[Wall], line: &Line) -> Result<Vec<(f64, f64)>> {
+pub(super) fn wall_zeros(walls: &[Wall], line: &Line) -> Result<Vec<(f64, f64)>> {
     let mut zeros = Vec::new();
     for wall in walls {
         let restricted = restriction(wall, line)?;
@@ -307,7 +307,7 @@ fn wall_zeros(walls: &[Wall], line: &Line) -> Result<Vec<(f64, f64)>> {
 }
 
 /// The cell with the variable that promises the most digits per point.
-fn best_cell(from: Rational, to: Rational, zeros: &[(f64, f64)]) -> (Cell, f64) {
+pub(super) fn best_cell(from: Rational, to: Rational, zeros: &[(f64, f64)]) -> (Cell, f64) {
     let (low, high) = (from.to_f64(), to.to_f64());
     let real = |z: &&(f64, f64)| z.1.abs() <= 1e-13 * z.0.abs();
     let left = zeros
