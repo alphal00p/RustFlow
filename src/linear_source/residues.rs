@@ -13,6 +13,8 @@ use std::arch::x86_64::*;
 /// probability of about `2^-150`.
 pub(super) const BELOW: [u64; 3] = [27, 35, 51];
 const BITS: u32 = 50;
+/// How many numbers of 50 bits a sum can take.
+const ROOM: u32 = 1 << (64 - BITS);
 
 type Residues = __m512i;
 
@@ -154,7 +156,16 @@ unsafe fn run(
                     );
                 }
             }
+            let mut used = row.together;
             for step in &stream.steps[step..row.steps as usize] {
+                // The low part of a product has 52 bits, the high one 48.
+                if used + 4 > ROOM {
+                    for part in work[..row.slots as usize].as_flattened_mut() {
+                        store(part, prime.reduce(load(part)));
+                    }
+                    used = 1;
+                }
+                used += 4;
                 let from = items.as_ptr().add(step.at as usize);
                 let [low, high] = work.get_unchecked(step.slot as usize);
                 let x = prime.join(load(low), load(high));

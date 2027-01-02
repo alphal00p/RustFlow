@@ -171,6 +171,17 @@ or if limbs cannot hold the numbers, the program runs with ordinary
 multi-precision numbers, one lane after the other. That is slower by more than
 an order of magnitude, but has no limit.
 
+With these instructions and whole vectors of lanes a sample is one replay and not two: every
+number has beside its limbs, in binary64, how far it moves to first order if every number of
+every row is changed at random by up to 8 units in the last place, and this gives the loss that
+the next section describes. Such a replay cannot see a fault of the arithmetic by comparison, so
+every row also carries a checksum, the sum of its entries with one weight per column, which goes
+through the same steps and has to be the sum again in every finished row. If a checksum is wrong,
+a pivot moves by a noticeable part of itself, or an entry has no 32 good bits, the sample is done
+in the other way, with two replays. So are systems with a row of 16,384 or more eliminated and
+remaining entries. Which entries vanish exactly is found modulo three primes of 50 bits, eight
+lanes at once.
+
 The work space of a thread stays in the line object. Its size follows from the
 lifetimes of the rows and not from their number.
 

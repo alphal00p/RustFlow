@@ -39,8 +39,10 @@ pub(super) const HEADER: usize = 3;
 const INJECT: f64 = 8.0;
 /// Mark of the first number that goes to a slot of a row.
 const FIRST: u16 = 1 << 15;
-/// Rows with more slots are left to the other way.
-const MOST_SLOTS: usize = 1 << 12;
+/// Rows with more slots are left to the other way: a slot and a place have 15 bits.
+const MOST_SLOTS: usize = 1 << 14;
+/// Rows with more terms of the equations in one slot are left to the other way.
+const MOST_TERMS: u32 = 1 << 10;
 /// Rows with more steps are cleared at the start, since the steps between two
 /// carries go over all slots.
 const LONG: usize = products_between_carries(limbs::MAX_LIMBS);
@@ -70,6 +72,8 @@ pub(super) struct Row {
     pub at: u32,
     pub count: u32,
     pub slots: u32,
+    /// The most terms of the equation in one slot.
+    pub together: u32,
     /// Ends in the lists of all rows.
     pub terms: u32,
     pub steps: u32,
@@ -131,13 +135,19 @@ impl Stream {
             } else {
                 out.weights.extend(entries.iter().map(|&c| weight(c)));
             }
+            let mut together = vec![0_u32; slots];
             let mut seen = vec![steps.len() >= LONG; slots];
             let mut first = |slot: u32| !std::mem::replace(&mut seen[slot as usize], true);
             for &(column, number) in program.terms.get(index) {
                 let slot = place[column as usize];
+                together[slot as usize] += u32::from(slot > 0);
                 let mark = u32::from(slot > 0 && first(slot)) * u32::from(FIRST);
                 let weight = weight(column).into();
                 out.terms.push((slot | mark, number, weight));
+            }
+            let together = together.into_iter().max().unwrap_or(0);
+            if together > MOST_TERMS {
+                return None;
             }
             for &step in steps {
                 let columns = program.entries.get(step as usize);
@@ -168,6 +178,7 @@ impl Stream {
                 at: if is_pivot { layout.at[index] } else { u32::MAX },
                 count: entries.len() as u32,
                 slots: slots as u32,
+                together,
                 terms: out.terms.len() as u32,
                 steps: out.steps.len() as u32,
             });
@@ -879,9 +890,13 @@ unsafe fn run_ifma<
                 working.slots[0] = [Lanes::default(); T];
             }
             store(&mut working.slots[0][K + 1], zero);
-            // The steps.
-            let mut since = 0;
+            // The steps. A term of the equation has a part of what a product can have.
+            let mut since = row.together as usize / (2 * K);
             for step in own {
+                if since >= const { products_between_carries(K) } {
+                    since = 0;
+                    working.settle();
+                }
                 for _ in 0..HEADER - 1 {
                     ahead!();
                 }
@@ -977,10 +992,6 @@ unsafe fn run_ifma<
                     store(x, _mm512_xor_si512(load(x), load(&limb_of.1)));
                 }
                 since += 1;
-                if since == const { products_between_carries(K) } {
-                    since = 0;
-                    working.settle();
-                }
             }
             let count = row.count as usize;
             if row.at == u32::MAX {

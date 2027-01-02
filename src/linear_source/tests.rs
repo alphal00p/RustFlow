@@ -1351,6 +1351,100 @@ fn a_fault_of_the_arithmetic_is_seen_by_the_second_one() {
     assert!(matches!(error, Error::Accuracy(_)), "{error}");
 }
 
+/// `dI_0/dx = sum_i I_i + (4 n + x - 3) I_1` with `n` unknowns `I_i = -4 I_1`, so that the
+/// entry is `x - 3`. Modulo `2^50 - k` all products in its sum have a low part next to
+/// `2^52`. With `pole` the first `I_i` is `-4 I_1 / (x - 3)`.
+fn with_a_long_row(n: u32, pole: bool) -> Example {
+    let near = Terms::from([([1, 0, 0], 1.into()), ([0; 3], (-3).into())]);
+    let row = |unknown: u32| {
+        let own = if pole && unknown == 2 {
+            near.clone()
+        } else {
+            constant(1)
+        };
+        BTreeMap::from([(unknown, own), (1, constant(4))])
+    };
+    let mut sum: Vec<_> = (2..n + 2).map(|i| (0, i, constant(1))).collect();
+    let mut last = near.clone();
+    add(&mut last, &constant(4 * i64::from(n)));
+    sum.push((0, 1, last));
+    Example {
+        rows: (2..n + 2).map(row).collect(),
+        order: (0..n + 2).collect(),
+        free: vec![0, 1],
+        denominators: vec![constant(1); 2],
+        derivatives: vec![sum, vec![(1, 0, constant(1))]],
+    }
+}
+
+#[test]
+fn long_rows_are_exact() {
+    // x = 3 at 1/2.
+    let (way, lanes) = (way([(2, 1), (1, 1), (4, 1), (2, 1)]), lanes(8, 601));
+    for n in [50, 4000, 5000, 16_000] {
+        let source = with_a_long_row(n, false).record();
+        let on_line = source.line(&line(&way), &lanes).unwrap();
+        let entries = on_line.pattern().entries().len();
+        for x in [Rational::from((1, 2)), Rational::from((1, 3))] {
+            let values = on_line.values(&x).unwrap();
+            let fast = on_line.plan.exact_lanes(&values);
+            for (lane, fast) in fast.into_iter().enumerate() {
+                let slow = on_line.plan.exact(lane, &values, None).unwrap();
+                let fast = fast.unwrap();
+                assert!(slow.zero_pivot.is_none() && fast.zero_pivot.is_none());
+                assert_eq!(fast.zero, slow.zero, "{n} {x} {lane}");
+                assert_eq!(
+                    fast.zero.iter().filter(|zero| **zero).count(),
+                    usize::from(x == Rational::from((1, 2)))
+                );
+            }
+            let mut out = SampleValues::new(entries, 8, 200).unwrap();
+            on_line.sample(&x, 130, &mut out).unwrap();
+            let place = on_line
+                .pattern()
+                .entries()
+                .iter()
+                .position(|entry| *entry == (0, 1));
+            for lane in 0..8 {
+                // The way goes from 2 to 4.
+                let exact = Float::with_val(300, &x * Rational::from(2) - 1_u32) * 2_u32;
+                let value = out.get(place.unwrap(), lane).into_real_imag().0;
+                assert!(
+                    agreement(&value, &exact) >= 130,
+                    "{n} {x}: {value} for {exact}"
+                );
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx512ifma") {
+            let values = on_line.values(&Rational::from((1, 3))).unwrap();
+            let values = lengths::rounded(&values, lengths::MOST);
+            let mut out = SampleValues::new(entries, 8, 200).unwrap();
+            let carried = on_line.plan.carried(4, &values, &on_line.zero, &mut out);
+            assert!(carried.is_some(), "{n}: left to the other way");
+        }
+    }
+}
+
+#[test]
+fn a_pivot_that_vanishes_before_a_long_row_is_seen() {
+    let (way, lanes) = (way([(2, 1), (1, 1), (4, 1), (2, 1)]), lanes(8, 601));
+    let source = with_a_long_row(5000, true).record();
+    let on_line = source.line(&line(&way), &lanes).unwrap();
+    for (x, pole) in [
+        (Rational::from((1, 2)), true),
+        (Rational::from((1, 3)), false),
+    ] {
+        let exact = on_line.plan.exact_lanes(&on_line.values(&x).unwrap());
+        let vanishes = |exact: Option<lengths::Exact>| exact.unwrap().zero_pivot.is_some();
+        assert!(
+            exact.into_iter().all(|exact| vanishes(exact) == pole),
+            "{x}"
+        );
+        assert_eq!(sample(&source, &way, &lanes, &x, 130).unwrap().0.pole, pole);
+    }
+}
+
 #[test]
 fn small_entries_are_as_good_as_others() {
     // dI_0/dx = I_1 + (x - 3) I_0 with x = 3 at the middle of the line. Expected: all
