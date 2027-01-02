@@ -87,7 +87,7 @@ mod tests;
 mod way;
 mod witness;
 
-pub use relations::{AllValues, StartReport};
+pub use relations::{AllValues, NOT_ONE_VALUE, StartReport};
 pub use sample::{LaneRow, Word};
 pub use surfaces::{REGULAR, RegularAt, SingularSurfaces, SurfaceOptions, SurfaceReport};
 pub use way::{Crossing, OnTheWay};

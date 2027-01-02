@@ -10,11 +10,20 @@ use super::record::Residue;
 use super::sample::{LaneRow, Word};
 use super::{ModularPoint, Random, SystemSource};
 use crate::collocation::{
-    ConnectionSource, ExactPoint, LaneBoundary, LaneSet, error_number, long_modulus as modulus,
+    ConnectionSource, ExactPoint, LaneBoundary, LaneSet, LineSolution, error_number,
+    long_modulus as modulus,
 };
 use crate::{Error, Result};
-use rug::{Complex, Float};
+use rug::{Complex, Float, Rational};
 use symbolica::domains::{Ring, finite_field::Zp64};
+
+/// Places around a point at which a relation cannot be used.
+const AROUND: usize = 20;
+/// Distances of these places that are tried.
+const WINDOWS: usize = 3;
+/// Start of the error of [`SystemSource::all_values_at`] if the values around a point do not
+/// agree.
+pub const NOT_ONE_VALUE: &str = "the values around this point do not give one value";
 
 /// What the relations say about start values.
 #[derive(Clone, Debug, PartialEq)]
@@ -76,6 +85,21 @@ pub struct AllValues {
     /// Absolute errors. Zero means exact: an error below the range of these numbers is
     /// the smallest normal one.
     pub errors: Vec<Vec<f64>>,
+}
+
+/// Weights of the values at `steps[k]`, `k` in `places`, in the value at 0 of the polynomial through
+/// them.
+fn at_zero(steps: &[Rational], places: &[usize], bits: u32) -> Vec<Float> {
+    let weight = |&k: &usize| {
+        let others = places.iter().filter(|&&j| j != k);
+        let factors = others.map(|&j| {
+            let apart = Rational::from(&steps[j] - &steps[k]);
+            Rational::from(&steps[j] / &apart)
+        });
+        let product = factors.fold(Rational::from(1), |product, factor| product * factor);
+        Float::with_val(bits, product)
+    };
+    places.iter().map(weight).collect()
 }
 
 /// The dependent function in one lane from the independent `values`, and the sum
@@ -229,6 +253,107 @@ impl SystemSource {
             }
         }
         Ok(all)
+    }
+
+    /// The same at any place `0 <= x <= 1` of a solution.
+    ///
+    /// At some points the elimination that gives a relation divides by zero although the function
+    /// is regular there, for example where the matrix has a false pole. Inside the way the
+    /// dependent functions are then calculated at [`AROUND`] places on both sides and
+    /// interpolated. The same without the outer places on the left, and without those on the right,
+    /// has to agree with this to the errors of the values or to `digits` digits, else closer places are taken, and after [`WINDOWS`] attempts it is an
+    /// error that starts with [`NOT_ONE_VALUE`]. At an end of the way there are no places on both
+    /// sides, and the error is that of [`Self::all_values`].
+    pub fn all_values_at(
+        &self,
+        solution: &LineSolution,
+        x: &Rational,
+        digits: u32,
+    ) -> Result<AllValues> {
+        let here = solution.at(x)?;
+        let why = match self.all_values(&here) {
+            Err(Error::Numerical(why)) if *x > 0 && *x < 1 => why,
+            result => return result,
+        };
+        let room = Rational::from(1 - x).min(x.clone());
+        let mut width = room.min(Rational::from((1, 16)));
+        for _ in 0..WINDOWS {
+            if let Some(all) = self.interpolated(solution, x, &here, &width, digits)? {
+                return Ok(all);
+            }
+            width /= 4;
+        }
+        Err(Error::Numerical(format!(
+            "{NOT_ONE_VALUE} at x = {:.6}, where {why}",
+            x.to_f64()
+        )))
+    }
+
+    /// The values at `x` from places at most `width` away, `None` if they do not agree.
+    fn interpolated(
+        &self,
+        solution: &LineSolution,
+        x: &Rational,
+        here: &LaneBoundary,
+        width: &Rational,
+        digits: u32,
+    ) -> Result<Option<AllValues>> {
+        // Zeros of a Chebyshev polynomial of even degree: none of them is `x`.
+        let angle = |k: usize| (2 * k + 1) as f64 * std::f64::consts::PI / (2 * AROUND) as f64;
+        let steps: Vec<Rational> = (0..AROUND)
+            .filter_map(|k| Rational::from_f64(angle(k).cos()))
+            .map(|step| step * width)
+            .collect();
+        let around = steps
+            .iter()
+            .map(|step| self.all_values(&solution.at(&Rational::from(x + step))?))
+            .collect::<Result<Vec<_>>>()?;
+        let bits = here.values.iter().flatten().map(|v| v.prec().0).max();
+        let bits = bits.unwrap_or(64) + 32;
+        let all: Vec<usize> = (0..AROUND).collect();
+        // The places lie symmetrically, and there a pole like 1 / (x - a) or a jump cancels. So each
+        // comparison leaves out places on one side only.
+        let choices = [&all[..], &all[4..], &all[..AROUND - 4]];
+        let weights = choices.map(|places| at_zero(&steps, places, bits));
+        let place = |unknowns: &[u32], unknown: &u32| unknowns.iter().position(|u| u == unknown);
+        let allowed = 10_f64.powi(-(digits.min(300) as i32));
+        let mut result = AllValues {
+            values: vec![vec![]; here.values.len()],
+            errors: vec![vec![]; here.values.len()],
+        };
+        for (f, unknown) in self.stored.functions.iter().enumerate() {
+            let independent = place(self.functions(), unknown);
+            for lane in 0..here.values.len() {
+                if let Some(known) = independent {
+                    result.values[lane].push(here.values[lane][known].clone());
+                    result.errors[lane].push(here.errors[lane][known]);
+                    continue;
+                }
+                let [value, left, right] = [0, 1, 2].map(|choice| {
+                    let mut sum = Complex::with_val(bits, 0);
+                    for (&k, weight) in choices[choice].iter().zip(&weights[choice]) {
+                        sum += Complex::with_val(bits, &around[k].values[lane][f] * weight);
+                    }
+                    sum
+                });
+                let apart = [left, right]
+                    .map(|other| modulus(&Complex::with_val(bits, &value - &other)).to_f64());
+                let difference = apart[0].max(apart[1]);
+                // The errors are those of a solution and as regular as the values: what they
+                // are farther out holds here. Next to `x` the relation enlarges their estimate.
+                let outer = (0..AROUND).filter(|&k| k < AROUND / 4 || k >= AROUND - AROUND / 4);
+                let error = outer.map(|k| around[k].errors[lane][f]).fold(0.0, f64::max);
+                let size = around
+                    .iter()
+                    .map(|all| modulus(&all.values[lane][f]).to_f64());
+                if !(difference <= error.max(allowed * size.fold(0.0, f64::max))) {
+                    return Ok(None);
+                }
+                result.values[lane].push(value);
+                result.errors[lane].push(error + difference);
+            }
+        }
+        Ok(Some(result))
     }
 
     /// The dependent functions in terms of the others.

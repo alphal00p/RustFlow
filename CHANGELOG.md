@@ -132,6 +132,10 @@
   `PluginFamilyKind::mathematical_fingerprint`; `PluginFamilyKind::registered_roots`, `HiggsJetIntegralSystem::roots` and a public
   `gg_hg::data::get`; a public `BoundaryIdentity::validate_point`; `HiggsJetFormFactors::from_systems` (no second load of both
   systems) and `evaluate` with the three nonplanar boundaries that carry weight (`uses_first_nonplanar_crossing`).
+- `SystemSource::all_values_at(&solution, x, digits)`: the dependent functions inside a way, also where a relation divides by
+  zero and the function is regular: there they are interpolated from places on both sides. If these do not give one value, the
+  error starts with `linear_source::NOT_ONE_VALUE`. The search for zeros of singular surfaces on a way no longer tries
+  points that need the longest numbers a second time by themselves.
 - Singular surfaces of an unreduced linear system (`SystemSource::{singular_surfaces, with_surfaces}`,
   `linear_source::SingularSurfaces`): the surfaces on which some solution is singular, found once and exactly for all lines
   and values of the parameter and stored in a file. A transport then tests what lies close to the way (`close_poles` is

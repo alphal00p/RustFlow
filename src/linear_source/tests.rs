@@ -1944,6 +1944,84 @@ fn a_relation_removes_a_false_pole_from_the_way() {
 }
 
 #[test]
+fn a_relation_that_fails_at_one_point_is_used_around_it() {
+    // The relation times x - 2: at x = 2 its elimination divides by zero, the functions are regular.
+    let mut example = related(true);
+    for entry in example.rows[1].values_mut() {
+        *entry = times(entry, &linear(-2, [1, 0, 0]));
+    }
+    let source = example.record();
+    let lanes = lanes(8, 601);
+    let [from, to, x] = [1, 3, 2].map(Rational::from);
+    let at = point(&[from.clone(), 1.into()]);
+    let values = related_values(&from, &lanes, 0, 0.0);
+    let (start, _) = source.start(&at, &lanes, &values, 32).unwrap();
+    let options = CollocationOptions {
+        digits: 24,
+        ..Default::default()
+    };
+    let plan = plan(&source, &start, &point(&[to, 1.into()]), &options).unwrap();
+    let result = transport(&source, &start, &plan, &RunContext::default()).unwrap();
+    let middle = Rational::from((1, 2));
+    let error = source.all_values(&result.solution.at(&middle).unwrap());
+    assert!(error.unwrap_err().to_string().contains("divides by"));
+    let all = source.all_values_at(&result.solution, &middle, 20).unwrap();
+    for (lane, exact) in related_values(&x, &lanes, 0, 0.0).iter().enumerate() {
+        for (f, exact) in exact.iter().enumerate() {
+            let difference = Complex::with_val(300, &all.values[lane][f] - exact);
+            let difference = Float::with_val(53, difference.abs_ref()).to_f64();
+            assert!(difference <= all.errors[lane][f], "{difference:e}");
+            assert!(all.errors[lane][f] < 1e-20, "{:e}", all.errors[lane][f]);
+        }
+    }
+    // Where the relation can be used, nothing else is done.
+    let near = Rational::from((1, 3));
+    let direct = source
+        .all_values(&result.solution.at(&near).unwrap())
+        .unwrap();
+    let same = source.all_values_at(&result.solution, &near, 20).unwrap();
+    assert_eq!((direct.values, direct.errors), (same.values, same.errors));
+}
+
+#[test]
+fn a_function_with_a_pole_has_no_value_from_its_neighbours() {
+    // 1 / x and 1 / (x (x - 2)): (x - 2) I_1 = I_0 and x (x - 2)^2 I_2 = -(2 x - 2) I_0.
+    let (x, other) = (linear(0, [1, 0, 0]), linear(-2, [1, 0, 0]));
+    let example = Example {
+        rows: vec![
+            BTreeMap::from([
+                (2, times(&x, &times(&other, &other))),
+                (0, linear(-2, [2, 0, 0])),
+            ]),
+            BTreeMap::from([(1, other), (0, constant(-1))]),
+        ],
+        ..related(true)
+    };
+    let source = example.record();
+    assert_eq!(source.report().dependent_free, vec![1]);
+    let lanes = lanes(8, 601);
+    let values = |x: &Rational| -> Vec<Vec<Complex>> {
+        let all = [Rational::from(1), Rational::from(x - 2u32).recip()];
+        let all = all.map(|value| Complex::with_val(300, value / x));
+        vec![all.to_vec(); 8]
+    };
+    let [from, to] = [1, 3].map(Rational::from);
+    let at = point(&[from.clone(), 1.into()]);
+    let (start, _) = source.start(&at, &lanes, &values(&from), 32).unwrap();
+    let options = CollocationOptions {
+        digits: 24,
+        ..Default::default()
+    };
+    let plan = plan(&source, &start, &point(&[to, 1.into()]), &options).unwrap();
+    let result = transport(&source, &start, &plan, &RunContext::default()).unwrap();
+    let middle = Rational::from((1, 2));
+    let error = source
+        .all_values_at(&result.solution, &middle, 6)
+        .unwrap_err();
+    assert!(error.to_string().contains(NOT_ONE_VALUE), "{error}");
+}
+
+#[test]
 fn false_poles_are_avoided_on_the_way_and_refused_at_its_ends() {
     // The matrix of both functions of `related` has a pole at x = 2.
     let source = related(false).record();

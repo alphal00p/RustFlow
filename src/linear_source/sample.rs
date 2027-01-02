@@ -747,7 +747,7 @@ impl LineConnection for SystemLine<'_> {
 impl SystemLine<'_> {
     /// Points that start with the same length in the same replays, and those that need longer
     /// numbers again with each other. Each goes through the lengths that it has alone, so its
-    /// numbers are the same. What is left has no report.
+    /// numbers are the same. What is left has no report, also what starts with the longest limbs.
     fn in_shared_vectors(
         &self,
         regular: &[(usize, Values)],
@@ -759,8 +759,11 @@ impl SystemLine<'_> {
         // Values of other precision cannot share a vector.
         let mut open = BTreeMap::<(usize, usize), Vec<&(usize, Values)>>::new();
         for item in regular {
-            let key = (first_limbs(bits, guess(item.0)), out[item.0].words());
-            open.entry(key).or_default().push(item);
+            let limbs = first_limbs(bits, guess(item.0));
+            if limbs < MOST {
+                let key = (limbs, out[item.0].words());
+                open.entry(key).or_default().push(item);
+            }
         }
         while let Some(((limbs, words), mut items)) = open.pop_first() {
             items.sort_by_key(|item| item.0);
@@ -816,7 +819,11 @@ impl SystemLine<'_> {
         }
         for (point, at) in &regular {
             let point = *point;
+            // With the longest limbs one replay often cannot state its loss. A point of few lanes
+            // would try this with a whole vector; two replays below share it with others.
+            let shares = self.wide.is_some() && first_limbs(bits, guess(point)) >= MOST;
             if reports[point].pole
+                && !shares
                 && self
                     .at_once(at, bits, guess(point), &mut *out[point])
                     .is_some()
