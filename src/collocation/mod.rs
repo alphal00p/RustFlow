@@ -31,6 +31,8 @@ use std::sync::{Mutex, PoisonError};
 use symbolica::prelude::{Atom, Symbol};
 
 mod arithmetic;
+#[cfg(target_arch = "x86_64")]
+mod batch;
 mod close;
 mod grid;
 pub(crate) mod parallel;
@@ -383,6 +385,40 @@ impl SampleValues {
     /// Set an entry, by its index in the pattern. It must be finite.
     pub fn set(&mut self, entry: usize, lane: usize, value: &Complex) -> Result<()> {
         self.set_parts(entry, lane, value.real(), Some(value.imag()))
+    }
+
+    /// The words of the real part of an entry.
+    pub(crate) fn mantissa(&self, index: usize) -> &[u64] {
+        self.real.mantissa(index)
+    }
+
+    /// For tests: change one bit of a value.
+    pub(crate) fn spoil(&mut self, index: usize, word: usize, bit: u32) {
+        self.real.spoil(index, word, bit);
+    }
+
+    /// The real part of an entry.
+    pub(crate) fn real_part(&self, index: usize) -> Float {
+        self.real.float(index)
+    }
+
+    /// Set a real entry from the words of its mantissa, whose highest bit is set, by
+    /// their number from the top; without an exponent it is zero.
+    pub(crate) fn put(
+        &mut self,
+        index: usize,
+        negative: bool,
+        exponent: Option<i32>,
+        word: impl Fn(usize) -> u64,
+    ) {
+        self.written[index] = true;
+        match exponent {
+            Some(exponent) => self.real.put(index, negative, exponent, word),
+            None => self.real.clear(index),
+        }
+        if let Some(parts) = &mut self.imaginary {
+            parts.clear(index);
+        }
     }
 
     /// Set an entry to a real number, which must be finite.

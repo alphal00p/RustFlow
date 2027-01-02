@@ -97,6 +97,42 @@ impl Words {
         self.set_parts(index, negative, exponent + bits as i32);
     }
 
+    pub(super) fn is_negative(&self, index: usize) -> bool {
+        self.negative[index]
+    }
+
+    pub(super) fn mantissa(&self, index: usize) -> &[u64] {
+        &self.mantissa[index * self.words..(index + 1) * self.words]
+    }
+
+    pub(super) fn spoil(&mut self, index: usize, word: usize, bit: u32) {
+        self.mantissa[index * self.words + word] ^= 1 << bit;
+    }
+
+    /// Store `+- 0.m * 2^exponent`, with the words of `m` by their number from the top.
+    pub(super) fn put(
+        &mut self,
+        index: usize,
+        negative: bool,
+        exponent: i32,
+        word: impl Fn(usize) -> u64,
+    ) {
+        let target = &mut self.mantissa[index * self.words..(index + 1) * self.words];
+        for (from_top, target) in target.iter_mut().rev().enumerate() {
+            *target = word(from_top);
+        }
+        debug_assert!(target.last().is_some_and(|top| top >> 63 == 1));
+        self.set_parts(index, negative, exponent);
+    }
+
+    /// Store the number `from[other]`, of the same number of words.
+    pub(super) fn copy(&mut self, index: usize, from: &Self, other: usize) {
+        let words = self.words;
+        self.mantissa[index * words..(index + 1) * words]
+            .copy_from_slice(&from.mantissa[other * words..(other + 1) * words]);
+        self.set_parts(index, from.negative[other], from.exponent[other]);
+    }
+
     pub(super) fn clear(&mut self, index: usize) {
         self.exponent[index] = ZERO;
         self.negative[index] = false;

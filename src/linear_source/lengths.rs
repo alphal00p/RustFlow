@@ -7,9 +7,15 @@ use super::program::{Layout, Program};
 use super::record::{PRIMES, Residue};
 use super::replay::{PIVOT_ITEMS, Replay, Sink, Space};
 use super::{Random, mix};
+#[cfg(target_arch = "x86_64")]
+use super::{carried, residues};
+use crate::collocation::SampleValues;
 use rug::{Assign, Float, Rational};
 use std::sync::{Mutex, OnceLock};
-use symbolica::domains::{Ring, finite_field::Zp64};
+use symbolica::domains::{
+    Ring,
+    finite_field::{FiniteFieldCore, Zp64},
+};
 
 /// Numbers of limbs with an arithmetic of their own. Longer replays use ordinary
 /// numbers.
@@ -68,6 +74,17 @@ pub(super) struct Plan<'a> {
     numbers: usize,
     /// Without special instructions, for tests.
     pub portable: bool,
+    /// For tests: a fault in the next replays that carry their loss.
+    #[cfg(target_arch = "x86_64")]
+    pub fault: Mutex<Option<carried::Fault>>,
+    /// For the replays that carry their loss, if the processor can run them.
+    #[cfg(target_arch = "x86_64")]
+    streams: OnceLock<Option<carried::Streams>>,
+    #[cfg(target_arch = "x86_64")]
+    carrying: [OnceLock<Box<dyn Carrying>>; MOST - FEWEST + 1],
+    #[cfg(target_arch = "x86_64")]
+    rounded: [OnceLock<Rounded>; MOST - FEWEST + 1],
+    first: Vec<usize>,
     /// By the number of limbs, also for the disturbed replays: every length keeps
     /// its own fixed rows.
     lengths: [[OnceLock<Box<dyn Length>>; MOST - FEWEST + 1]; 2],
@@ -169,8 +186,23 @@ impl<'a> Plan<'a> {
             lanes,
             numbers,
             portable: false,
+            #[cfg(target_arch = "x86_64")]
+            fault: Mutex::default(),
+            #[cfg(target_arch = "x86_64")]
+            streams: OnceLock::new(),
+            #[cfg(target_arch = "x86_64")]
+            carrying: Default::default(),
+            #[cfg(target_arch = "x86_64")]
+            rounded: Default::default(),
+            first: first_entries(program),
             lengths: Default::default(),
         }
+    }
+
+    /// The fixed values for replays with this number of limbs.
+    #[cfg(target_arch = "x86_64")]
+    fn fixed_rounded(&self, limbs: usize) -> &Rounded {
+        self.rounded[limbs - FEWEST].get_or_init(|| rounded(&self.fixed, limbs))
     }
 
     /// Number of entries of all targets.
@@ -253,6 +285,58 @@ impl<'a> Plan<'a> {
             table.pivots = pivots;
         }
         tables
+    }
+
+    /// One replay of all lanes at one point that carries its own loss, with `limbs`
+    /// limbs. The values go to `out`; the result is the largest loss of an entry with
+    /// its lane.
+    /// `None` if they are not to be used.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn carried(
+        &self,
+        limbs: usize,
+        values: &Rounded,
+        zero: &[bool],
+        out: &mut SampleValues,
+    ) -> Option<(u32, usize)> {
+        if self.portable || self.lanes % LANES != 0 {
+            return None;
+        }
+        let streams = self
+            .streams
+            .get_or_init(|| carried::Streams::new(self.program))
+            .as_ref()?;
+        let carrying = self.carrying[limbs - FEWEST].get_or_init(|| match limbs {
+            3 => Box::new(WithLoss::<3, 4, 5>::default()),
+            4 => Box::new(WithLoss::<4, 5, 6>::default()),
+            5 => Box::new(WithLoss::<5, 6, 7>::default()),
+            6 => Box::new(WithLoss::<6, 7, 8>::default()),
+            7 => Box::new(WithLoss::<7, 8, 9>::default()),
+            8 => Box::new(WithLoss::<8, 9, 10>::default()),
+            9 => Box::new(WithLoss::<9, 10, 11>::default()),
+            10 => Box::new(WithLoss::<10, 11, 12>::default()),
+            11 => Box::new(WithLoss::<11, 12, 13>::default()),
+            _ => Box::new(WithLoss::<12, 13, 14>::default()),
+        });
+        let mut worst = (0, 0);
+        for group in 0..self.lanes / LANES {
+            let losses = carrying.replay(self, streams, group, values, zero, out)?;
+            for (loss, lane) in losses.into_iter().zip(LANES * group..) {
+                worst = worst.max((loss, lane));
+            }
+        }
+        Some(worst)
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    pub(super) fn carried(
+        &self,
+        _: usize,
+        _: &Rounded,
+        _: &[bool],
+        _: &mut SampleValues,
+    ) -> Option<(u32, usize)> {
+        None
     }
 
     /// The same at one point.
@@ -362,6 +446,64 @@ impl<'a> Plan<'a> {
         Some(exact)
     }
 
+    /// What is exactly true in every lane at one point, for all lanes at once if the
+    /// processor can do it and no pivot vanishes. See [`Self::exact`].
+    pub(super) fn exact_lanes(&self, values: &Values) -> Vec<Option<Exact>> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(zero) = self.vanishing(values) {
+            let entries = self.entries();
+            return (0..self.lanes)
+                .map(|lane| {
+                    let (group, bit) = (lane / LANES, lane % LANES);
+                    let zero = &zero[group * entries..][..entries];
+                    Some(Exact {
+                        zero_pivot: None,
+                        zero: zero.iter().map(|zero| zero >> bit & 1 == 1).collect(),
+                        complete: true,
+                    })
+                })
+                .collect();
+        }
+        (0..self.lanes)
+            .map(|lane| self.exact(lane, values, None))
+            .collect()
+    }
+
+    /// For every eight lanes and every entry the lanes in which it is zero. `None`
+    /// also if a pivot vanishes or a prime divides a denominator.
+    #[cfg(target_arch = "x86_64")]
+    fn vanishing(&self, values: &Values) -> Option<Vec<u8>> {
+        if self.portable {
+            return None;
+        }
+        let streams = self
+            .streams
+            .get_or_init(|| carried::Streams::new(self.program))
+            .as_ref()?;
+        let entries = self.entries();
+        let mut zero = vec![u8::MAX; self.lanes.div_ceil(LANES) * entries];
+        for below in residues::BELOW {
+            let field = Zp64::new((1 << 50) - below);
+            let lanes = (0..self.lanes)
+                .map(|lane| self.residues(&field, lane, values))
+                .collect::<Option<Vec<_>>>()?;
+            for (group, zero) in zero.chunks_mut(entries.max(1)).enumerate() {
+                // The rest of a vector repeats the last lane.
+                let lane = |l: usize| &lanes[(LANES * group + l).min(self.lanes - 1)];
+                let number = |number: usize| {
+                    Lanes(std::array::from_fn(|l| {
+                        field.from_element(&lane(l)[number])
+                    }))
+                };
+                let numbers: Vec<Lanes> = (0..self.numbers).map(number).collect();
+                if residues::vanishing(streams, below, &numbers, &self.first, zero) != 0 {
+                    return None;
+                }
+            }
+        }
+        Some(zero)
+    }
+
     /// The numbers of one lane modulo the prime.
     fn residues(&self, field: &Zp64, lane: usize, values: &Values) -> Option<Vec<Residue>> {
         let mut numbers = vec![field.zero(); self.numbers];
@@ -429,6 +571,30 @@ fn write<const K: usize, T>(
             Number::same(&float(&first[0]))
         };
     }
+}
+
+/// Whether the numbers are the values, up to the last bits.
+#[cfg(target_arch = "x86_64")]
+fn are_right<const K: usize>(
+    numbers: &[Number<K>],
+    values: &Rounded,
+    place: impl Fn(usize) -> (usize, usize),
+) -> bool {
+    let bits = LIMB_BITS * K as u32;
+    values.iter().all(|(number, values)| {
+        let number = &numbers[*number as usize];
+        // One value for all lanes is written once and copied.
+        (0..LANES).all(|l| {
+            let value = &values[place(l).1.min(values.len() - 1)];
+            let mut stored = Float::with_val(bits + 12, join(&number.limbs, l));
+            stored <<= number.exponent[l].max(-(1 << 29)) - bits as i32;
+            if value.is_zero() {
+                stored.is_zero()
+            } else {
+                agreement(&stored, value) >= bits - 3
+            }
+        })
+    })
 }
 
 /// Finished targets as ordinary numbers.
@@ -526,5 +692,118 @@ impl<const K: usize, const N: usize> Length for WithLimbs<K, N> {
             }
         }
         self.pool.lock().expect("no replay panics").push(workspace);
+    }
+}
+
+/// Replays with one number of limbs that carry their loss.
+#[cfg(target_arch = "x86_64")]
+trait Carrying: Send + Sync {
+    /// Replay the lanes `8 group ..`; see [`Plan::carried`].
+    fn replay(
+        &self,
+        plan: &Plan,
+        streams: &carried::Streams,
+        group: usize,
+        values: &Rounded,
+        zero: &[bool],
+        out: &mut SampleValues,
+    ) -> Option<[u32; LANES]>;
+}
+
+/// As [`Workspace`], with what the fixed rows say about themselves.
+#[cfg(target_arch = "x86_64")]
+struct CarryingWorkspace<const K: usize, const S: usize, const T: usize> {
+    group: usize,
+    numbers: Vec<Number<K>>,
+    space: carried::Space<K, S, T>,
+    fixed: carried::Carried,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Default)]
+struct WithLoss<const K: usize, const S: usize, const T: usize> {
+    pool: Mutex<Vec<CarryingWorkspace<K, S, T>>>,
+}
+
+/// Pivots may move by this part of themselves at most, or the first order says too
+/// little about the loss.
+#[cfg(target_arch = "x86_64")]
+const LOOSE: f64 = 1.0 / (1 << 24) as f64;
+
+#[cfg(target_arch = "x86_64")]
+impl<const K: usize, const S: usize, const T: usize> Carrying for WithLoss<K, S, T> {
+    fn replay(
+        &self,
+        plan: &Plan,
+        streams: &carried::Streams,
+        group: usize,
+        values: &Rounded,
+        zero: &[bool],
+        out: &mut SampleValues,
+    ) -> Option<[u32; LANES]> {
+        let mut pool = self.pool.lock().expect("no replay panics");
+        let mine = pool.iter().position(|work| work.group == group);
+        let workspace = mine.map(|index| pool.swap_remove(index));
+        drop(pool);
+        let fault = *plan.fault.lock().expect("no replay panics");
+        let place = |l: usize| (0, LANES * group + l);
+        let seeds = |fixed: bool| {
+            Lanes(std::array::from_fn(|l| {
+                plan.seed(K, place(l).1, (!fixed).then_some((values, 0)))
+            }))
+        };
+        let mut entries = carried::Entries {
+            first: &plan.first,
+            lanes: (LANES * group, plan.lanes),
+            zero,
+            out,
+            fault,
+            loss: Some([0; LANES]),
+        };
+        let mut workspace = workspace.unwrap_or_else(|| {
+            let mut numbers = vec![Number::zero(); plan.numbers];
+            write(&mut numbers, &[&plan.fixed], place);
+            let mut space = carried::Space::new(streams.layout.size);
+            let fixed = carried::run::<K, S, T, true>(
+                streams,
+                true,
+                &numbers,
+                &mut space,
+                seeds(true),
+                None,
+                &mut entries,
+            );
+            CarryingWorkspace {
+                group,
+                numbers,
+                space,
+                fixed,
+            }
+        });
+        write(&mut workspace.numbers, &[values], place);
+        if let Some((carried::Place::Number(number), fault)) = fault.map(|x| (x.place, x)) {
+            workspace.numbers[number].limbs[fault.limb].0[fault.lane] ^= 1 << fault.bit;
+        }
+        // The checksum takes the numbers as they are.
+        let right = are_right(&workspace.numbers, values, place)
+            && are_right(&workspace.numbers, plan.fixed_rounded(K), place);
+        let carried = carried::run::<K, S, T, true>(
+            streams,
+            false,
+            &workspace.numbers,
+            &mut workspace.space,
+            seeds(false),
+            fault,
+            &mut entries,
+        );
+        let carried = carried.with(&workspace.fixed);
+        let loss = entries.loss;
+        self.pool.lock().expect("no replay panics").push(workspace);
+        let unit = 2_f64.powi(-(bits_of(K) as i32));
+        let good = right
+            && carried.wrong == 0
+            && carried.lost.iter().all(|&lost| lost <= bits_of(K - 1))
+            && carried.loose.iter().all(|&loose| loose * unit <= LOOSE);
+        loss.filter(|_| good)
     }
 }

@@ -1,5 +1,7 @@
 //! The transport over the cells of a plan, its error estimate and its solution.
 use super::arithmetic::{Words, dispatch, words_for};
+#[cfg(target_arch = "x86_64")]
+use super::batch::{self, Batch};
 use super::close::{Close, Place};
 use super::grid::{Cell, DefectShape, Gaps, Grid, defect_shape};
 use super::planner::{
@@ -8,6 +10,8 @@ use super::planner::{
 };
 use super::regular::Solutions;
 use super::repeats::{ErrorGrowth, REPEAT_CHECKS, Repeat, ValueTest, compare, more_points};
+#[cfg(target_arch = "x86_64")]
+use super::solver::solve_together;
 use super::solver::{
     Carried, Check, Jump, LARGEST_OPEN, Layout, Origin, PROBE_FACTOR, PROBE_SEED, PROBES, Probes,
     Problem, Solution, Work, first_probes, ratio, solve, weight, worse,
@@ -2062,9 +2066,8 @@ impl Run<'_> {
             None => 1.0,
         };
         let lanes = self.plan.lanes.values.len();
-        parallel::map(self.plan.options.threads, lanes, |lane| {
-            self.context.cancellation.check()?;
-            let problem = Problem {
+        let problems = (0..lanes)
+            .map(|lane| Problem {
                 layout: &self.layout,
                 grid: &grid,
                 samples: &samples,
@@ -2090,8 +2093,26 @@ impl Run<'_> {
                 growth_tested: self.growth_tested,
                 long: self.long,
                 context: self.context,
-            };
-            dispatch!(self.words, solve(&problem))
+            })
+            .collect::<Vec<_>>();
+        // The long way and the test of the growth of errors go lane by lane.
+        #[cfg(target_arch = "x86_64")]
+        let together = |problem: &Problem<'_>| {
+            !problem.long && !(problem.growth_tested && problem.jumps.is_empty())
+        };
+        #[cfg(target_arch = "x86_64")]
+        if let Some(batch) = Batch::detect().filter(|_| together(&problems[0])) {
+            // On one thread: it is faster than the lanes on eight, and the numbers do not
+            // depend on the threads.
+            let mut solutions = Vec::with_capacity(lanes);
+            for problems in problems.chunks(batch::LANES) {
+                solutions.extend(dispatch!(self.words, solve_together(problems, batch))?);
+            }
+            return Ok(solutions);
+        }
+        parallel::map(self.plan.options.threads, lanes, |lane| {
+            self.context.cancellation.check()?;
+            dispatch!(self.words, solve(&problems[lane]))
         })
         .into_iter()
         .collect()

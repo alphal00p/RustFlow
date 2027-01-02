@@ -88,11 +88,11 @@ pub(crate) struct Target {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Layout {
     /// The fixed rows that the targets need, in the order of the work.
-    fixed: Vec<u32>,
+    pub fixed: Vec<u32>,
     /// The other rows and the targets.
-    schedule: Vec<u32>,
+    pub schedule: Vec<u32>,
     /// Place of every pivot row in the store.
-    at: Vec<u32>,
+    pub at: Vec<u32>,
     /// Items of the store.
     pub size: usize,
 }

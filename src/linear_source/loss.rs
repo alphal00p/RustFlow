@@ -48,15 +48,20 @@
 use super::lengths::{Exact, MOST, Plan, Table, Values, agreement, bits_of, limbs_for, rounded};
 use super::limbs::LIMB_BITS;
 use super::replay::DISTURBANCE;
+use crate::collocation::SampleValues;
 use rug::Float;
 use std::collections::HashMap;
 
 /// Leading bits that have to agree before a difference tells the loss.
-const CONCLUSIVE: u32 = 32;
+pub(super) const CONCLUSIVE: u32 = 32;
 /// Leading bits in which every pivot has to agree.
 const FIRM: u32 = 8;
 /// Bits kept beyond the loss, for a random number that is small by accident.
-const MARGIN: u32 = 20;
+pub(super) const MARGIN: u32 = 20;
+/// Bits that a replay which carries its loss must have beyond the wanted ones and that
+/// loss, after the length was rounded up to whole limbs; otherwise it gets one limb
+/// more. The carried loss of a single entry was up to 17 bits too small in 31 million.
+pub(super) const IN_HAND: u32 = 24;
 /// Bits by which the loss may exceed the guess before the disturbed replay is
 /// repeated with longer numbers.
 const SPARE: u32 = 8;
@@ -155,6 +160,32 @@ impl Zeros<'_> {
 }
 
 impl Plan<'_> {
+    /// The entries at one point in one replay that carries its own loss, straight into
+    /// a sample; returns the limbs and the largest loss with its lane. `None` if this needs the other way:
+    /// no such processor or lanes, a checksum that is wrong, a pivot that vanishes or
+    /// nearly does, or an entry that is not known.
+    pub(super) fn settle_at_once(
+        &self,
+        at: &Values,
+        zero: &[bool],
+        bits: u32,
+        guess: u32,
+        out: &mut SampleValues,
+    ) -> Option<(usize, (u32, usize))> {
+        let mut limbs = limbs_for(bits + guess + MARGIN);
+        loop {
+            if limbs > MOST {
+                return None;
+            }
+            let loss = self.carried(limbs, &rounded(at, limbs), zero, out)?;
+            let needed = limbs_for(bits + loss.0 + IN_HAND);
+            if needed <= limbs {
+                return Some((limbs, loss));
+            }
+            limbs = needed;
+        }
+    }
+
     /// The entries at one point, good to `bits` bits relative to each of them.
     /// `zero` marks those that are known to vanish. `first` are the two replays,
     /// the value and the disturbed one, if they were made with others.
