@@ -324,6 +324,9 @@ What is noticed, and what is not:
 * Start values with errors that the equations enlarge very much can miss the digits for the same reason: the errors
   contain solutions that are singular at places where the true one is regular. In one system start values that were
   moved by `1e-28` were refused at 26 digits and gave 19.
+* If the digits are missed and more bits do not help, stop at real points nearer to the threshold on both sides:
+  `transport` to the first, `cross` to the second, `transport` from there. In one system `own` stayed at
+  `5e-15` with 115 points on the whole way; with the crossing on the middle half of it 81 points gave `1e-33`.
 * `least_digits` lets a result through that misses the target, with `target_met: false` and its errors.
 * Errors are estimates from two solutions with different numbers of points. The samples of the second one are
   made worse on purpose, by what they state as lost and four bits more. With `other_places` they are also taken at other
