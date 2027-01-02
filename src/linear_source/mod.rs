@@ -79,11 +79,14 @@ mod replay;
 #[cfg(target_arch = "x86_64")]
 mod residues;
 mod sample;
+mod surfaces;
+mod witness;
 #[cfg(test)]
 mod tests;
 
 pub use relations::{AllValues, StartReport};
 pub use sample::{LaneRow, Word};
+pub use surfaces::{REGULAR, RegularAt, SingularSurfaces, SurfaceOptions, SurfaceReport};
 
 /// Version of the meaning of the numbers, part of every identity.
 const METHOD: &str = "rustflow.linear-source.v2";
@@ -117,9 +120,9 @@ pub struct LinearSystem {
     pub free: Vec<u32>,
     /// Their derivatives.
     pub derivatives: DerivativeRows,
-    /// The singular surfaces of the functions. Give all of them: this source does not
-    /// know the zeros of its denominators, so a transport cannot notice one that is
-    /// missing here if it lies in a gap between two of its points.
+    /// Known singular surfaces of the functions. A transport cannot notice one that is
+    /// missing here if it lies in a gap between two of its points, unless
+    /// [`SystemSource::singular_surfaces`] has found them all.
     pub walls: Vec<Wall>,
 }
 
@@ -190,6 +193,10 @@ pub struct SystemSource {
     parameter: Symbol,
     pattern: crate::collocation::BlockPattern,
     stored: Stored,
+    /// See [`Self::with_surfaces`].
+    surfaces: Option<std::sync::Arc<SingularSurfaces>>,
+    /// Zeros of the surfaces without a formula on the lines so far.
+    found_on: surfaces::FoundOn,
 }
 
 /// Everything of a source that is written to files.
@@ -405,6 +412,8 @@ impl SystemSource {
             variables,
             parameter,
             stored,
+            surfaces: None,
+            found_on: Default::default(),
         })
     }
 
@@ -508,7 +517,8 @@ impl SystemSource {
         if blake3::hash(payload).as_bytes() != digest {
             return Err(refuse("the digest does not match the content"));
         }
-        let (stored, length) = decode(payload).map_err(|error| refuse(&error.to_string()))?;
+        let (stored, length): (Stored, usize) =
+            decode(payload).map_err(|error| refuse(&error.to_string()))?;
         if length != payload.len() {
             return Err(refuse("bytes after the end"));
         }
@@ -650,7 +660,9 @@ fn derivatives(
 
 /// Decode a source, with a limit on the memory that lengths in the bytes can ask for: at
 /// least 64 times their number, which is more than any stored number needs.
-fn decode(bytes: &[u8]) -> std::result::Result<(Stored, usize), bincode::error::DecodeError> {
+fn decode<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> std::result::Result<(T, usize), bincode::error::DecodeError> {
     const fn power(bits: u32) -> usize {
         if bits < usize::BITS {
             1 << bits

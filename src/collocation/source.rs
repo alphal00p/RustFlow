@@ -565,7 +565,7 @@ impl<'a> RationalLine<'a> {
 }
 
 /// Coefficients of ascending powers of the parameter of a line.
-type OnLine = Vec<(Rational, Rational)>;
+pub(crate) type OnLine = Vec<(Rational, Rational)>;
 
 /// `polynomial (from + step x)`.
 fn times_coordinate(polynomial: &OnLine, [from, step]: &[(Rational, Rational); 2]) -> OnLine {
@@ -587,7 +587,7 @@ const ZERO_BITS: u32 = 1100;
 /// The zeros of the denominators on a line, each as often as the order of the pole there.
 /// A denominator is a product of polynomials with powers; polynomials that vanish on the
 /// whole line have no zeros. `None` if those of one polynomial are not resolved.
-fn zeros(
+pub(crate) fn zeros(
     denominators: impl IntoIterator<Item = Vec<(OnLine, usize)>>,
 ) -> Option<Vec<(Rational, Rational)>> {
     let number = |value: Rational| {

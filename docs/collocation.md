@@ -310,9 +310,9 @@ for, or the options allow too few points or cells.
 
   | `close_poles` | Source | `target_met` |
   |---|---|---|
-  | `Tested` | `ExplicitSource`; all zeros of the denominators are known | as the errors say |
+  | `Tested` | `ExplicitSource`, and an unreduced linear system with its [singular surfaces](linear-system-source.md#singular-surfaces); all zeros of the denominators are known | as the errors say |
   | `Resolved` | samples of an `ExplicitSource` stored with `TabulatedSource::record`: no zero is closer to the way than the stored points to each other | as the errors say |
-  | `NotTested` | functions, other stored samples, an unreduced linear system: `denominator_zeros` in the report is `None`, and nothing was tested | false |
+  | `NotTested` | functions, other stored samples, an unreduced linear system without its singular surfaces: `denominator_zeros` in the report is `None`, and nothing was tested | false |
   | `Stated` | the same, but the option `nothing_nearer` states that there is no singular point nearer to the way than a given distance | as the errors say, if the statement is true; nobody has tested it |
   | `ZerosNotFound` | `ExplicitSource`, but the search for the zeros failed | false |
 
@@ -387,7 +387,8 @@ denominator shows, if its numerator vanishes at all places of the test.
 
 Farther zeros that can limit the rate of the cell are tested too, for the errors only: one
 sample where the defect is largest, a second one for a pair of conjugate zeros, whose
-parts can cancel at one place, and the integral of the shape through them. A zero at
+parts can cancel at one place, and the integral of the shape through them. Zeros share a sample where
+the defect of each is at least half as large as at its best place. A zero at
 the distance `1e-12` of an end or less counts as a pole there. A pole just outside the way,
 next to its start or its end, changes the solution up to the first point by the logarithm of
 the distances, and the errors contain this.

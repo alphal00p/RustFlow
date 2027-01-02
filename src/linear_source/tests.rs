@@ -1,5 +1,7 @@
 //! Systems whose solution is known from an exact elimination that shares nothing
 //! with the module, and planted faults.
+mod surfaces;
+
 use super::*;
 use crate::RunContext;
 use crate::collocation::{

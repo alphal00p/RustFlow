@@ -194,12 +194,13 @@ supports persistent transport caches across processes.
   by one polynomial on the whole way, from samples of its matrix at some tens of points; poles
   of the matrix that the solution does not have may lie on the way. A place next to the way
   that the points cannot resolve is refused if the source knows the zeros of its denominators.
-  Functions, samples stored without them and `linear_source` do not know them: there these
-  refusals do not protect, and no target counts as met by itself.
+  Functions, samples stored without them and `linear_source` without its singular surfaces do
+  not know them: there these refusals do not protect, and no target counts as met by itself.
 - [`linear_source`](docs/linear-system-source.md) gives these samples straight from an unreduced
   sparse linear system, for example the integration-by-parts identities of a family with the
   derivatives of its masters: one elimination is recorded modulo a prime and repeated
-  with real numbers at every point, for several values of epsilon side by side.
+  with real numbers at every point, for several values of epsilon side by side. The surfaces
+  on which its solutions are singular are found once, exactly, for all ways.
 - [`guards`](docs/run-guards.md) are parts for programs that run a flow in steps: a state file
   bound to settings, inputs and program, a test of start values in their own equations, and
   turns around a singular end point that one more turn has to confirm.

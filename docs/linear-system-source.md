@@ -32,6 +32,11 @@ source.report();                        // rows, products, entries, relations
 std::fs::write(path, source.to_bytes()?)?;
 let source = SystemSource::from_bytes(&std::fs::read(path)?)?;
 
+// Once for all lines: where the solutions are singular, see "Singular surfaces".
+let surfaces = source.singular_surfaces(&SurfaceOptions::default(), &context)?;
+std::fs::write(path_of_surfaces, surfaces.to_bytes()?)?;
+let source = source.with_surfaces(surfaces)?;       // or SingularSurfaces::from_bytes
+
 // The matrix on one line, as the transport asks for it.
 let on_line = source.on_line(&line, &lanes)?;
 let mut values = SampleValues::new(on_line.pattern().entries().len(), lanes.values.len(), 220)?;
@@ -40,7 +45,8 @@ let report = on_line.sample(&x, 160, &mut values)?;
 // A transport: `y[lane][k]` is the value of the unknown `free[k]`, good to 32 digits.
 let (start, tested) = source.start(&from, &lanes, &y, 32)?;
 if tested.stated_too_much() { /* the relations leave tested.digits digits */ }
-// `options.nothing_nearer` states that no singular point is next to the way, see "Limits".
+// Without the surfaces, `options.nothing_nearer` has to state that no singular point is next
+// to the way, see "Limits".
 let plan = plan(&source, &start, &to, &options)?;
 let end = transport(&source, &start, &plan, &context)?;
 let all = source.all_values(&end.boundary)?;    // all.values[lane][k], all.errors[lane][k]
@@ -297,7 +303,7 @@ tells the reason.
 | `StartValues` | The equations enlarge the errors of the start values. More points do not help. | Start values with `start_digits` digits; `required_start_digits` finds this number beforehand with a few samples. Or use the stated errors as estimates, after "What to read before a stated error is used" in `collocation.md`. |
 | `Samples` | Rounding, or errors of the samples. The transport has already repeated itself with longer numbers, which this source follows. | More `guard_digits`. |
 | `Points` | The errors still fell when the points ran out. | More `max_points` or `max_cells`; another way, if a singular point is near. |
-| `ClosePoles` | The errors are below the target, but this source does not know the zeros of its denominators, and nothing was tested between the points. | If you know that no singular point is nearer to the way than some distance, except on the walls, state it with `CollocationOptions::nothing_nearer`, see "Limits". |
+| `ClosePoles` | The errors are below the target, but this source was not given its singular surfaces, and nothing was tested between the points. | `singular_surfaces` and `with_surfaces`, see "Singular surfaces". Or, if you know that no singular point is nearer to the way than some distance, except on the walls, state it with `CollocationOptions::nothing_nearer`, see "Limits". |
 | `UntestedGrowth` | Only with `nothing_nearer`. Errors fall, or fall and grow again, by more than binary64 numbers show, in a cell or below the rounding of others. The stated errors can be wrong by any factor and must not be used. | More `max_cells`. If this does not help, an error falls below the rounding of others: another way. More digits do not help. |
 
 `Shortfall::Unsettled` comes only with the option `repeat`, if a value changes with more
@@ -327,6 +333,73 @@ second case only.
 A pole of the matrix at the start or at the end of the way is refused as well, also a
 false one: end at another point. Between them poles are avoided.
 
+## Singular surfaces
+
+The entries of the matrix are rational functions of the variables. Their denominators vanish on
+surfaces that belong to the equations, not to a line. On most of them, the false ones, all
+solutions are regular. `SystemSource::singular_surfaces` finds the others, **once for a system**;
+`with_surfaces` gives them to the source, and a transport then only needs the zeros of a few
+polynomials on its line:
+
+* `close_poles` is `Tested`, the growth of errors is tested between the points, and `target_met` says
+  what the errors say. No statement `nothing_nearer` is needed.
+* A way across a surface is refused by the test of its zero. The surfaces are no walls: for a wall near the
+  way the planner takes more points from the start, and values that do not feel the surface do not need
+  them. Give those that they feel as `walls` of the system.
+* False poles cost nothing: a transport does not divide its cells because of them.
+
+The search works modulo primes of 62 and 61 bits, so the size of a residue plays no part:
+
+1. On a random line the common denominator of all entries follows from the values at somewhat more
+   than twice its degree many points, and is factored.
+2. At every irreducible factor the matrix is expanded in the extension of the field by that
+   factor, and the equations are solved by powers of the distance. The surface is false if there
+   are as many solutions without negative powers and logarithms as functions.
+3. For a factor with a singular solution the entry of the lowest degree with this pole
+   is reconstructed over the rational numbers, by Symbolica, and its denominator contains the surface.
+   If the degree, numerator and denominator together, is above `SurfaceOptions::max_formula`, the
+   surface gets no formula: only the entry and its degrees on a line are kept.
+4. Steps 1 and 2 are repeated on another line, in another direction, with another value of the
+   parameter and the other prime. The factors with singular solutions have to be those of the surfaces,
+   no more and no less. The entries of step 3 need the same degrees.
+
+On a line, surfaces with a formula are polynomials with rational numbers. For the others the
+source takes the kept entry at as many points as its degrees `n + d` need, and a few more as a
+test, for one value of the parameter and with at least 500 bits. Only one
+quotient of polynomials with these degrees has these values, so its denominator is known, and with it every zero,
+also those of a pair of poles that is too weak for the samples of the transport to show.
+The degrees on this line, and how many zeros are different, follow modulo a prime. So a pair of zeros
+that its numbers do not tell from a double zero is noticed too. Values that do not fit, two zeros
+that stay too close to each other, or a zero that cancels on this line and not on others with the same
+direction, are an error: the zeros count as not found, `close_poles` is `ZerosNotFound`, and no
+target is met. This takes `n + d + 5` samples of one entry for each line, and about as many modulo
+the prime. Most of its false poles are
+sorted out by a second entry that has the same singular surfaces and others of the false ones. A zero on
+the way itself that stays is tested with two samples of the whole matrix next to it: if its residue `R` and the
+next term `B` obey `R^2 = R` and `R B (1 - R) = 0`, to 160 bits, all solutions are regular there. The
+others are treated like singular ones. A larger `max_formula` moves the work to the search, which is done once.
+
+The search of a large system can take half an hour. With `SurfaceOptions::progress` every decision of step 2
+goes to a file as soon as it is made, and a search that was interrupted goes on from there.
+
+What is refused, and what is not seen:
+
+* Surfaces that move with the lane parameter are refused.
+* A regular solution that starts with a higher power than the fourth is not looked for, and functions
+  are scaled by three powers at most to make a pole simple. Such a surface counts as singular, which can
+  cost samples or a refusal but hides nothing.
+* A decision of degree `d` is wrong by accident with a probability of about `d / 2^61`.
+* False poles at the **ends** of a way are still refused, and errors of the start values can excite solutions
+  only as far as the equations have them: at a false surface none of them is singular.
+* A surface where only other solutions are singular, and the transported values are not, such as a
+  threshold on another sheet, stops a way that crosses it. `SingularSurfaces::state_regular` lets it
+  through, with a reason **and a number**: the measured difference between values transported across it
+  and values from a way around it or from a start on the other side. Without the number it is refused.
+  Both stay in the file, and nobody repeats the measurement. Only a surface with a formula can be
+  named. If the statement is wrong on the way
+  itself, the transport does not converge.
+* The surfaces belong to the equations **and** the functions; `with_surfaces` refuses others.
+
 ## Files
 
 `to_bytes` writes everything that a sample needs, with a digest of the content.
@@ -340,8 +413,8 @@ the choices of the record: two records of one system describe the same functions
 * Points must be real. A line through complex points is refused as unsupported.
 * The denominators of the derivatives must be coefficients of the system. A zero
   of one, or of a pivot, is reported as a pole of the sample.
-* **Without known walls a transport is not protected between two samples.** The source
-  does not know the zeros of its denominators (`CollocationReport::close_poles` is
+* **Without its [singular surfaces](#singular-surfaces) a transport is not protected between two samples.** The source
+  does not know the zeros of its denominators then (`CollocationReport::close_poles` is
   `NotTested`, in words "close pairs of poles not tested", and `denominator_zeros` is
   `None`), and `target_met` is false. The option `nothing_nearer` states that no singular
   point is nearer to the way than a distance, in units of its length, except on the walls.
@@ -352,10 +425,10 @@ the choices of the record: two records of one system describe the same functions
   of thumb, a pair of poles
   `c d / ((x - a)^2 + d^2)` multiplies the solution by `exp(pi c)` and leaves a trace of
   the order `N^2 c d` among `N` points: at 24 digits and 75 points one with `c d` below
-  about `3e-28` passes. Give every singular surface that you know, also those that
+  about `3e-28` passes. Use `singular_surfaces`, or give every singular surface that you know, also those that
   you believe to be far from the way. If you know none, compare with a transport on
   another way.
-* **Without `nothing_nearer` the growth of the equations between the points is not tested**, for
+* **Without surfaces and `nothing_nearer` the growth of the equations between the points is not tested**, for
   the same reason: `CollocationReport::error_growth` is `NotTested`. The stated error belongs to the written
   value, provided the points resolve the true solution. If the given start values belong to a
   smooth solution and the true ones, within their errors, do not, the stated errors can be too

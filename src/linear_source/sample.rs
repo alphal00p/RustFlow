@@ -4,10 +4,12 @@ use super::lengths::{MOST, Plan, Rounded, Values, agreement, bits_of, limbs_for,
 use super::limbs::{LANES, LIMB_BITS};
 use super::loss::{IN_HAND, Lengths, MARGIN, Unknown, first_limbs, needed, worst};
 use super::program::{Program, Target};
+use super::surfaces::SurfaceOnLine;
+use super::witness::point;
 use super::{Random, SystemSource};
 use crate::collocation::{
     BlockPattern, ConnectionSource, ExactPoint, LaneSet, Line, LineConnection, SampleReport,
-    SampleValues, Wall, at_point, parallel,
+    SampleValues, Wall, at_point, denominator_zeros, parallel,
 };
 use crate::{Error, Result, RunContext};
 use rug::{Float, Rational};
@@ -58,6 +60,10 @@ pub(super) struct SystemLine<'a> {
     pub(super) zero: Vec<bool>,
     /// Why there are no samples: a pivot vanishes at every point in some lane.
     special: Option<String>,
+    /// The line, for the singular surfaces.
+    way: (Vec<Rational>, Vec<Rational>),
+    /// The singular surfaces with a formula on the line, if the source knows them.
+    surfaces: Option<Vec<SurfaceOnLine>>,
     /// The losses from which the lengths are guessed.
     guess: OnceLock<std::result::Result<Guess, String>>,
 }
@@ -320,15 +326,42 @@ impl SystemSource {
     pub(super) fn line<'a>(&'a self, line: &Line, lanes: &LaneSet) -> Result<SystemLine<'a>> {
         self.check_lanes(lanes)?;
         let (from, step) = self.way(line)?;
+        let mut line = self.line_of(&self.stored.program, &from, &step, &step, lanes)?;
+        if let Some(surfaces) = &self.surfaces {
+            line.surfaces = Some(surfaces.on_line(&from, &step)?);
+        }
+        self.control_on_way(&from, &step, &self.somewhere(), &lanes.values[0])?;
+        Ok(line)
+    }
+
+    /// A random point of a line. Exact statements there hold on the whole line.
+    fn somewhere(&self) -> Rational {
+        let random = Random::new(self.stored.seed);
+        Rational::from((random.integer(&[5]) >> 2 | 1, 1_u64 << 62))
+    }
+
+    /// The line `from + x step` with the targets of `program`, and derivatives in some
+    /// `direction`.
+    pub(super) fn line_of<'a>(
+        &'a self,
+        program: &'a Program,
+        from: &[Rational],
+        step: &[Rational],
+        direction: &[Rational],
+        lanes: &LaneSet,
+    ) -> Result<SystemLine<'a>> {
         let stored = &self.stored;
-        let on_line = |coefficient: &Coefficient| coefficient.on_line(&from, &step, &lanes.values);
+        let on_line = |coefficient: &Coefficient| coefficient.on_line(from, step, &lanes.values);
         let coefficients: Vec<OnLine> = stored.coefficients.iter().map(on_line).collect();
         let first = stored.coefficients.len() as u32;
         let derived = (first..).zip(&stored.derived).map(|(number, terms)| {
             let mut sums = std::collections::BTreeMap::<u32, OnLine>::new();
             for &(variable, numerator, denominator) in terms {
                 let sum = sums.entry(denominator).or_insert(OnLine(vec![vec![]]));
-                sum.add(&step[variable as usize], &coefficients[numerator as usize]);
+                sum.add(
+                    &direction[variable as usize],
+                    &coefficients[numerator as usize],
+                );
             }
             let quotient = |(denominator, numerator): (u32, OnLine)| {
                 (numerator, coefficients[denominator as usize].clone())
@@ -337,7 +370,7 @@ impl SystemSource {
         });
         let derived: Vec<_> = derived.collect();
         let numbers = coefficients.len() + derived.len();
-        let plan = self.plan(&stored.program, &coefficients, lanes.values.len(), numbers);
+        let plan = self.plan(program, &coefficients, lanes.values.len(), numbers);
         let mut line = SystemLine {
             source: self,
             plan,
@@ -349,12 +382,11 @@ impl SystemSource {
             derived,
             zero: vec![],
             special: None,
+            way: (from.to_vec(), step.to_vec()),
+            surfaces: None,
             guess: OnceLock::new(),
         };
-        // Exact statements at a random point of the line hold on the whole line.
-        let random = Random::new(stored.seed);
-        let x = Rational::from((random.integer(&[5]) >> 2 | 1, 1_u64 << 62));
-        let values = line.values(&x).ok_or_else(|| {
+        let values = line.values(&self.somewhere()).ok_or_else(|| {
             Error::InvalidInput(
                 "a denominator of the derivatives vanishes on the whole line".into(),
             )
@@ -373,7 +405,6 @@ impl SystemSource {
             }
             zero.push(exact.zero);
         }
-        self.control_on_way(&from, &step, &x, &lanes.values[0])?;
         let entries = 0..line.plan.entries();
         line.zero = entries
             .flat_map(|entry| zero.iter().map(move |lane| lane[entry]))
@@ -606,11 +637,29 @@ impl LineConnection for SystemLine<'_> {
         &self.source.pattern
     }
 
-    /// Not known. The matrix has a pole where a pivot vanishes, and a pivot is only
-    /// ever a number at one point. The denominators of the derivatives alone would
-    /// promise too much.
+    /// The zeros of the singular surfaces, if the source
+    /// [has them](SystemSource::with_surfaces); at all others the solutions are regular.
+    /// Without the surfaces nothing is known: the matrix has a pole where a pivot vanishes,
+    /// and a pivot is only ever a number at one point. The denominators of the derivatives
+    /// alone would promise too much.
     fn denominator_zeros(&self) -> Option<Vec<(Rational, Rational)>> {
-        None
+        let all = self.surfaces.as_ref()?;
+        let real = |power: &Rational| (power.clone(), Rational::new());
+        let surfaces = all.iter().filter(|surface| surface.singular);
+        let surfaces = surfaces.map(|s| (s.polynomial.iter().map(real).collect(), s.order));
+        // Surfaces that meet add their orders.
+        let mut zeros = denominator_zeros([surfaces.collect()])?;
+        let others = self
+            .source
+            .zeros_without_formula(all, &self.way.0, &self.way.1)?;
+        for (zero, order) in others.iter() {
+            zeros.extend(std::iter::repeat_n(zero.clone(), *order));
+        }
+        Some(zeros)
+    }
+
+    fn has_denominators(&self) -> bool {
+        self.surfaces.is_some()
     }
 
     /// As many as the limbs hold that `most` needs with the loss of this line, or one limb
@@ -792,5 +841,72 @@ impl SystemLine<'_> {
             reports[*point] = SampleReport::default();
         }
         Ok(reports)
+    }
+
+    /// Every entry in the first lane at two points; nothing if one of them is a pole.
+    pub(super) fn whole_matrix(
+        &self,
+        at: &[Rational; 2],
+        bits: u32,
+    ) -> Result<Option<[Vec<Float>; 2]>> {
+        let entries = self.plan.entries();
+        let empty = || SampleValues::new(entries, self.plan.lanes, bits + 64);
+        let mut out = [empty()?, empty()?];
+        let (points, mut own): (Vec<_>, Vec<_>) = at.iter().zip(&mut out).unzip();
+        let reports = self.together(&points, bits, &mut own)?;
+        if reports.iter().any(|report| report.pole) {
+            return Ok(None);
+        }
+        let all = |values: &SampleValues| {
+            let entries = 0..entries;
+            entries
+                .map(|entry| values.real_part(entry * self.plan.lanes))
+                .collect()
+        };
+        Ok(Some([all(&out[0]), all(&out[1])]))
+    }
+
+    /// Every entry of a program in the first lane at `count` points for a fit, where all are
+    /// regular: the points, and all values of the first entry, then of the next.
+    pub(super) fn regular_values(
+        &self,
+        count: usize,
+        bits: u32,
+    ) -> Result<(Vec<Rational>, Vec<Vec<Float>>)> {
+        let entries = self.plan.entries();
+        let (mut points, mut values) = (vec![], vec![vec![]; entries]);
+        let mut open: Vec<usize> = (0..count).collect();
+        for shift in 0..8 {
+            let mut left = vec![];
+            // Points with numbers of the same length share their vectors.
+            for some in open.chunks(8 * self.plan.points_together()) {
+                let at: Vec<Rational> = some.iter().map(|&i| point(i, count, shift)).collect();
+                let empty = at
+                    .iter()
+                    .map(|_| SampleValues::new(entries, self.plan.lanes, bits + 64));
+                let mut out = empty.collect::<Result<Vec<_>>>()?;
+                let (points_of, mut own): (Vec<_>, Vec<_>) = at.iter().zip(&mut out).unzip();
+                let reports = self.together(&points_of, bits, &mut own)?;
+                for (((x, value), report), &index) in
+                    at.into_iter().zip(&out).zip(reports).zip(some)
+                {
+                    if report.pole {
+                        left.push(index);
+                    } else {
+                        points.push(x);
+                        for (entry, values) in values.iter_mut().enumerate() {
+                            values.push(value.real_part(entry * self.plan.lanes));
+                        }
+                    }
+                }
+            }
+            open = left;
+        }
+        match open.is_empty() {
+            true => Ok((points, values)),
+            false => Err(Error::Accuracy(
+                "an entry has poles wherever it was tried".into(),
+            )),
+        }
     }
 }

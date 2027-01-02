@@ -50,6 +50,7 @@ use arithmetic::Words;
 pub use pattern::BlockPattern;
 pub use planner::{CollocationOptions, CollocationPlan, StartErrors, plan};
 pub use repeats::{ErrorGrowth, ValueTest};
+pub(crate) use source::zeros as denominator_zeros;
 pub use source::{ExplicitSource, SampleSource, TabulatedSource};
 pub use transport::{
     ClosePoles, CollocationReport, LaneTransport, LineSolution, Shortfall, required_start_digits,

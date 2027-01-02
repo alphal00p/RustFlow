@@ -132,6 +132,11 @@
   `PluginFamilyKind::mathematical_fingerprint`; `PluginFamilyKind::registered_roots`, `HiggsJetIntegralSystem::roots` and a public
   `gg_hg::data::get`; a public `BoundaryIdentity::validate_point`; `HiggsJetFormFactors::from_systems` (no second load of both
   systems) and `evaluate` with the three nonplanar boundaries that carry weight (`uses_first_nonplanar_crossing`).
+- Singular surfaces of an unreduced linear system (`SystemSource::{singular_surfaces, with_surfaces}`,
+  `linear_source::SingularSurfaces`): the surfaces on which some solution is singular, found once and exactly for all lines
+  and values of the parameter and stored in a file. A transport then tests what lies close to the way (`close_poles` is
+  `Tested`) without `nothing_nearer`, and false poles, where all solutions are regular, cost nothing. See
+  `docs/linear-system-source.md`.
 - Differential equations from an unreduced linear system (`linear_source::{LinearSystem, SystemSource}`): a source of `A(x)`
   for transport by collocation that replays one elimination of sparse equations, recorded modulo a 62-bit prime, in
   fixed-point numbers of limbs of 52 bits for eight values of the parameter at once (AVX-512 IFMA if the processor

@@ -10,7 +10,7 @@ use symbolica::domains::{
     finite_field::{FiniteFieldCore, Zp64},
 };
 use symbolica::poly::PolyVariable;
-use symbolica::prelude::Symbol;
+use symbolica::prelude::{Atom, AtomCore, Symbol};
 
 /// One term: factor, exponents by variable, exponent of the lane parameter.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -173,6 +173,30 @@ impl Coefficient {
         }
         terms.sort_unstable_by(|a, b| (&a.powers, a.lane).cmp(&(&b.powers, b.lane)));
         Ok(Self(terms))
+    }
+
+    /// Every term at residues: factor, exponents by variable, exponent of the lane
+    /// parameter; `None` if the prime divides a denominator.
+    #[expect(clippy::type_complexity)]
+    pub(crate) fn terms_modulo(
+        &self,
+        field: &Zp64,
+    ) -> Option<Vec<(Residue, Vec<(u32, u16)>, u16)>> {
+        let term = |term: &Term| {
+            residue(field, &term.factor).map(|factor| (factor, term.powers.clone(), term.lane))
+        };
+        self.0.iter().map(term).collect()
+    }
+
+    /// The polynomial in these variables; the lane parameter must not occur.
+    pub(crate) fn to_atom(&self, variables: &[Symbol]) -> Atom {
+        let term = |term: &Term| {
+            let powers = term.powers.iter();
+            powers.fold(Atom::num(term.factor.clone()), |product, &(v, power)| {
+                product * Atom::var(variables[v as usize]).pow(i64::from(power))
+            })
+        };
+        self.0.iter().map(term).fold(Atom::new(), |sum, term| sum + term)
     }
 
     /// The largest number of a variable, for the check of files.
