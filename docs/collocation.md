@@ -321,6 +321,9 @@ What is noticed, and what is not:
 * A wrong exponent, a wrong place of the wall, a logarithm, or an `order` that is too low leave parts that are
   not regular. The digits are missed then, which is an error. Whole powers do not matter for `power`; an
   `order` that is one too high costs about a digit. If in doubt take the higher one.
+* Start values with errors that the equations enlarge very much can miss the digits for the same reason: the errors
+  contain solutions that are singular at places where the true one is regular. In one system start values that were
+  moved by `1e-28` were refused at 26 digits and gave 19.
 * `least_digits` lets a result through that misses the target, with `target_met: false` and its errors.
 * Errors are estimates from two solutions with different numbers of points. The samples of the second one are
   made worse on purpose, by what they state as lost and four bits more. With `other_places` they are also taken at other

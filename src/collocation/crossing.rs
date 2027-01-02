@@ -673,7 +673,7 @@ impl Way<'_> {
 
     fn missed(&self, report: &CrossingReport) -> Error {
         Error::Accuracy(format!(
-            "with {} points in {} bits the two parts of the solution at the wall {} are good to {:.1e} only, not to {} digits: another singular surface of one part lies near, or the exponent or its order is wrong",
+            "with {} points in {} bits the two parts of the solution at the wall {} are good to {:.1e} only, not to {} digits: another singular surface of one part lies near, the exponent or its order is wrong, or errors of the start values excite a solution that is singular on the way",
             report.points, report.working_bits, self.crossing.wall, report.own, self.options.digits
         ))
     }
