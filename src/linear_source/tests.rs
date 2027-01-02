@@ -5,9 +5,9 @@ mod surfaces;
 use super::*;
 use crate::RunContext;
 use crate::collocation::{
-    ClosePoles, CollocationOptions, ConnectionSource, ExactPoint, LaneBoundary, LaneSet, Line,
-    LineConnection, SampleReport, SampleValues, Shortfall, StartErrors, TabulatedSource, plan,
-    transport,
+    ClosePoles, CollocationOptions, ConnectionSource, ErrorGrowth, ExactPoint, LaneBoundary,
+    LaneSet, Line, LineConnection, SampleReport, SampleValues, Shortfall, StartErrors,
+    TabulatedSource, plan, transport,
 };
 use rug::{Complex, Float, ops::Pow};
 use std::collections::BTreeMap;
@@ -1350,7 +1350,8 @@ fn unusable_systems_and_points_are_refused() {
         .0
         .values_mut()
         .for_each(|value| value.1 = 1.into());
-    let error = source.on_line(&complex, &lanes).err().unwrap();
+    let error = source.reduce_words(&complex.to, &lanes, &[], 50);
+    let error = error.err().unwrap();
     assert!(matches!(error, Error::Unsupported(_)), "{error}");
     let mut other = lanes;
     other.parameter = names().0[0];
@@ -2058,5 +2059,160 @@ fn transports_on_two_ways_agree() {
         let exact = Complex::with_val(300, &start.values[l][tadpole] * &factor);
         let difference = Complex::with_val(300, &direct.values[l][tadpole] - &exact);
         assert!(Float::with_val(53, difference.abs_ref()) < 1e-23);
+    }
+}
+
+/// The functions of `triangle` at the end of a way through complex points.
+fn through(
+    source: &SystemSource,
+    points: &[[(Rational, Rational); 2]],
+    lanes: &LaneSet,
+) -> LaneBoundary {
+    let ([a, b], _) = names();
+    let real = [points[0][0].0.clone(), points[0][1].0.clone()];
+    let options = CollocationOptions {
+        digits: 25,
+        ..Default::default()
+    };
+    points[1..]
+        .iter()
+        .fold(start(source, &real, lanes), |start, [x, y]| {
+            let to = ExactPoint([(a, x.clone()), (b, y.clone())].into_iter().collect());
+            let plan = plan(source, &start, &to, &options).unwrap();
+            let result = transport(source, &start, &plan, &RunContext::default()).unwrap();
+            result.boundary
+        })
+}
+
+/// A source with a line through complex points and five lanes.
+pub(super) fn complex_example() -> (SystemSource, Line, LaneSet) {
+    let ([a, b], _) = names();
+    let at = |x: [(i64, i64); 4]| {
+        let [x, u, y, v] = x.map(Rational::from);
+        ExactPoint(
+            [(a.clone(), (x, u)), (b.clone(), (y, v))]
+                .into_iter()
+                .collect(),
+        )
+    };
+    let (from, to) = (
+        at([(2, 1), (1, 5), (3, 1), (-1, 7)]),
+        at([(5, 2), (0, 1), (7, 3), (1, 1)]),
+    );
+    (triangle(4).record(), Line { from, to }, lanes(5, 101))
+}
+
+/// Largest difference of two values.
+fn distance(a: &LaneBoundary, b: &LaneBoundary) -> f64 {
+    let pairs = a.values.iter().flatten().zip(b.values.iter().flatten());
+    let size = |(a, b)| Float::with_val(53, Complex::with_val(300, a - b).abs_ref()).to_f64();
+    pairs.map(size).fold(0.0, f64::max)
+}
+
+#[test]
+fn a_complex_corner_gives_the_values_of_the_real_way() {
+    let source = triangle(4).record();
+    let lanes = lanes(3, 101);
+    let [from, to] = some_way();
+    let real = |at: &[Rational; 2]| at.clone().map(|x| (x, Rational::new()));
+    let corner = [
+        (Rational::from(2), (1, 5).into()),
+        (Rational::from(3), (-1, 7).into()),
+    ];
+    let straight = through(&source, &[real(&from), real(&to)], &lanes);
+    let around = through(&source, &[real(&from), corner, real(&to)], &lanes);
+    assert!(distance(&straight, &around) < 1e-22);
+}
+
+#[test]
+fn a_complex_leg_is_never_called_tested() {
+    // With and without the singular surfaces.
+    let source = triangle(4).record();
+    let found = source.singular_surfaces(&SurfaceOptions::default(), &RunContext::default());
+    let known = source.clone().with_surfaces(found.unwrap()).unwrap();
+    let ([a, b], _) = names();
+    let lanes = lanes(3, 101);
+    let [from, _] = some_way();
+    let corner = [
+        (a, (2.into(), (1, 5).into())),
+        (b, (3.into(), (-1, 7).into())),
+    ];
+    let corner = ExactPoint(corner.into_iter().collect());
+    let options = CollocationOptions {
+        digits: 20,
+        ..Default::default()
+    };
+    for source in [&source, &known] {
+        let start = start(source, &from, &lanes);
+        let line = Line {
+            from: start.point.clone(),
+            to: corner.clone(),
+        };
+        let way = source.on_the_way(&line).unwrap();
+        assert!(matches!(way, OnTheWay::NotTested(_)) && !way.may_pass());
+        let plan = plan(source, &start, &corner, &options).unwrap();
+        let report = transport(source, &start, &plan, &RunContext::default());
+        let report = report.unwrap().report;
+        assert_eq!(report.close_poles, ClosePoles::NotTested);
+        assert_eq!(report.error_growth, ErrorGrowth::NotTested);
+        assert!(!report.target_met);
+    }
+}
+
+#[test]
+fn the_side_of_a_singular_point_decides() {
+    // The tadpole x^(1 - eps) from x = 1 to -4/7 above and below x = 0.
+    let source = triangle(4).record();
+    let lanes = lanes(3, 101);
+    let y = || (Rational::from((5, 3)), Rational::new());
+    let at = |re: (i64, i64), im: i64| [(Rational::from(re), Rational::from((im, 2))), y()];
+    let go = |side: i64| {
+        through(
+            &source,
+            &[at((1, 1), 0), at((0, 1), side), at((-4, 7), 0)],
+            &lanes,
+        )
+    };
+    let [above, below] = [1, -1].map(go);
+    let tadpole = source
+        .functions()
+        .iter()
+        .position(|&unknown| unknown == 2)
+        .unwrap();
+    let begin = start(&source, &[1.into(), (5, 3).into()], &lanes);
+    for (l, eps) in lanes.values.iter().enumerate() {
+        for (end, side) in [(&above, 1), (&below, -1)] {
+            let power = Float::with_val(300, Rational::from(1 - eps));
+            let angle: Float = Float::with_val(300, rug::float::Constant::Pi) * side * &power;
+            let size: Float = Float::with_val(300, Rational::from((4, 7))).ln() * &power;
+            let size = size.exp();
+            let turn = Complex::with_val(300, (angle.clone().cos(), angle.sin())) * size;
+            let exact = Complex::with_val(300, &begin.values[l][tadpole] * &turn);
+            let difference = Complex::with_val(300, &end.values[l][tadpole] - &exact);
+            assert!(Float::with_val(53, difference.abs_ref()) < 1e-22);
+        }
+    }
+    assert!(distance(&above, &below) > 1e-3);
+}
+
+#[test]
+fn complex_samples_match_an_exact_elimination() {
+    // A real line written with complex numbers has to give the numbers of the exact elimination.
+    let example = triangle(4);
+    let source = example.record();
+    let (way, lanes) = (some_way(), lanes(3, 101));
+    let real = line(&way);
+    let complex = complex::ComplexLine::new(&source, &real, &lanes).unwrap();
+    let x = Rational::from((3, 7));
+    for bits in [60, 200] {
+        let entries = source.pattern.entries().len();
+        let mut out = SampleValues::new(entries, 3, bits + 60).unwrap();
+        let report = complex.sample(&x, bits, &mut out).unwrap();
+        assert_eq!(report, SampleReport::default());
+        let part = |entry: usize, lane: usize| out.get(entry, lane).into_real_imag();
+        assert!((0..entries * 3).all(|i| part(i / 3, i % 3).1.is_zero()));
+        let lane = |entry: usize| (0..3).map(|l| part(entry, l).0).collect();
+        let values: Vec<Vec<Float>> = (0..entries).map(lane).collect();
+        assert!(good_bits(&example, &source, &way, &lanes, &x, &values) >= bits);
     }
 }

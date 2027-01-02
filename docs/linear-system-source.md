@@ -419,7 +419,15 @@ the choices of the record: two records of one system describe the same functions
 
 ## Limits
 
-* Points must be real. A line through complex points is refused as unsupported.
+* Words, relations and start values need real points. A way may go through complex points: one
+  transport for each straight part, each from the boundary of the one before. Its samples come from
+  a replay with two numbers for every one of a real line, about five times the work. This source
+  does not know on which side a threshold has to be passed, nor which other singular surfaces
+  lie between a straight way and one with a corner: the caller decides both. Such a part is never
+  tested for singular points, also if the source has its surfaces: `on_the_way` and `close_poles` say
+  `NotTested`, and `target_met` is false. On such a line the
+  record is not controlled modulo a prime, and entries that vanish are found with
+  two lengths at one point.
 * The denominators of the derivatives must be coefficients of the system. A zero
   of one, or of a pivot, is reported as a pole of the sample.
 * **Without its [singular surfaces](#singular-surfaces) a transport is not protected between two samples.** The source

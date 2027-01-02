@@ -1,5 +1,6 @@
 //! The matrix on one line, and rows for given linear combinations at one point.
 use super::coefficient::{Coefficient, OnLine, evaluate};
+use super::complex::ComplexLine;
 use super::lengths::{MOST, Plan, Rounded, Values, agreement, bits_of, limbs_for, rounded};
 use super::limbs::{LANES, LIMB_BITS};
 use super::loss::{IN_HAND, Lengths, MARGIN, Unknown, first_limbs, needed, worst};
@@ -129,7 +130,7 @@ impl SystemSource {
             let end = line.to.0.get(variable).ok_or_else(missing)?;
             if start.1 != 0 || end.1 != 0 {
                 return Err(Error::Unsupported(
-                    "a linear system is sampled at real points only".into(),
+                    "words and relations of a linear system are formed at real points only".into(),
                 ));
             }
             from.push(start.0.clone());
@@ -628,7 +629,12 @@ impl ConnectionSource for SystemSource {
     }
 
     fn on_line<'a>(&'a self, line: &Line, lanes: &LaneSet) -> Result<Box<dyn LineConnection + 'a>> {
-        Ok(Box::new(self.line(line, lanes)?))
+        let ends = line.from.0.values().chain(line.to.0.values());
+        if ends.into_iter().all(|value| value.1 == 0) {
+            return Ok(Box::new(self.line(line, lanes)?));
+        }
+        self.check_lanes(lanes)?;
+        Ok(Box::new(ComplexLine::new(self, line, lanes)?))
     }
 }
 

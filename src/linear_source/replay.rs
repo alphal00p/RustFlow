@@ -43,6 +43,33 @@ pub(crate) const DISTURBANCE: u32 = 16;
 /// the entries of a target; a pivot row is stored without most of them, see `keep`.
 const BELOW: u32 = 63 - DISTURBANCE;
 
+/// Change numbers of a working row at random, see [`DISTURBANCE`] and [`BELOW`].
+#[inline(always)]
+pub(crate) fn disturb<V: Vector, const K: usize, const N: usize>(
+    v: V,
+    random: &mut Lanes,
+    work: &mut [[Lanes; N]],
+) {
+    let shifts = [13, 7, 17, BELOW, LIMB_BITS - BELOW];
+    let [a, b, c, rest, up] = shifts.map(|by| v.splat(by.into()));
+    let (middle, below) = (v.splat(1 << DISTURBANCE), v.splat((1 << BELOW) - 1));
+    let mut x = v.load(random);
+    for entry in work {
+        x = v.xor(x, v.raise(x, a));
+        x = v.xor(x, v.lower(x, b));
+        x = v.xor(x, v.raise(x, c));
+        // The limb whose unit is the last place of a stored number, and the one
+        // below. The room for products between two carries leaves space for this.
+        let limb = &mut entry[const { N - K }];
+        let sum = v.add(v.load(limb), v.sub(v.lower(x, rest), middle));
+        v.store(limb, sum);
+        let guard = &mut entry[const { N - K - 1 }];
+        let sum = v.add(v.load(guard), v.raise(v.and(x, below), up));
+        v.store(guard, sum);
+    }
+    v.store(random, x);
+}
+
 /// Items of the store that hold the prepared pivot of a row.
 pub(crate) const PIVOT_ITEMS: usize = 2;
 
@@ -72,28 +99,10 @@ impl<V: Vector, S: Sink<N>, const K: usize, const N: usize, const D: bool>
     /// Disturb some slots of the working row, if this is a disturbed replay.
     #[inline(always)]
     fn disturb(&mut self, slots: std::ops::Range<usize>) {
-        if !D {
-            return;
+        if D {
+            let space = &mut *self.space;
+            disturb::<_, K, N>(self.v, &mut space.random, &mut space.work[slots]);
         }
-        let v = self.v;
-        let shifts = [13, 7, 17, BELOW, LIMB_BITS - BELOW];
-        let [a, b, c, rest, up] = shifts.map(|by| v.splat(by.into()));
-        let (middle, below) = (v.splat(1 << DISTURBANCE), v.splat((1 << BELOW) - 1));
-        let mut x = v.load(&self.space.random);
-        for entry in &mut self.space.work[slots] {
-            x = v.xor(x, v.raise(x, a));
-            x = v.xor(x, v.lower(x, b));
-            x = v.xor(x, v.raise(x, c));
-            // The limb whose unit is the last place of a stored number, and the one
-            // below. The room for products between two carries leaves space for this.
-            let limb = &mut entry[const { N - K }];
-            let sum = v.add(v.load(limb), v.sub(v.lower(x, rest), middle));
-            v.store(limb, sum);
-            let guard = &mut entry[const { N - K - 1 }];
-            let sum = v.add(v.load(guard), v.raise(v.and(x, below), up));
-            v.store(guard, sum);
-        }
-        v.store(&mut self.space.random, x);
     }
 
     #[inline(always)]

@@ -234,6 +234,81 @@ pub(crate) fn add_products<V: Vector, const K: usize, const N: usize>(
     }
 }
 
+/// The numbers of a complex factor for [`add_complex_product`]: real part, imaginary
+/// part and the negative of the imaginary part, each as [`multiplier`] gives it.
+pub(crate) type Factor<const K: usize> = [[Lanes; K]; 3];
+
+/// The negative of a number whose limbs have 52 bits, also the top, and of which one
+/// bit at least is free.
+#[inline(always)]
+pub(crate) fn negative<V: Vector, const K: usize>(v: V, x: &[Lanes; K]) -> [Lanes; K] {
+    let limb = v.splat(LIMB_MASK);
+    let mut m: [V::V; K] = std::array::from_fn(|i| v.and(v.xor(v.load(&x[i]), limb), limb));
+    m[0] = v.add(m[0], v.splat(1));
+    carry(v, &mut m);
+    m[K - 1] = v.and(m[K - 1], limb);
+    let mut out = [Lanes::default(); K];
+    for (out, m) in out.iter_mut().zip(m) {
+        v.store(out, m);
+    }
+    out
+}
+
+/// An eighth of the conjugate of a complex number that is as long as its limbs allow.
+#[inline(always)]
+pub(crate) fn conjugate<V: Vector, const K: usize>(v: V, x: &[[Lanes; K]; 2]) -> Factor<K> {
+    let [re, im] = [0, 1].map(|part| {
+        let mut m: [V::V; K] = std::array::from_fn(|i| v.load(&x[part][i]));
+        lower(v, &mut m, v.splat(3));
+        m[K - 1] = v.and(m[K - 1], v.splat(LIMB_MASK));
+        let mut out = [Lanes::default(); K];
+        for (out, m) in out.iter_mut().zip(m) {
+            v.store(out, m);
+        }
+        out
+    });
+    [re, negative(v, &im), im]
+}
+
+/// Add a product of complex numbers to an entry of a working row, see
+/// [`add_products`]. To each part this adds two products.
+#[inline(always)]
+pub(crate) fn add_complex_product<V: Vector, const K: usize, const N: usize>(
+    v: V,
+    target: &mut [[Lanes; N]; 2],
+    entry: &[[Lanes; K]; 2],
+    factor: &Factor<K>,
+) {
+    let guard = const { N - K };
+    let sign = v.splat(SIGN);
+    for (part, pairs) in [[(0, 0), (2, 1)], [(0, 1), (1, 0)]].into_iter().enumerate() {
+        let mut w: [V::V; N] = std::array::from_fn(|i| v.load(&target[part][i]));
+        for (of_factor, of_entry) in pairs {
+            let c: [V::V; K] = std::array::from_fn(|i| v.load(&factor[of_factor][i]));
+            let r: [V::V; K] = std::array::from_fn(|i| v.load(&entry[of_entry][i]));
+            for (i, &c) in c.iter().enumerate() {
+                for (j, &r) in r.iter().enumerate() {
+                    let at = i + j + guard;
+                    if at >= K {
+                        w[at - K] = v.add_low(w[at - K], c, r);
+                    }
+                    if at + 1 >= K {
+                        w[at + 1 - K] = v.add_high(w[at + 1 - K], c, r);
+                    }
+                }
+            }
+            let (c_negative, r_negative) = (v.test(c[K - 1], sign), v.test(r[K - 1], sign));
+            for i in 0..K {
+                let x = v.sub_where(r_negative, w[guard + i], c[i]);
+                w[guard + i] = v.sub_where(c_negative, x, r[i]);
+            }
+        }
+        for i in 0..N {
+            v.store(&mut target[part][i], w[i]);
+        }
+    }
+}
+
 /// Take the carries of a working row. Returns the lanes that need a larger unit
 /// before further products are added.
 #[inline(always)]

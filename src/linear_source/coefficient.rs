@@ -228,6 +228,56 @@ impl Coefficient {
         Some(sum)
     }
 
+    /// The value at a complex point for one value of the parameter, rounded to `bits` bits,
+    /// with the exponent of its largest term.
+    pub(super) fn complex(
+        &self,
+        point: &[super::complex::Pair],
+        lane: &rug::Float,
+        bits: u32,
+    ) -> (super::complex::Pair, Option<i32>) {
+        let (mut sum, mut largest) = (super::complex::zero(bits), None);
+        for term in &self.0 {
+            let mut factor = rug::Float::with_val(bits, &term.factor);
+            for _ in 0..term.lane {
+                factor *= lane;
+            }
+            let mut value = [factor, rug::Float::new(bits)];
+            for &(variable, exponent) in &term.powers {
+                for _ in 0..exponent {
+                    value = super::complex::product(&value, &point[variable as usize]);
+                }
+            }
+            largest = largest.max(super::complex::size(&value));
+            sum[0] += &value[0];
+            sum[1] += &value[1];
+        }
+        (sum, largest)
+    }
+
+    /// The exact value at a complex point for one value of the parameter.
+    pub(super) fn complex_exactly(
+        &self,
+        point: &[[Rational; 2]],
+        lane: &Rational,
+    ) -> [Rational; 2] {
+        let mut sum = <[Rational; 2]>::default();
+        for term in &self.0 {
+            let mut value = [Rational::from(&term.factor), Rational::new()];
+            for _ in 0..term.lane {
+                value[0] *= lane;
+            }
+            for &(variable, exponent) in &term.powers {
+                for _ in 0..exponent {
+                    value = super::complex::exact_product(&value, &point[variable as usize]);
+                }
+            }
+            sum[0] += &value[0];
+            sum[1] += &value[1];
+        }
+        sum
+    }
+
     /// The value on the line `from + x step` for every lane.
     pub(crate) fn on_line(
         &self,

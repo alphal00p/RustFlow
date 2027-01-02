@@ -67,6 +67,8 @@ use symbolica::prelude::{Atom, AtomView, Symbol};
 #[cfg(target_arch = "x86_64")]
 mod carried;
 mod coefficient;
+mod complex;
+mod complex_replay;
 mod control;
 mod floats;
 mod lengths;

@@ -144,11 +144,14 @@
   has it, the same bits without it); beyond 12 limbs in MPFR. Exact control of the record on every line, modulo two primes;
   the loss of every entry measured at every sample, an estimate and no bound; files with a digest, `reduce_words` for linear combinations at one point, also for those that reduce only
   as a whole. Functions that the equations express by others are taken out of the matrix; their relations test the start
-  values (`start`) and give them at the end (`all_values`). Real points only. See `docs/linear-system-source.md`.
+  values (`start`) and give them at the end (`all_values`). See `docs/linear-system-source.md`.
   With AVX-512 IFMA a sample is one replay in place of two: it carries its own loss, and a checksum in every row stands for
   the comparison. Blocks with real equations are solved eight lanes at once. Five transports took 2.1 to 2.7 times fewer
   instructions. Rows of up to 16,383 entries stay in the vectors, several points with four, two or one lanes share one, and
   a source may offer the bits that cost it little (`suited_bits`).
+  - Lines through complex points: the record serves them as it is, and a replay with real and imaginary parts in the same
+    limbs gives the samples. A way around a threshold is a transport for each straight part. Words and relations
+    still need real points.
 - Stage timing (`stage_timing::collect`): opt-in exclusive wall-clock accounting of the stages of a transport on the calling
   thread, with one record per precision/order profile.
 - `examples/gg_hg_transport_benchmark.rs` and `scripts/gg_hg_transport_table.py`: times and accuracy of the checked call, one
