@@ -1460,6 +1460,33 @@ fn long_rows_are_exact() {
 }
 
 #[test]
+fn bits_that_cost_little_are_offered() {
+    let source = triangle(4).record();
+    let (way, lanes) = (some_way(), lanes(8, 601));
+    let on_line = source.line(&line(&way), &lanes).unwrap();
+    for (least, most) in [(112, 128), (132, 192), (190, 192), (192, 192), (212, 256)] {
+        let bits = on_line.suited_bits(least, most);
+        assert!(
+            2 * bits >= least + most && bits <= most,
+            "{least} {most}: {bits}"
+        );
+        // No more limbs than for all bits, and the same everywhere.
+        let limbs = |bits: u32, x: &Rational| {
+            let values = on_line.values(x).unwrap();
+            let mut out = SampleValues::new(on_line.pattern().entries().len(), 8, 256).unwrap();
+            let settled = on_line
+                .plan
+                .settle_at_once(&values, &on_line.zero, bits, 60, &mut out);
+            settled.map(|x| x.0)
+        };
+        for k in 1..6 {
+            let x = Rational::from((k, 7));
+            assert!(limbs(bits, &x) <= limbs(most, &x), "{least} {most} {x}");
+        }
+    }
+}
+
+#[test]
 fn a_pivot_that_vanishes_before_a_long_row_is_seen() {
     let (way, lanes) = (way([(2, 1), (1, 1), (4, 1), (2, 1)]), lanes(8, 601));
     let source = with_a_long_row(5000, true).record();

@@ -122,6 +122,11 @@ impl CollocationOptions {
         (f64::from(self.digits + self.guard_digits) * std::f64::consts::LOG2_10).ceil() as u32 + 12
     }
 
+    /// The digits, with the guard digits, for which [`Self::bits`] gives so many bits.
+    pub(super) fn digits_of(&self, bits: u32) -> u32 {
+        (f64::from(bits.saturating_sub(12)) / std::f64::consts::LOG2_10) as u32
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         if self.digits == 0 || self.digits > 300 || self.guard_digits > 300 {
             return Err(Error::InvalidInput(

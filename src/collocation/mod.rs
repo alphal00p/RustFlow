@@ -254,6 +254,15 @@ pub trait LineConnection: Sync {
         false
     }
 
+    /// The bits for the samples and the arithmetic of a transport that needs `least` and whose
+    /// words hold `most`. Bits beyond `least` keep a transport whose errors grow on the way
+    /// from beginning again with longer numbers and new samples. A supplier names more than
+    /// `least` if they cost it little.
+    fn suited_bits(&self, least: u32, most: u32) -> u32 {
+        let _ = most;
+        least
+    }
+
     /// Set every entry of the pattern in every lane at `x`, zeros too, accurate to
     /// `bits` bits relative to its own size as far as the supplier can. The
     /// result must depend on `x` and `bits` only. The transport also asks for

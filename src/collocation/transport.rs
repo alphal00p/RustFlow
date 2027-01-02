@@ -2255,7 +2255,14 @@ pub fn transport(
         {
             break;
         }
-        plan.options.guard_digits += missing.ceil() as u32 + 2;
+        // The supplier can have given more bits than the options ask for.
+        let used = plan.options.digits_of(best.report.working_bits);
+        plan.options.guard_digits = plan
+            .options
+            .guard_digits
+            .max(used.saturating_sub(plan.options.digits))
+            + missing.ceil() as u32
+            + 2;
         if plan.options.validate().is_err() {
             break;
         }
@@ -2392,7 +2399,10 @@ fn attempt(
             "the pattern of the connection has another dimension than the source".into(),
         ));
     }
-    let bits = options.bits();
+    let least = options.bits();
+    let words = words_for(least).expect("validated with the options");
+    let most = 64 * words as u32;
+    let bits = connection.suited_bits(least, most).clamp(least, most);
     let sum = options.start_errors.are_summed(source.dimension());
     // One more for changes that the inherited errors explain.
     let boundary = if sum { source.dimension() + 1 } else { PROBES };
@@ -2421,7 +2431,7 @@ fn attempt(
         connection: &*connection,
         layout: Layout::new(connection.pattern()),
         context,
-        words: words_for(bits).expect("validated with the options"),
+        words,
         bits,
         long,
         reserve,

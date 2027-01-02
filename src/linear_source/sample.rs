@@ -1,8 +1,8 @@
 //! The matrix on one line, and rows for given linear combinations at one point.
 use super::coefficient::{Coefficient, OnLine, evaluate};
-use super::lengths::{MOST, Plan, Rounded, Values, agreement, bits_of, rounded};
+use super::lengths::{MOST, Plan, Rounded, Values, agreement, bits_of, limbs_for, rounded};
 use super::limbs::{LANES, LIMB_BITS};
-use super::loss::{Lengths, MARGIN, Unknown, first_limbs, needed, worst};
+use super::loss::{IN_HAND, Lengths, MARGIN, Unknown, first_limbs, needed, worst};
 use super::program::{Program, Target};
 use super::{Random, SystemSource};
 use crate::collocation::{
@@ -66,6 +66,9 @@ pub(super) struct SystemLine<'a> {
 #[derive(Clone, Debug)]
 struct Guess(Vec<(f64, u32)>);
 
+/// Bits by which the loss at other points is above the largest guess as a rule.
+const SPREAD: u32 = 8;
+
 impl Guess {
     /// Bits beyond the guess at one point. A length that is too short costs a second
     /// replay, one that is too long a quarter of one.
@@ -76,6 +79,11 @@ impl Guess {
         let mut losses: Vec<u32> = self.0.iter().map(|x| x.1).collect();
         losses.sort_unstable();
         losses[losses.len() / 2]
+    }
+
+    /// The largest of the measured ones.
+    fn largest(&self) -> u32 {
+        self.0.iter().map(|x| x.1).max().unwrap_or(0)
     }
 
     /// The loss at a point: on straight lines between the measured ones.
@@ -603,6 +611,22 @@ impl LineConnection for SystemLine<'_> {
     /// promise too much.
     fn denominator_zeros(&self) -> Option<Vec<(Rational, Rational)>> {
         None
+    }
+
+    /// As many as the limbs hold that `most` needs with the loss of this line, or one limb
+    /// less if that still gives half of what is offered: the last bits of a word would often
+    /// cost a limb, and a second replay at the points that lose a little more than others.
+    fn suited_bits(&self, least: u32, most: u32) -> u32 {
+        let Ok(guess) = self.guess() else {
+            return least;
+        };
+        let taken = guess.largest() + SPREAD + IN_HAND;
+        let shorter = bits_of(limbs_for(most + taken) - 1).saturating_sub(taken);
+        if 2 * shorter >= least + most {
+            shorter
+        } else {
+            most
+        }
     }
 
     fn sample(&self, x: &Rational, bits: u32, out: &mut SampleValues) -> Result<SampleReport> {

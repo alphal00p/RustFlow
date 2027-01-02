@@ -184,6 +184,11 @@ lanes at once. With 4, 2 or 1 lanes the vectors hold the lanes of two, four or e
 start with the same length, if the transport asks for several; each point has the same bits as
 alone.
 
+A transport asks how many bits suit a line between those that it needs and those that its words
+hold (`suited_bits`). The answer comes from the loss at the first few points: as many as the same
+limbs give, or those of one limb less if that is at least half of what is offered. Digits in hand
+cost little that way and keep a transport whose errors grow from a second attempt with new samples.
+
 The work space of a thread stays in the line object. Its size follows from the
 lifetimes of the rows and not from their number.
 
